@@ -298,9 +298,23 @@ def cmd_probe(url: str) -> None:
     }}))
 
 def cmd_import(args) -> None:
-    for stage, pct in [("downloading", 20), ("transcribing", 55), ("segmenting", 82), ("writing", 95)]:
+    stages = [
+        ("downloading", 20), ("model", 36), ("model", 49),
+        ("transcribing", 55), ("segmenting", 82), ("writing", 95),
+    ]
+    for stage, pct in stages:
         sys.stderr.write("PROGRESS:" + json.dumps({{"stage": stage, "progress_pct": pct}}) + "\\n")
         sys.stderr.flush()
+        # Hold the first attempt for the UI checks, then let the retry finish.
+        gate = Path(__file__).with_name(f"model-{{pct}}.continue")
+        if stage == "model" and not gate.exists():
+            deadline = time.monotonic() + 15
+            while not gate.exists():
+                if time.monotonic() > deadline:
+                    sys.exit("Timed out waiting for browser")
+                time.sleep(0.05)
+            if pct == 49:
+                sys.exit("Connection timed out")
         time.sleep(0.25)
 
     clips_dir = Path(args.clips_dir)
@@ -379,6 +393,372 @@ if __name__ == "__main__":
     os.chmod(dest_path, 0o755)
 
 
+def verify_changed_youtube_url(page) -> None:
+    url = page.get_by_test_id("yt-url-input")
+    probe = page.get_by_test_id("yt-probe-btn")
+    submit = page.get_by_test_id("yt-import-submit-btn")
+    error = page.get_by_test_id("yt-import-error")
+    original = "https://www.youtube.com/watch?v=fictclip002"
+    replacement = "https://www.youtube.com/watch?v=fictclip001"
+    metadata = {"video_id": "fictclip002", "title": "Old video", "duration_sec": 90}
+
+    page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=2)
+    page.route(
+        "**/api/import/clip",
+        lambda route: route.fulfill(json={"status": "error", "error": "Simulated failure"}),
+        times=1,
+    )
+    url.fill(original)
+    probe.click()
+    submit.click()
+    expect(error).to_contain_text("Simulated failure")
+    url.fill(replacement)
+    expect(url).to_be_focused()
+    expect(submit).to_have_count(0)
+    expect(error).to_have_count(0)
+    expect(page.get_by_test_id("yt-probe-result")).to_have_count(0)
+    page.screenshot(path=SHOT_DIR / "09-zh-changed-url-1280.png")
+
+    # Submission must also check the displayed value if no input event fired.
+    url.fill(original)
+    probe.click()
+    expect(submit).to_be_enabled()
+    url.evaluate("(input, value) => { input.value = value; }", replacement)
+    submit.click()
+    expect(submit).to_have_count(0)
+    expect(url).to_have_value(replacement)
+
+    # Replace the URL while the old probe is still in flight.
+    def delayed_probe(route):
+        url.fill(replacement)
+        route.fulfill(json=metadata)
+
+    url.fill(original)
+    page.route("**/api/import/probe", delayed_probe, times=1)
+    with page.expect_response("**/api/import/probe") as late:
+        probe.click()
+    late.value.finished()
+    expect(url).to_have_value(replacement)
+    expect(probe).to_be_enabled()
+    expect(page.get_by_test_id("yt-probe-result")).to_have_count(0)
+
+
+def verify_model_download(page, tmp_dir: Path) -> None:
+    submit = page.get_by_test_id("yt-import-submit-btn")
+    progress = page.get_by_test_id("yt-import-progress")
+    stage = page.locator("#yt-import-stage-label")
+    pct = page.locator("#yt-import-pct-label")
+    error = page.get_by_test_id("yt-import-error")
+    toggle = page.get_by_test_id("locale-toggle")
+
+    def check_progress(percent: int, screenshot: str) -> None:
+        expect(pct).to_have_text(f"{percent}%")
+        expect(submit).to_be_disabled()
+        expect(progress).to_be_in_viewport(ratio=1)
+        # Wait for the width transition and verify the rendered bar, including after a locale switch.
+        page.wait_for_function("""percent => {
+            const fill = document.getElementById('yt-import-progress-fill');
+            return Math.abs(fill.offsetWidth - fill.parentElement.clientWidth * percent / 100) <= 1;
+        }""", arg=percent, timeout=2000)
+        page.screenshot(path=SHOT_DIR / screenshot)
+        (tmp_dir / f"model-{percent}.continue").touch()
+
+    page.get_by_test_id("yt-title-input").fill("A quiet conversation")
+    page.get_by_test_id("yt-kind-select").select_option("interview")
+    fields = ["yt-url-input", "yt-start-input", "yt-end-input", "yt-title-input", "yt-kind-select"]
+    values = {name: page.get_by_test_id(name).input_value() for name in fields}
+
+    with page.expect_request("**/api/import/clip") as first:
+        submit.click()
+    assert first.value.post_data_json["url"] == "https://www.youtube.com/watch?v=fictclip001"
+    assert first.value.post_data_json["clip_id"] == "yt-fictclip001-0000-0254"
+    expect(stage).to_contain_text("First import")
+    expect(stage).to_contain_text("caching the speech model locally")
+    check_progress(36, "11-en-model-36-1024.png")
+
+    expect(pct).to_have_text("49%")
+    expect(stage).to_contain_text("speech model")
+    page.set_viewport_size({"width": 1280, "height": 800})
+    toggle.click()
+    expect(stage).to_contain_text("首次导入")
+    expect(stage).to_contain_text("语音模型并缓存到本机")
+    check_progress(49, "12-zh-model-49-1280.png")
+
+    expect(error).to_contain_text("Connection timed out")
+    expect(error).to_contain_text("已保留本次输入")
+    expect(error).to_be_in_viewport(ratio=1)
+    expect(progress).to_have_count(0)
+    expect(page.get_by_test_id("status-message")).not_to_contain_text("Connection timed out")
+    expect(submit).to_have_text("重试导入")
+    expect(submit).to_be_enabled()
+    expect(submit).to_be_in_viewport(ratio=1)
+    page.screenshot(path=SHOT_DIR / "13-zh-retry-1280.png")
+    page.set_viewport_size({"width": 1024, "height": 700})
+    toggle.click()
+    expect(error).to_contain_text("Your clip settings are unchanged")
+    expect(error).to_be_in_viewport(ratio=1)
+    expect(submit).to_have_text("Retry Import")
+    expect(submit).to_be_in_viewport(ratio=1)
+    for name, value in values.items():
+        expect(page.get_by_test_id(name)).to_have_value(value)
+    page.screenshot(path=SHOT_DIR / "14-en-retry-1024.png")
+
+    with page.expect_request("**/api/import/clip") as retry:
+        submit.click()
+    assert retry.value.post_data_json == first.value.post_data_json
+    expect(error).to_have_count(0)
+
+
+def verify_slice_during_import(page, base_url: str) -> None:
+    original, imported = CLIP_FIXTURES
+    metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
+    start = page.get_by_test_id("slice-start-select")
+    end = page.get_by_test_id("slice-end-select")
+    title = page.get_by_test_id("slice-title-input")
+    # Each edit must cancel auto-selection on its own. Use real, loadable clip
+    # details so a mistaken switch cannot be masked by a failed clip request.
+    for edit in ("start", "end", "title", "late-title", "empty"):
+        clips = [] if edit == "empty" else [original]
+        page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
+        page.goto(base_url)
+        page.get_by_test_id("toggle-import-btn").click()
+        page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
+        pending = []
+        page.route("**/api/import/clip", pending.append, times=1)
+        page.get_by_test_id("yt-url-input").fill("https://www.youtube.com/watch?v=fictclip004")
+        page.get_by_test_id("yt-probe-btn").click()
+        with page.expect_request("**/api/import/clip"):
+            page.get_by_test_id("yt-import-submit-btn").click()
+
+        if edit == "start":
+            start.select_option("2")
+        elif edit == "end":
+            end.select_option("3")
+        elif edit == "title":
+            title.fill("My practice draft")
+        elif edit == "empty":
+            expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
+
+        clips.append(imported)
+        page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
+        done = {"status": "done", "clip": imported}
+        if edit == "late-title":
+            # Hold the real detail request after the list refresh, then edit the original slice.
+            detail = []
+            detail_url = f"**/api/clips/{imported['id']}"
+            page.route(detail_url, detail.append, times=1)
+            page.route("**/api/import/jobs/slice", lambda route: route.fulfill(json=done), times=1)
+            with page.expect_request(detail_url):
+                pending[0].fulfill(json={"status": "running", "job_id": "slice", "progress_pct": 80})
+                expect(page.get_by_test_id("yt-import-progress")).to_be_visible()
+            title.fill("My practice draft")
+            title.evaluate("input => input.setSelectionRange(3, 11)")
+            detail[0].continue_()
+        else:
+            pending[0].fulfill(json=done)
+        expect(page.locator("#status-message")).to_contain_text(imported["title"])
+        expect(page.get_by_test_id("yt-import-progress")).to_have_count(0)
+        expect(page.get_by_test_id(f"clip-item-{imported['id']}")).to_be_visible()
+        if edit == "empty":
+            expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+            page.get_by_test_id("start-blind-btn").click()
+            expect(page.get_by_test_id("dictation-input")).to_be_visible()
+        else:
+            expect(page.locator("#topbar-clip-title")).to_have_text(original["title"])
+            expect(start).to_have_value("2" if edit == "start" else "1")
+            expect(end).to_have_value("3" if edit == "end" else "4")
+            expect(title).to_have_value("My practice draft" if edit in ("title", "late-title") else "")
+            if edit == "late-title":
+                expect(title).to_be_focused()
+                assert title.evaluate("input => [input.selectionStart, input.selectionEnd]") == [3, 11]
+
+
+def verify_microphone(page, base_url: str) -> None:
+    page.goto(base_url, wait_until="networkidle")
+    page.keyboard.press("Control+4")
+    record = page.get_by_test_id("record-btn")
+    expect(record).to_be_visible()
+    # Synthetic Web Audio tracks only. Control exactly when the permission prompt settles.
+    page.evaluate("""() => {
+        const ctx = new AudioContext();
+        const mic = window.testMic = {
+            requests: [], tracks: [],
+            grant(index) {
+                const stream = ctx.createMediaStreamDestination().stream;
+                this.tracks.push(...stream.getTracks());
+                this.requests[index].resolve(stream);
+            },
+            deny(index) {
+                this.requests[index].reject(new DOMException("Test denial", "NotAllowedError"));
+            },
+        };
+        navigator.mediaDevices.getUserMedia = () => new Promise((resolve, reject) => {
+            mic.requests.push({resolve, reject});
+        });
+        const addModule = AudioWorklet.prototype.addModule;
+        AudioWorklet.prototype.addModule = async function(url) {
+            await new Promise(resolve => { mic.load = resolve; });
+            return addModule.call(this, url);
+        };
+    }""")
+
+    def track_states():
+        return page.evaluate("testMic.tracks.map(t => t.readyState)")
+
+    record.click()
+    page.keyboard.press("Control+2")
+    expect(record).to_have_count(0)
+    page.evaluate("testMic.grant(0)")
+    assert track_states() == ["ended"], f"Live microphone outside recitation: {track_states()}"
+
+    page.keyboard.press("Control+4")
+    record.click()
+    page.keyboard.press("Alt+ArrowRight")
+    expect(page.get_by_test_id("segment-counter")).to_have_text("02/04")
+    page.keyboard.press("Alt+ArrowLeft")
+    expect(page.get_by_test_id("segment-counter")).to_have_text("01/04")
+    page.evaluate("testMic.grant(1)")
+    assert track_states() == ["ended"] * 2
+
+    record.click()
+    page.keyboard.press("Control+k")
+    page.get_by_test_id("cmd-palette-input").fill(CLIP_FIXTURES[1]["title"])
+    page.keyboard.press("Enter")
+    expect(page.locator("#topbar-clip-title")).to_have_text(CLIP_FIXTURES[1]["title"])
+    page.evaluate("testMic.grant(2)")
+    assert track_states() == ["ended"] * 3
+
+    record.evaluate("btn => { btn.click(); btn.click(); }")
+    page.keyboard.press("Alt+r")
+    assert page.evaluate("testMic.requests.length") == 4
+    expect(record).to_be_disabled()
+    page.screenshot(path=SHOT_DIR / "15-zh-mic-pending-1280.png", animations="disabled")
+    page.evaluate("testMic.deny(3)")
+    status = page.get_by_test_id("status-message")
+    expect(status).to_contain_text("Test denial")
+    expect(record).to_be_enabled()
+
+    # Leave after permission, while the worklet module is still loading.
+    record.click()
+    page.evaluate("testMic.grant(4)")
+    page.wait_for_function("() => !!testMic.load", timeout=3000)
+    assert track_states()[-1] == "live"
+    page.keyboard.press("Control+2")
+    assert track_states() == ["ended"] * 4
+    page.keyboard.press("Control+4")
+    page.evaluate("testMic.load()")
+    record.click()
+    page.evaluate("testMic.grant(5)")
+    expect(record).to_contain_text("停止录音")
+    assert track_states() == ["ended"] * 4 + ["live"]
+    page.keyboard.press("Alt+ArrowRight")
+    assert track_states() == ["ended"] * 5
+    expect(record).to_contain_text("录音检测")
+    expect(status).not_to_contain_text("正在录制")
+
+    # Fail after acquiring a stream. A retry must still work.
+    page.evaluate("""() => {
+        const proto = AudioContext.prototype;
+        const create = proto.createMediaStreamSource;
+        proto.createMediaStreamSource = function(stream) {
+            proto.createMediaStreamSource = create;
+            throw new Error("Test setup failure");
+        };
+    }""")
+    record.click()
+    page.evaluate("testMic.grant(6)")
+    expect(status).to_contain_text("Test setup failure")
+    assert track_states() == ["ended"] * 6
+
+    # Out-of-order permission responses must not affect a newer recording of the same sentence.
+    for _ in range(2):
+        record.click()
+        page.keyboard.press("Control+2")
+        page.keyboard.press("Control+4")
+    record.click()
+    page.evaluate("testMic.grant(9)")
+    expect(record).to_contain_text("停止录音")
+    page.evaluate("testMic.deny(8); testMic.grant(7)")
+    assert track_states() == ["ended"] * 6 + ["live", "ended"]
+    expect(status).to_contain_text("正在录制")
+    expect(record).to_contain_text("停止录音")
+    expect(record).to_be_enabled()
+    page.screenshot(path=SHOT_DIR / "16-zh-mic-active-1280.png", animations="disabled")
+    record.click()
+    assert track_states() == ["ended"] * 8
+    expect(record).to_be_enabled()
+
+    # Complete an import only after another clip is being recorded.
+    page.keyboard.press("Control+1")
+    page.get_by_test_id("toggle-import-btn").click()
+    metadata = {"video_id": "fictclip003", "title": "Background clip", "duration_sec": 90}
+    page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
+    pending = []
+    page.route("**/api/import/clip", pending.append, times=1)
+    page.get_by_test_id("yt-url-input").fill("https://www.youtube.com/watch?v=fictclip003")
+    page.get_by_test_id("yt-probe-btn").click()
+    with page.expect_request("**/api/import/clip"):
+        page.get_by_test_id("yt-import-submit-btn").click()
+    page.keyboard.press("Control+4")
+    record.click()
+    page.evaluate("testMic.grant(10)")
+    expect(record).to_contain_text("停止录音")
+    clip = {"id": "background", "title": metadata["title"]}
+    page.route("**/api/clips", lambda route: route.fulfill(json={"clips": [*CLIP_FIXTURES, clip]}), times=1)
+    pending[0].fulfill(json={"status": "done", "clip": clip})
+    expect(status).to_contain_text("已导入本地片段")
+    expect(status).to_contain_text(clip["title"])
+    assert track_states()[-1] == "live", "Import interrupted recording"
+    expect(record).to_contain_text("停止录音")
+    expect(page.locator("#topbar-clip-title")).to_have_text(CLIP_FIXTURES[1]["title"])
+    expect(page.get_by_test_id("segment-counter")).to_have_text("02/02")
+    page.screenshot(path=SHOT_DIR / "17-zh-background-import-1280.png", animations="disabled")
+
+    def hide_page():
+        page.evaluate("""() => {
+            Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+            document.dispatchEvent(new Event('visibilitychange'));
+            delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+
+    hide_page()
+    assert track_states()[-1] == "ended", "Recording continued in background"
+    expect(record).to_contain_text("录音检测")
+    record.click()
+    hide_page()
+    page.evaluate("testMic.grant(11)")
+    assert track_states()[-1] == "ended", "Late permission restarted hidden recording"
+    page.keyboard.press("Control+1")
+    expect(page.get_by_test_id("clip-item-background")).to_contain_text("Background clip")
+    page.keyboard.press("Control+4")
+
+    # Send four minutes of virtual samples in one task, crossing the cap mid-block.
+    page.evaluate("""() => {
+        window.AudioWorkletNode = class extends AudioWorkletNode {
+            constructor(...args) {
+                super(...args);
+                testMic.capture = this;
+            }
+        };
+    }""")
+    record.click()
+    page.evaluate("testMic.grant(12)")
+    expect(record).to_contain_text("停止录音")
+    with page.expect_response("**/fluency", timeout=30000) as analysis:
+        page.evaluate("""() => {
+            const node = testMic.capture;
+            const block = new Float32Array(node.context.sampleRate * 7);
+            for (let i = 0; i < 35; i++) node.port.onmessage?.({data: block});
+        }""")
+        assert track_states()[-1] == "ended", "Sample cap did not release the microphone"
+    assert analysis.value.ok
+    assert analysis.value.request.headers["x-sample-rate"] == str(SAMPLE_RATE)
+    assert analysis.value.request.sizes()["requestBodySize"] == 240 * SAMPLE_RATE * 4 < 16 * 1024**2
+    expect(record).to_be_enabled()
+    expect(page.locator("#playback-self-btn")).to_be_enabled()
+
+
 def main() -> None:
     if not HOST_BIN.exists():
         raise FileNotFoundError(f"Release binary missing: {HOST_BIN}. Run `cargo build --workspace --release` first.")
@@ -432,7 +812,7 @@ def main() -> None:
         )
 
         with sync_playwright() as p:
-            launch_kwargs = {"headless": True}
+            launch_kwargs = {"headless": True, "args": ["--use-fake-device-for-media-stream"]}
             if CHROME_BIN:
                 launch_kwargs["executable_path"] = CHROME_BIN
             browser = p.chromium.launch(**launch_kwargs)
@@ -442,6 +822,9 @@ def main() -> None:
             page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
             page.on("pageerror", lambda e: page_errors.append(str(e)))
             page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+            verify_slice_during_import(page, base_url)
+            verify_microphone(page, base_url)
 
             # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)
             page.goto(base_url, wait_until="networkidle")
@@ -713,7 +1096,7 @@ def main() -> None:
             page.keyboard.press("Enter")
             page.wait_for_selector('[data-testid="yt-url-input"]', timeout=2000)
 
-            page.locator('[data-testid="yt-url-input"]').fill("https://www.youtube.com/watch?v=fictclip001")
+            verify_changed_youtube_url(page)
             page.locator('[data-testid="yt-probe-btn"]').click()
             page.wait_for_selector('[data-testid="yt-chapters-list"]', timeout=4000)
             chapters_text = page.locator('[data-testid="yt-chapters-list"]').inner_text()
@@ -738,8 +1121,8 @@ def main() -> None:
             layout_report["1024_en_yt_import"] = check_layout_metrics(page, "1024_en_yt_import")
             page.screenshot(path=str(SHOT_DIR / "10-en-yt-import-1024.png"))
 
-            # Submit import & toggle locale mid-import; verify clip appears and opens cleanly in Stage 2
-            page.locator('[data-testid="yt-import-submit-btn"]').click()
+            # Fail during model download, retry, and switch locale before opening Stage 2.
+            verify_model_download(page, tmp_dir)
             page.wait_for_selector('[data-testid="yt-import-progress"]', timeout=3000)
             page.locator('[data-testid="locale-toggle"]').click()
             page.wait_for_selector('[data-testid="clip-item-yt-fictclip001-0000-0254"]', timeout=8000)

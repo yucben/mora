@@ -25,6 +25,8 @@ import {
 
 const SPEEDS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3];
 const TARGET_REC_SR = 16000;
+// 240 s × 16 kHz × 4 bytes = 15,360,000 bytes, below study-host's 16 MiB limit.
+const MAX_REC_SECONDS = 240;
 const AUDIO_CACHE_LIMIT = 20;
 const YT_CLIP_KINDS = ['podcast', 'interview', 'speech', 'lecture', 'news', 'dialogue'];
 const YT_MIN_WINDOW_SEC = 10;
@@ -66,6 +68,7 @@ const state = {
     kind: 'podcast',
     clipId: '',
     submitting: false,
+    autoSelect: false,
     error: null, // { key, params } | null
     job: null, // { job_id, clip_id, status, stage, progress_pct, clip, error }
     pollTimer: null,
@@ -101,8 +104,8 @@ const state = {
     timerId: null,
   },
   recording: {
-    status: 'idle', // 'idle' | 'recording' | 'analyzing'
-    key: null,
+    status: 'idle', // 'idle' | 'starting' | 'recording' | 'analyzing'
+    mic: null,
     pcm16k: null,
     buffer: null,
     peaks: [],
@@ -761,7 +764,11 @@ const audio = new AudioEngine();
 // Microphone Recorder + Clean 16kHz Mono Resampler
 // ============================================================================
 class MicRecorder {
-  constructor() {
+  // The audio engine has one context. Share module registration, never capture nodes.
+  static workletModule = null;
+
+  constructor(onLimit) {
+    this.onLimit = onLimit;
     this.stream = null;
     this.sourceNode = null;
     this.captureNode = null;
@@ -769,37 +776,37 @@ class MicRecorder {
     this.chunks = [];
     this.sampleRate = 48000;
     this.active = false;
-    this.workletLoaded = false;
   }
 
   async start() {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       throw new Error(t('status.micApiUnavailable'));
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
+    this.active = true;
+    this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
       },
     });
+    // Permission can settle after release(), even after returning to the same sentence.
+    if (!this.active) return this.release();
     const ctx = audio.ensureContext();
     if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => {});
+      await ctx.resume();
+      if (!this.active) return;
     }
 
-    this.stream = stream;
     this.sampleRate = ctx.sampleRate || 48000;
-    this.chunks = [];
-    this.active = true;
-    this.sourceNode = ctx.createMediaStreamSource(stream);
+    this.remainingSamples = Math.floor(this.sampleRate * MAX_REC_SECONDS);
+    this.sourceNode = ctx.createMediaStreamSource(this.stream);
     this.sinkGain = ctx.createGain();
     this.sinkGain.gain.value = 0;
 
-    let usedWorklet = false;
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
       try {
-        if (!this.workletLoaded) {
+        if (!MicRecorder.workletModule) {
           const code = `
             class PcmCaptureProcessor extends AudioWorkletProcessor {
               process(inputs) {
@@ -814,44 +821,47 @@ class MicRecorder {
           `;
           const blob = new Blob([code], { type: 'application/javascript' });
           const url = URL.createObjectURL(blob);
-          try {
-            await ctx.audioWorklet.addModule(url);
-            this.workletLoaded = true;
-          } finally {
-            URL.revokeObjectURL(url);
-          }
+          MicRecorder.workletModule = ctx.audioWorklet.addModule(url)
+            .catch((err) => {
+              MicRecorder.workletModule = null;
+              throw err;
+            })
+            .finally(() => URL.revokeObjectURL(url));
         }
+        await MicRecorder.workletModule;
+        if (!this.active) return;
         const node = new AudioWorkletNode(ctx, 'pcm-capture-processor');
         node.port.onmessage = (ev) => {
-          if (this.active && ev.data instanceof Float32Array) {
-            this.chunks.push(ev.data);
-          }
+          if (ev.data instanceof Float32Array) this.appendSamples(ev.data);
         };
         this.captureNode = node;
-        this.sourceNode.connect(node);
-        node.connect(this.sinkGain);
-        this.sinkGain.connect(ctx.destination);
-        usedWorklet = true;
       } catch {
-        usedWorklet = false;
+        // Fall back only for a request that still owns the microphone.
+        if (!this.active) return;
       }
     }
 
-    if (!usedWorklet) {
+    if (!this.captureNode) {
       const sp = ctx.createScriptProcessor(2048, 1, 1);
       sp.onaudioprocess = (ev) => {
-        if (!this.active) return;
-        const ch0 = ev.inputBuffer.getChannelData(0);
-        this.chunks.push(new Float32Array(ch0));
+        this.appendSamples(ev.inputBuffer.getChannelData(0).slice());
       };
       this.captureNode = sp;
-      this.sourceNode.connect(sp);
-      sp.connect(this.sinkGain);
-      this.sinkGain.connect(ctx.destination);
     }
+    this.sourceNode.connect(this.captureNode);
+    this.captureNode.connect(this.sinkGain);
+    this.sinkGain.connect(ctx.destination);
   }
 
-  stop() {
+  appendSamples(samples) {
+    if (!this.active || !this.remainingSamples || !samples.length) return;
+    const chunk = samples.length > this.remainingSamples ? samples.slice(0, this.remainingSamples) : samples;
+    this.chunks.push(chunk);
+    this.remainingSamples -= chunk.length;
+    if (this.remainingSamples === 0) this.onLimit();
+  }
+
+  release() {
     this.active = false;
     try {
       if (this.sourceNode) this.sourceNode.disconnect();
@@ -887,8 +897,13 @@ class MicRecorder {
     this.sinkGain = null;
     this.stream = null;
 
-    const merged = concatFloat32(this.chunks);
     this.chunks = [];
+  }
+
+  stop() {
+    const chunks = this.chunks;
+    this.release();
+    const merged = concatFloat32(chunks);
     return resampleTo16k(merged, this.sampleRate);
   }
 }
@@ -954,8 +969,6 @@ function computeRmsPeaks(samples, bars = 120) {
   }
   return raw.map((v) => Math.max(0, Math.min(1, v / peakMax)));
 }
-
-const mic = new MicRecorder();
 
 // ============================================================================
 // High-DPI Canvas Waveform Renderer
@@ -1185,12 +1198,16 @@ async function init() {
 }
 
 async function selectClip(clipId, opts = {}) {
+  if (!opts.fromImport) state.ytImport.autoSelect = false;
+  cancelRecording();
   stopChorusing();
   audio.stopAll(true);
   releasePeek(true);
 
   try {
     const data = await api.getClip(clipId);
+    if (opts.fromImport && !state.ytImport.autoSelect) return;
+    if (opts.fromImport) state.stage1RevealText = false;
     state.activeClipId = clipId;
     state.clip = data.clip;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
@@ -1221,14 +1238,23 @@ async function selectClip(clipId, opts = {}) {
   }
 }
 
+function cancelRecording() {
+  const rec = state.recording;
+  if (rec.status === 'idle') return;
+  rec.mic?.release();
+  // Invalidate pending capture and analysis callbacks, preserving completed playback.
+  state.recording = { ...rec, status: 'idle', mic: null };
+  if (dom.statusMessage.textContent === t('status.recordingLive')) setStatus('');
+  updateStage4RecControls();
+  if (rec.status === 'analyzing') renderStage4Fluency();
+}
+
 function resetRecordingForSegment() {
-  if (state.recording.status === 'recording') {
-    mic.stop();
-  }
+  cancelRecording();
   audio.stopSelf();
   state.recording = {
     status: 'idle',
-    key: segKey(),
+    mic: null,
     pcm16k: null,
     buffer: null,
     peaks: [],
@@ -1247,13 +1273,11 @@ async function setStage(nextStage) {
     return;
   }
 
+  if (state.stage === 1) state.ytImport.autoSelect = false;
   // Leaving Stage 4 stops chorusing & active recording
   if (state.stage === 4) {
     stopChorusing();
-    if (state.recording.status === 'recording') {
-      mic.stop();
-      state.recording.status = 'idle';
-    }
+    cancelRecording();
     audio.stopSelf();
   }
 
@@ -1745,8 +1769,11 @@ async function toggleRecording() {
   const seg = currentSegment();
   if (!state.activeClipId || !seg) return;
 
-  if (state.recording.status === 'recording') {
-    const pcm16k = mic.stop();
+  const rec = state.recording;
+  if (rec.status === 'recording') {
+    const pcm16k = rec.mic.stop();
+    rec.mic = null;
+    setStatus('');
     if (!pcm16k || pcm16k.length < 800) {
       state.recording.status = 'idle';
       updateStage4RecControls();
@@ -1758,21 +1785,19 @@ async function toggleRecording() {
     const recBuf = ctx.createBuffer(1, pcm16k.length, TARGET_REC_SR);
     recBuf.copyToChannel(pcm16k, 0);
 
-    const key = segKey();
-    state.recording.key = key;
-    state.recording.pcm16k = pcm16k;
-    state.recording.buffer = recBuf;
-    state.recording.peaks = computeRmsPeaks(pcm16k, 120);
-    state.recording.fluency = null;
-    state.recording.status = 'analyzing';
+    rec.pcm16k = pcm16k;
+    rec.buffer = recBuf;
+    rec.peaks = computeRmsPeaks(pcm16k, 120);
+    rec.fluency = null;
+    rec.status = 'analyzing';
     updateStage4RecControls();
     renderStage4Fluency();
 
     try {
       const report = await api.analyzeFluency(state.activeClipId, seg.id, pcm16k);
-      if (state.recording.key === key) {
-        state.recording.fluency = report;
-        state.recording.status = 'idle';
+      if (state.recording === rec) {
+        rec.fluency = report;
+        rec.status = 'idle';
         updateStage4RecControls();
         renderStage4Fluency();
         const flagLabels = translateFluencyFlags(report)
@@ -1785,25 +1810,33 @@ async function toggleRecording() {
         );
       }
     } catch (err) {
-      state.recording.status = 'idle';
+      if (state.recording !== rec) return;
+      rec.status = 'idle';
       updateStage4RecControls();
+      renderStage4Fluency();
       setStatus(t('status.fluencyFailed', { error: err.message }), 'error');
     }
     return;
   }
 
   // Start recording
+  if (rec.status !== 'idle' || document.hidden) return;
   stopChorusing();
   audio.stopAll(false);
+  rec.status = 'starting';
+  rec.mic = new MicRecorder(() => {
+    if (state.recording === rec && rec.status === 'recording') toggleRecording();
+  });
+  updateStage4RecControls();
   try {
-    await mic.start();
-    state.recording.status = 'recording';
-    state.recording.key = segKey();
+    await rec.mic.start();
+    if (state.recording !== rec) return;
+    rec.status = 'recording';
     updateStage4RecControls();
     setStatus(t('status.recordingLive'), 'info', 0);
   } catch (err) {
-    state.recording.status = 'idle';
-    updateStage4RecControls();
+    if (state.recording !== rec) return;
+    cancelRecording();
     setStatus(
       t('status.micUnavailable', { error: err.message || t('status.micPermissionDenied') }),
       'error',
@@ -2235,6 +2268,7 @@ function renderStage1() {
         className: 'field-select mono',
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
+          state.ytImport.autoSelect = false;
           state.sliceStartId = Number(e.target.value);
           if (state.sliceEndId < state.sliceStartId) state.sliceEndId = state.sliceStartId;
           renderStageContent();
@@ -2255,6 +2289,7 @@ function renderStage1() {
         className: 'field-select mono',
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
+          state.ytImport.autoSelect = false;
           state.sliceEndId = Number(e.target.value);
           if (state.sliceStartId > state.sliceEndId) state.sliceStartId = state.sliceEndId;
           renderStageContent();
@@ -2276,6 +2311,7 @@ function renderStage1() {
       placeholder: t('stage1.sliceTitlePlaceholder', { title: state.clip.title }),
       value: state.sliceTitle,
       onInput: (e) => {
+        state.ytImport.autoSelect = false;
         state.sliceTitle = e.target.value;
       },
     });
@@ -2390,10 +2426,10 @@ function buildYoutubeImportPanel() {
     'aria-label': t('stage1.ytUrlAria'),
     autocomplete: 'off',
     spellcheck: 'false',
-    disabled: running,
+    disabled: yt.submitting || running,
     value: yt.url,
     onInput: (e) => {
-      yt.url = e.target.value;
+      syncYoutubeUrl(e.target.value);
       if (yt.error && (yt.error.key === 'stage1.ytErrEmptyUrl' || yt.error.key === 'stage1.ytErrInvalidUrl')) {
         yt.error = null;
         const errBox = panel.querySelector('[data-testid="yt-import-error"]');
@@ -2583,12 +2619,15 @@ function buildYoutubeImportPanel() {
       },
     });
 
+    const submitKey = yt.error?.key === 'stage1.ytErrImportFailed'
+      ? 'stage1.ytImportRetryBtn'
+      : 'stage1.ytImportSubmitBtn';
     const submitBtn = el('button', {
       type: 'submit',
       className: 'btn btn-primary',
       dataset: { testid: 'yt-import-submit-btn' },
       disabled: !win.valid || busy,
-      text: yt.submitting || running ? t('stage1.ytImportingBtn') : t('stage1.ytImportSubmitBtn'),
+      text: yt.submitting || running ? t('stage1.ytImportingBtn') : t(submitKey),
     });
 
     const importForm = el(
@@ -2598,7 +2637,7 @@ function buildYoutubeImportPanel() {
         dataset: { testid: 'yt-import-form' },
         onSubmit: async (e) => {
           e.preventDefault();
-          await handleYoutubeImportSubmit();
+          await handleYoutubeImportSubmit(urlInput.value);
         },
       },
       [
@@ -2658,6 +2697,27 @@ function buildYoutubeImportPanel() {
   return panel;
 }
 
+function syncYoutubeUrl(value) {
+  const yt = state.ytImport;
+  const previousUrl = yt.probing ? normalizeYoutubeUrl(yt.url).url : yt.probedUrl;
+  const check = normalizeYoutubeUrl(value);
+  yt.url = value;
+  if ((yt.probing || yt.probe) && check.url !== previousUrl) {
+    // Ignore both success and failure from a probe for the previous URL.
+    yt.probeSeq++;
+    yt.probing = false;
+    yt.probe = null;
+    yt.probedUrl = '';
+    yt.clipId = '';
+    yt.job = null;
+    yt.error = null;
+    const saved = captureEditableFocus();
+    renderStageContent();
+    restoreEditableFocus(saved);
+  }
+  return check;
+}
+
 function focusYoutubeUrlInput() {
   const input = document.querySelector('[data-testid="yt-url-input"]');
   if (input && typeof input.focus === 'function' && !input.disabled) {
@@ -2672,6 +2732,7 @@ function toggleYoutubeImportPanel() {
     return;
   }
   state.ytImport.open = !state.ytImport.open;
+  if (!state.ytImport.open) state.ytImport.autoSelect = false;
   renderStageContent();
   if (state.ytImport.open) {
     focusYoutubeUrlInput();
@@ -2691,6 +2752,7 @@ async function openYoutubeImportPanel() {
 function closeYoutubeImportPanel() {
   if (isYtImportRunning()) return;
   state.ytImport.open = false;
+  state.ytImport.autoSelect = false;
   if (state.stage === 1) {
     renderStageContent();
   }
@@ -2849,7 +2911,6 @@ async function finalizeYoutubeImportDone(job) {
   yt.error = null;
   yt.job = null;
   yt.open = false;
-  state.stage1RevealText = false;
 
   try {
     const listData = await api.listClips();
@@ -2862,10 +2923,14 @@ async function finalizeYoutubeImportDone(job) {
   const targetClipId = job?.clip?.id || job?.clip_id || yt.clipId;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
 
-  if (targetClipId) {
-    await selectClip(targetClipId, { autoStage: 1 });
-  } else {
-    renderAll();
+  if (state.stage === 1 && targetClipId && yt.autoSelect) {
+    await selectClip(targetClipId, { fromImport: true });
+  }
+  // Editing the slice can cancel auto-selection while the clip details are loading.
+  if (state.stage === 1 && (!targetClipId || !yt.autoSelect)) {
+    const saved = captureEditableFocus();
+    renderStageContent();
+    restoreEditableFocus(saved);
   }
   setStatus(t('status.ytImportDone', { title: targetTitle }), 'ok', 4200);
 }
@@ -2878,20 +2943,19 @@ function finalizeYoutubeImportError(job, fallbackErr = null) {
   yt.open = true;
 
   const detail = String(job?.error || fallbackErr || '').trim();
-  yt.error = detail
-    ? { key: 'stage1.ytErrImportFailed', params: { error: detail } }
-    : { key: 'stage1.ytErrImportGeneric' };
-
-  setStatus(
-    t('status.ytImportFailed', { error: detail || t('stage1.ytStage.failed') }),
-    'error',
-    4800
-  );
+  yt.error = { key: 'stage1.ytErrImportFailed', params: { error: detail } };
 
   if (state.stage === 1) {
     const saved = captureEditableFocus();
     renderStageContent();
     restoreEditableFocus(saved);
+    dom.stageViewport.querySelector('.import-error')?.scrollIntoView({ block: 'nearest' });
+  } else {
+    setStatus(
+      detail ? t('status.ytImportFailed', { error: detail }) : t('stage1.ytStage.failed'),
+      'error',
+      4800
+    );
   }
 }
 
@@ -2937,9 +3001,11 @@ async function pollYoutubeImportJob(jobId) {
   }
 }
 
-async function handleYoutubeImportSubmit() {
+async function handleYoutubeImportSubmit(url) {
   const yt = state.ytImport;
   if (!yt.probe || yt.probing || yt.submitting || isYtImportRunning()) return;
+  const check = syncYoutubeUrl(url);
+  if (!check.ok || check.url !== yt.probedUrl) return;
 
   const win = evaluateYtWindow(yt.startText, yt.endText, yt.probe.duration_sec);
   if (!win.valid) {
@@ -2956,6 +3022,7 @@ async function handleYoutubeImportSubmit() {
 
   stopYoutubeImportPoll();
   yt.submitting = true;
+  yt.autoSelect = true;
   yt.error = null;
   yt.job = null;
   yt.pollErrorCount = 0;
@@ -2966,7 +3033,7 @@ async function handleYoutubeImportSubmit() {
 
   try {
     const job = await api.startYoutubeImport({
-      url: (yt.probedUrl || yt.url).trim(),
+      url: check.url,
       start_sec: win.startSec,
       end_sec: win.endSec,
       title: clipTitle,
@@ -2989,6 +3056,7 @@ async function handleYoutubeImportSubmit() {
 
     if (state.stage === 1) {
       renderStageContent();
+      dom.stageViewport.querySelector('.import-progress')?.scrollIntoView({ block: 'nearest' });
     }
     if (job.job_id) {
       scheduleYoutubeImportPoll(job.job_id);
@@ -4156,14 +4224,13 @@ function updateStage4RecControls() {
   const rec = state.recording;
   if (recBtn) {
     recBtn.className = 'btn';
+    recBtn.disabled = rec.status === 'starting' || rec.status === 'analyzing';
     if (rec.status === 'recording') {
       recBtn.classList.add('btn-danger-active');
       recBtn.textContent = t('stage4.recStop');
     } else if (rec.status === 'analyzing') {
-      recBtn.disabled = true;
       recBtn.textContent = t('stage4.recAnalyzing');
     } else {
-      recBtn.disabled = false;
       recBtn.classList.add('btn-primary');
       recBtn.textContent = t('stage4.recStart');
     }
@@ -4667,8 +4734,12 @@ function bindShellEvents() {
 
   // Zero-leakage safety: always clear peek on window blur or tab hidden
   window.addEventListener('blur', () => releasePeek());
+  window.addEventListener('pagehide', cancelRecording);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) releasePeek();
+    if (!document.hidden) return;
+    releasePeek();
+    const { status } = state.recording;
+    if (status === 'starting' || status === 'recording') cancelRecording();
   });
 }
 

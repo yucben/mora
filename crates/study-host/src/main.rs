@@ -1,12 +1,10 @@
 //! Thin local HTTP host binary serving `study-core` JSON/WAV APIs and static UI assets.
 
 mod config;
-mod importer;
-mod router;
 
 use crate::config::{parse_cli_args, CliOutcome};
-use crate::importer::ImportConfig;
-use crate::router::{dispatch, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
+use study_host::importer::ImportConfig;
+use study_host::router::{dispatch, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
 use std::io::Read;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -28,6 +26,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    #[cfg(unix)]
+    if let Err(err) = study_host::importer::install_signal_handlers() {
+        eprintln!("error: failed to install shutdown signal handlers: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let server = match Server::http(&bind_addr) {

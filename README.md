@@ -4,11 +4,20 @@
 
 Practice English with short clips. Listen without seeing the transcript, type what you hear, review missed words and weak forms, then record yourself and compare your timing with the original.
 
-Mora runs a local Rust server and a browser interface in Chinese and English. The import worker transcribes audio on your CPU with Whisper. Once a clip is saved, you can practice offline.
+Use the bilingual interface in the Windows desktop app or in a browser with the local Rust server. The import worker transcribes audio on your CPU with Whisper. Once a clip is saved, you can practice offline.
 
 ![Mora highlighting weak forms and contractions in a practice sentence](docs/mora-deep.png)
 
-## Quick start
+## Windows 10/11 x64 preview
+
+1. Sign in to GitHub to download a test build. Open [Windows desktop builds](https://github.com/yucben/mora/actions/workflows/windows.yml), choose a successful run from the project branch and download **Mora-windows-x64** under **Artifacts**. Extract the ZIP.
+2. Double-click the unsigned `Mora_*_x64-setup.exe` installer. Check the build source and the included SHA-256 before running it. Setup installs WebView2 if needed. The installer includes Python, FFmpeg and the transcription runtime.
+3. Open **Mora** from Start. No Mora account is required. Choose **+ Import YouTube**, paste a link you have permission to use and try a 30-second clip. The first import downloads the English speech model from Hugging Face (about 141 MiB). If it fails, reconnect and select **Retry Import**.
+4. Open saved clips offline. Grant microphone access when you want to record. Back up `%LOCALAPPDATA%\com.yucben.mora\clips` before uninstalling. The separate `models` folder holds the model cache.
+
+[Build and test the Windows installer](docs/windows.md)
+
+## Run from source on Linux or WSL
 
 Use Linux or WSL with a current stable Rust toolchain, Python 3.10+, and [uv](https://docs.astral.sh/uv/). From the repository root, run
 
@@ -22,7 +31,7 @@ cargo build --workspace --release --locked
 3. Select a chapter or set a window of 10 seconds to 6 minutes. Start the import. The first run downloads worker dependencies and the `base.en` model.
 4. Select the clip and press `Ctrl+2` to start dictation. Press `Tab` to replay a segment and `Enter` to check your answer. Use `Ctrl+3` for explanations and `Ctrl+4` for recitation. Allow microphone access when you record.
 
-Mora stores clips, transcripts and study notes under `data/clips/`. The entire `data/` directory is ignored by Git. Set `STUDY_UV_BIN` to choose a specific uv executable or `WHISPER_MODEL_DIR` to use an existing faster-whisper model directory.
+The browser version stores clips, transcripts and study notes under `data/clips/`. The entire `data/` directory is ignored by Git. Set `STUDY_UV_BIN` to choose a specific uv executable or `WHISPER_MODEL_DIR` to use an existing faster-whisper model directory.
 
 ## Keyboard shortcuts
 

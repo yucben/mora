@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,10 +47,56 @@ const ALLOWED_KINDS: &[&str] = &[
     "dialogue",
 ];
 
+struct WorkerProcess {
+    child: Child,
+    tree: ProcessTree,
+}
+
+impl WorkerProcess {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        let (child, tree) = ProcessTree::spawn(cmd)?;
+        Ok(Self { child, tree })
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn close_tree(&mut self) {
+        self.tree.close();
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait()
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        self.tree.close();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[path = "unix_group.rs"]
+mod process_tree;
+
+#[cfg(unix)]
+pub use process_tree::install_signal_handlers;
+
+#[cfg(windows)]
+#[path = "windows_job.rs"]
+mod process_tree;
+
+use process_tree::ProcessTree;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportConfig {
     pub worker_script: PathBuf,
     pub worker_cmd: Option<PathBuf>,
+    pub desktop_data: Option<PathBuf>,
+    pub desktop_scratch: Option<PathBuf>,
     pub probe_timeout: Duration,
     pub import_timeout: Duration,
 }
@@ -60,6 +106,8 @@ impl Default for ImportConfig {
         Self {
             worker_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             worker_cmd: None,
+            desktop_data: None,
+            desktop_scratch: None,
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
             import_timeout: Duration::from_secs(DEFAULT_IMPORT_TIMEOUT_SECS),
         }
@@ -171,6 +219,7 @@ pub struct ImportManager {
     config: ImportConfig,
     jobs: Arc<Mutex<HashMap<String, ImportJobSnapshot>>>,
     next_seq: AtomicU64,
+    probe_slot: Mutex<()>,
 }
 
 impl ImportManager {
@@ -180,6 +229,7 @@ impl ImportManager {
             config,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             next_seq: AtomicU64::new(1),
+            probe_slot: Mutex::new(()),
         }
     }
 
@@ -190,26 +240,31 @@ impl ImportManager {
 
     pub fn probe_url(&self, raw_url: &str) -> Result<ProbeResult, ImportError> {
         let url = validate_youtube_url(raw_url).map_err(ImportError::BadRequest)?;
+        // A changed link can invalidate a pending UI request before yt-dlp exits.
+        let _slot = self.probe_slot.try_lock().map_err(|_| {
+            ImportError::Busy("A video lookup is in progress. Try again shortly.".into())
+        })?;
         let mut cmd = build_probe_command(&self.config, &url);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
+        let mut worker = WorkerProcess::spawn(&mut cmd)
             .map_err(|e| ImportError::WorkerFailed(format!("failed to spawn probe worker: {e}")))?;
 
-        let stdout_handle = spawn_bounded_reader(child.stdout.take(), MAX_PIPE_BYTES);
-        let stderr_handle = spawn_bounded_reader(child.stderr.take(), MAX_PIPE_BYTES);
+        let stdout_handle = spawn_bounded_reader(worker.child.stdout.take(), MAX_PIPE_BYTES);
+        let stderr_handle = spawn_bounded_reader(worker.child.stderr.take(), MAX_PIPE_BYTES);
 
         let deadline = Instant::now() + self.config.probe_timeout;
         let exit_status = loop {
-            match child.try_wait() {
+            match worker.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        worker.close_tree();
+                        let _ = worker.wait();
+                        let _ = join_reader(stdout_handle);
+                        let _ = join_reader(stderr_handle);
                         return Err(ImportError::Timeout(format!(
                             "probe timed out after {}s",
                             self.config.probe_timeout.as_secs()
@@ -218,14 +273,17 @@ impl ImportManager {
                     thread::sleep(POLL_INTERVAL);
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    worker.close_tree();
+                    let _ = worker.wait();
+                    let _ = join_reader(stdout_handle);
+                    let _ = join_reader(stderr_handle);
                     return Err(ImportError::WorkerFailed(format!(
                         "failed while waiting for probe worker: {e}"
                     )));
                 }
             }
         };
+        worker.close_tree();
 
         let stdout_bytes = join_reader(stdout_handle);
         let stderr_bytes = join_reader(stderr_handle);
@@ -329,8 +387,8 @@ fn run_import_job(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let mut worker = match WorkerProcess::spawn(&mut cmd) {
+        Ok(worker) => worker,
         Err(e) => {
             mark_job_error(
                 &jobs,
@@ -341,21 +399,23 @@ fn run_import_job(
         }
     };
 
-    let stdout_handle = spawn_bounded_reader(child.stdout.take(), MAX_PIPE_BYTES);
+    let stdout_handle = spawn_bounded_reader(worker.child.stdout.take(), MAX_PIPE_BYTES);
     let stderr_handle = spawn_progress_stderr_reader(
-        child.stderr.take(),
+        worker.child.stderr.take(),
         Arc::clone(&jobs),
         job_id.clone(),
     );
 
     let deadline = Instant::now() + config.import_timeout;
     let exit_status = loop {
-        match child.try_wait() {
+        match worker.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    worker.close_tree();
+                    let _ = worker.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     mark_job_error(
                         &jobs,
                         &job_id,
@@ -369,8 +429,10 @@ fn run_import_job(
                 thread::sleep(POLL_INTERVAL);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                worker.close_tree();
+                let _ = worker.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 mark_job_error(
                     &jobs,
                     &job_id,
@@ -380,6 +442,7 @@ fn run_import_job(
             }
         }
     };
+    worker.close_tree();
 
     let stderr_tail = stderr_handle.join().unwrap_or_default();
     let stdout_bytes = join_reader(stdout_handle);
@@ -554,9 +617,23 @@ fn resolve_uv_bin_with(env_val: Option<String>, fallback_path: Option<&Path>) ->
     PathBuf::from("uv")
 }
 
+fn desktop_command(config: &ImportConfig, executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
+    if let Some(root) = &config.desktop_data {
+        cmd.env_remove("WHISPER_MODEL_DIR")
+            .env("MORA_MODEL_CACHE", root.join("models"))
+            .env_remove("MORA_IMPORT_TEMP")
+            .env("YTDLP_NO_PLUGINS", "1");
+        if let Some(dir) = &config.desktop_scratch {
+            cmd.env("MORA_IMPORT_TEMP", dir);
+        }
+    }
+    cmd
+}
+
 fn build_probe_command(config: &ImportConfig, url: &str) -> Command {
     if let Some(worker_cmd) = &config.worker_cmd {
-        let mut cmd = Command::new(worker_cmd);
+        let mut cmd = desktop_command(config, worker_cmd);
         cmd.args(["probe", "--url", url]);
         cmd
     } else {
@@ -577,7 +654,7 @@ fn build_import_command(
     let end_str = format!("{}", req.end_sec);
 
     if let Some(worker_cmd) = &config.worker_cmd {
-        let mut cmd = Command::new(worker_cmd);
+        let mut cmd = desktop_command(config, worker_cmd);
         cmd.args([
             "import",
             "--url",
@@ -867,6 +944,16 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_probe_cannot_start_a_worker() {
+        let manager = ImportManager::new(ClipStore::new("unused"), ImportConfig::default());
+        let _pending = manager.probe_slot.lock().unwrap();
+        assert!(matches!(
+            manager.probe_url(&valid_import_req().url),
+            Err(ImportError::Busy(_))
+        ));
+    }
 
     fn valid_import_req() -> ImportClipRequest {
         ImportClipRequest {

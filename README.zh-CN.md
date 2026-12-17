@@ -8,7 +8,16 @@ Mora 是一款在本机运行的英语精听工具。选一小段英文访谈，
 
 ![Mora 精解页标出了英文原句中的弱读词和缩读形式，下方有中文讲解](docs/mora-deep.png)
 
-## 启动 Mora
+## Windows 10/11 x64 预览版
+
+1. 登录 GitHub，打开 [Windows 构建记录](https://github.com/yucben/mora/actions/workflows/windows.yml)。选项目分支上构建成功的记录，在 **Artifacts** 下下载 **Mora-windows-x64**，解压 ZIP。
+2. 预览版安装包尚未签名。核对构建来源和随附的 SHA-256 校验值后，双击 `Mora_*_x64-setup.exe`。安装包已包含 Python、FFmpeg 和转写程序。如果电脑缺少 WebView2，安装程序会联网补齐。
+3. 从开始菜单打开 **Mora**，直接开始选片。使用 Mora 无需登录。第一次导入会从 Hugging Face 下载约 141 MiB 的英文语音模型。如果下载中断，恢复网络后点 **重试导入**，选好的时间范围会保留。
+4. 已保存的片段可以离线练习。录音时请允许麦克风访问。卸载前请备份 `%LOCALAPPDATA%\com.yucben.mora\clips`，同级的 `models` 目录存放模型缓存。
+
+[Windows 安装包构建与验证](docs/windows.md)
+
+## 在 Linux 或 WSL 中从源码启动
 
 在 Linux 或 Windows 的 WSL 中准备好 Git、[Rust 稳定版](https://rustup.rs/)、Python 3.10 或更高版本，以及 [uv](https://docs.astral.sh/uv/)。在终端运行以下命令。
 
@@ -29,7 +38,7 @@ cargo build --workspace --release --locked
 
 选择一个章节，或手动填写开始和结束时间。每次可以截取 **10 秒到 6 分钟**。第一次可以先选 30 秒，例如从 `01:00` 到 `01:30`，然后点击 **导入为本地片段**。
 
-首次导入需要联网下载依赖和 Whisper 的 `base.en` 模型。Mora 在本机用 CPU 转写音频，按语句切分。片段保存后就可以离线练习。
+首次导入需要联网下载 Whisper 的 `base.en` 模型。从源码启动时，uv 还会下载导入依赖。Mora 在本机用 CPU 转写音频，按语句切分。片段保存后就可以离线练习。
 
 ### 2. 盲听
 
@@ -64,7 +73,7 @@ cargo build --workspace --release --locked
 
 ## 本地数据
 
-每个片段在 `data/clips/` 下都有自己的目录。备份练习资料时，复制整个 `data/clips/` 目录即可。
+Windows 桌面版把片段存放在 `%LOCALAPPDATA%\com.yucben.mora\clips`，源码版保存在 `data/clips/`。每个片段独占一个子目录。备份练习资料时，复制整个 `clips` 目录即可。
 
 | 文件 | 内容 |
 | --- | --- |

@@ -9,14 +9,19 @@ Run:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
+import types
 from unittest import mock
 import unittest
+import urllib.error
 import wave
 
 import numpy as np
@@ -42,7 +47,6 @@ class TestUrlValidation(unittest.TestCase):
     def test_accepts_valid_youtube_urls(self) -> None:
         valid_urls = [
             "https://www.youtube.com/watch?v=8_DemoVid42",
-            "https://www.youtube.com/watch?v=8_DemoVid42&t=120s&list=PL123",
             "https://youtube.com/watch?v=abcDEF123_-",
             "https://m.youtube.com/watch?v=8_DemoVid42",
             "https://music.youtube.com/watch?v=8_DemoVid42",
@@ -54,6 +58,20 @@ class TestUrlValidation(unittest.TestCase):
         for url in valid_urls:
             with self.subTest(url=url):
                 self.assertEqual(iw.validate_youtube_url(url), url)
+
+    def test_watch_url_drops_playlist_list_and_index_params(self) -> None:
+        self.assertEqual(
+            iw.validate_youtube_url(
+                "https://www.youtube.com/watch?v=8_DemoVid42&list=PL123&index=4"
+            ),
+            "https://www.youtube.com/watch?v=8_DemoVid42",
+        )
+        self.assertEqual(
+            iw.validate_youtube_url(
+                "https://music.youtube.com/watch?v=8_DemoVid42&t=120s&list=RD123&index=2"
+            ),
+            "https://music.youtube.com/watch?v=8_DemoVid42",
+        )
 
     def test_rejects_invalid_and_unsafe_urls(self) -> None:
         invalid_urls = [
@@ -763,6 +781,939 @@ class TestAtomicClipWriteAndCli(unittest.TestCase):
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "segments.json").is_file())
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "audio.wav").is_file())
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "blindspots.md").is_file())
+
+    def test_import_succeeds_when_temp_cleanup_fails_after_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            fake_info = {
+                "id": "8_DemoVid42",
+                "title": "Software Factories",
+                "channel": "AI Engineering",
+                "duration": 5561,
+                "formats": [
+                    {
+                        "format_id": "234-20",
+                        "ext": "mp4",
+                        "vcodec": "none",
+                        "acodec": None,
+                        "protocol": "m3u8_native",
+                        "language": "en-US",
+                        "format_note": "English (US) original (default), high",
+                        "url": "https://manifest.googlevideo.com/fake.m3u8",
+                    }
+                ],
+            }
+
+            def fake_hls(chosen, start_sec, end_sec, tmp_dir: Path, wav_path: Path) -> None:
+                iw.emit_progress("downloading", 35)
+                _write_test_wav(wav_path, duration_sec=end_sec - start_sec)
+
+            fake_words = [
+                iw.WordTok("Welcome", 0.2, 0.7),
+                iw.WordTok("to", 0.75, 0.9),
+                iw.WordTok("Nora", 0.95, 1.4),
+                iw.WordTok("Reed's", 1.45, 1.9),
+                iw.WordTok("software", 2.0, 2.5),
+                iw.WordTok("factory.", 2.55, 3.2),
+            ]
+            out = io.StringIO()
+            err = io.StringIO()
+            real_rmtree = shutil.rmtree
+            cleanup_failures: list[str] = []
+
+            def busy_rmtree(path, *args, **kwargs):
+                cleanup_failures.append(os.fspath(path))
+                if kwargs.get("ignore_errors"):
+                    return None
+                onexc = kwargs.get("onexc") or kwargs.get("onerror")
+                if onexc is not None:
+                    onexc(os.unlink, path, OSError("simulated busy temp cleanup"))
+                    return None
+                raise OSError("simulated busy temp cleanup")
+
+            try:
+                with (
+                    mock.patch.object(iw, "_extract_youtube_info", return_value=fake_info),
+                    mock.patch.object(iw, "_download_hls_to_wav", side_effect=fake_hls),
+                    mock.patch.object(iw, "transcribe_wav_local", return_value=fake_words),
+                    mock.patch.object(iw.shutil, "rmtree", side_effect=busy_rmtree),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = iw.main([
+                        "import",
+                        "--url", "https://www.youtube.com/watch?v=8_DemoVid42",
+                        "--start", "0",
+                        "--end", "15",
+                        "--clip-id", "yt-8-demovid42-0000-0015",
+                        "--title", "Software Factory Intro",
+                        "--clips-dir", str(clips_dir),
+                    ])
+            finally:
+                for path in cleanup_failures:
+                    if os.path.exists(path):
+                        real_rmtree(path, ignore_errors=True)
+
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertTrue(cleanup_failures)
+            self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "segments.json").is_file())
+
+
+class TestPinnedBaseEnModelPreparation(unittest.TestCase):
+    def _fake_specs(self):
+        contents = {
+            "config.json": b"config",
+            "model.bin": b"model-weights",
+            "tokenizer.json": b"tokenizer-json",
+            "vocabulary.txt": b"vocab-txt",
+        }
+        specs = tuple(
+            iw.ModelFileSpec(name, len(data), hashlib.sha256(data).hexdigest())
+            for name, data in contents.items()
+        )
+        return specs, contents
+
+    def _response(self, data: bytes):
+        class _Resp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+                self._pos = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                if self._pos >= len(self._payload):
+                    return b""
+                if size is None or size < 0:
+                    size = len(self._payload) - self._pos
+                chunk = self._payload[self._pos : self._pos + max(1, min(size, 3))]
+                self._pos += len(chunk)
+                return chunk
+
+        return _Resp(data)
+
+    def _ranged_response(self, data: bytes, *, status: int = 200, content_range: str | None = None):
+        resp = io.BytesIO(data)
+        resp.status = status
+        resp.headers = {"Content-Range": content_range} if content_range else {}
+        return resp
+
+    def test_stale_part_cleanup_only_removes_known_model_parts(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            model_dir = cache_root / "base.en"
+            model_dir.mkdir(parents=True)
+            for spec in specs:
+                (model_dir / spec.name).write_bytes(contents[spec.name])
+
+            targeted = [
+                model_dir / f"{spec.name}.part-abcd1234" for spec in specs
+            ]
+            untouched = [
+                model_dir / "unrelated.bin.part-abcd1234",
+                model_dir / "notes.txt.part-12345678",
+                model_dir / "model.bin.part-",
+                model_dir / "model.bin.part-bad.suffix",
+                model_dir / "config.json.part-keep-dir",
+            ]
+            for path in targeted + untouched[:-1]:
+                path.write_bytes(b"stale")
+            untouched[-1].mkdir()
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    opener=lambda *a, **k: (_ for _ in ()).throw(
+                        AssertionError("complete cache must not hit network")
+                    ),
+                    sleep=lambda _: None,
+                )
+
+            for path in targeted:
+                self.assertFalse(path.exists(), path.name)
+            for path in untouched:
+                self.assertTrue(path.exists(), path.name)
+
+    def test_real_pinned_constants_match_fixed_source_and_hashes(self) -> None:
+        self.assertEqual(
+            iw.BASE_EN_REVISION,
+            "3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+        )
+        self.assertEqual(
+            iw.BASE_EN_RESOLVE_BASE,
+            "https://huggingface.co/Systran/faster-whisper-base.en/resolve/"
+            "3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+        )
+        names = {spec.name: spec for spec in iw.BASE_EN_FILES}
+        self.assertEqual(
+            set(names),
+            {"config.json", "model.bin", "tokenizer.json", "vocabulary.txt"},
+        )
+        self.assertEqual(names["model.bin"].size, 145216508)
+        self.assertEqual(
+            names["model.bin"].sha256,
+            "2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef",
+        )
+        for spec in iw.BASE_EN_FILES:
+            self.assertEqual(len(spec.sha256), 64)
+            self.assertTrue(all(c in "0123456789abcdef" for c in spec.sha256))
+
+    def test_downloads_pinned_urls_emits_model_progress_and_reuses_cache_offline(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "model-cache"
+            requested: list[str] = []
+
+            def fake_open(req, timeout=30.0):
+                self.assertEqual(timeout, 30.0)
+                url = req.full_url
+                requested.append(url)
+                name = url.rsplit("/", 1)[-1]
+                return self._response(contents[name])
+
+            progress: list[int] = []
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                model_dir = iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    progress=progress.append,
+                    retries=0,
+                    retry_delay=0.0,
+                    opener=fake_open,
+                    sleep=lambda _: None,
+                )
+
+            self.assertEqual(Path(model_dir), cache_root / "base.en")
+            expected_urls = {
+                f"{iw.BASE_EN_RESOLVE_BASE}/{spec.name}" for spec in specs
+            }
+            self.assertEqual(set(requested), expected_urls)
+            self.assertEqual(len(requested), len(specs))
+            for spec in specs:
+                self.assertEqual(
+                    (cache_root / "base.en" / spec.name).read_bytes(),
+                    contents[spec.name],
+                )
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                self.assertTrue(iw.is_model_cache_complete(cache_root / "base.en"))
+
+            self.assertEqual(progress[0], 36)
+            self.assertEqual(progress[-1], 49)
+            self.assertTrue(all(36 <= pct <= 49 for pct in progress))
+            self.assertEqual(progress, sorted(progress))
+
+            # Second call must reuse the complete cache with zero network access.
+            def fail_open(*_args, **_kwargs):
+                raise AssertionError("offline cache reuse must not touch the network")
+
+            reuse_progress: list[int] = []
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                reused = iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    progress=reuse_progress.append,
+                    opener=fail_open,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(Path(reused), cache_root / "base.en")
+            self.assertEqual(reuse_progress, [])
+
+    def test_env_cache_dir_with_direct_base_en_files_is_reused_offline(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            for spec in specs:
+                (cache_root / spec.name).write_bytes(contents[spec.name])
+
+            progress: list[int] = []
+
+            def fail_open(*_args, **_kwargs):
+                raise AssertionError("complete cache must reuse offline")
+
+            with (
+                mock.patch.object(iw, "BASE_EN_FILES", specs),
+                mock.patch.dict(os.environ, {iw.MORA_MODEL_CACHE_ENV: str(cache_root)}),
+            ):
+                model_dir = iw.ensure_base_en_model(
+                    progress=progress.append,
+                    opener=fail_open,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(Path(model_dir), cache_root)
+            self.assertEqual(progress, [])
+
+    def test_temporarily_locked_model_renames_without_redownload(self) -> None:
+        specs, contents = self._fake_specs()
+        spec = specs[0]
+        opener = mock.Mock(return_value=self._response(contents[spec.name]))
+        replace = os.replace
+        attempts = []
+
+        def locked_once(src, dst):
+            attempts.append(src)
+            if len(attempts) == 1:
+                raise PermissionError("scanning")
+            replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("os.replace", side_effect=locked_once):
+            dest = Path(tmp) / spec.name
+            iw._download_model_file(
+                "https://example.test/config.json", dest, spec, timeout=30,
+                retries=1, retry_delay=0, opener=opener, sleep=lambda _: None,
+                on_progress=lambda _: None,
+            )
+            self.assertEqual(dest.read_bytes(), contents[spec.name])
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0], attempts[1])
+            opener.assert_called_once()
+
+    def test_corrupt_cached_file_is_redownloaded_only(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                initial_requests: list[str] = []
+                iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    opener=lambda req, timeout=30.0: (
+                        initial_requests.append(req.full_url) or self._response(contents[req.full_url.rsplit('/', 1)[-1]])
+                    ),
+                    retries=0,
+                    retry_delay=0.0,
+                    sleep=lambda _: None,
+                )
+                model_path = cache_root / "base.en" / "model.bin"
+                model_path.write_bytes(b"x" * specs[1].size)
+
+                redo_requests: list[str] = []
+                iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    opener=lambda req, timeout=30.0: (
+                        redo_requests.append(req.full_url) or self._response(contents[req.full_url.rsplit('/', 1)[-1]])
+                    ),
+                    retries=0,
+                    retry_delay=0.0,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(
+                redo_requests,
+                [f"{iw.BASE_EN_RESOLVE_BASE}/model.bin"],
+            )
+            self.assertEqual(model_path.read_bytes(), contents["model.bin"])
+            self.assertEqual(list((cache_root / "base.en").glob("*.part-*")), [])
+
+    def test_retries_after_timeout_and_cleans_partial_files(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[str] = []
+            sleeps: list[float] = []
+
+            def flaky_open(req, timeout=30.0):
+                calls.append(req.full_url)
+                if len(calls) == 1:
+                    raise TimeoutError("simulated read timeout")
+                name = req.full_url.rsplit("/", 1)[-1]
+                return self._response(contents[name])
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                model_dir = iw.ensure_base_en_model(
+                    cache_root=Path(tmp),
+                    opener=flaky_open,
+                    retries=2,
+                    retry_delay=0.25,
+                    sleep=sleeps.append,
+                )
+            self.assertEqual(Path(model_dir), Path(tmp) / "base.en")
+            self.assertEqual(len(calls), len(specs) + 1)
+            self.assertEqual(sleeps, [0.25])
+            self.assertEqual(list((Path(tmp) / "base.en").glob("*.part-*")), [])
+            for spec in specs:
+                self.assertEqual(
+                    (Path(tmp) / "base.en" / spec.name).read_bytes(),
+                    contents[spec.name],
+                )
+
+    def test_exhausted_retries_and_hash_mismatch_raise_media_error(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[str] = []
+
+            def always_timeout(req, timeout=30.0):
+                calls.append(req.full_url)
+                raise TimeoutError("network timeout")
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                with self.assertRaises(iw.MediaError):
+                    iw.ensure_base_en_model(
+                        cache_root=Path(tmp),
+                        opener=always_timeout,
+                        retries=1,
+                        retry_delay=0.0,
+                        sleep=lambda _: None,
+                    )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(list((Path(tmp)).glob("**/*.part-*")), [])
+
+        one_spec = (iw.ModelFileSpec("config.json", len(b"good"), hashlib.sha256(b"good").hexdigest()),)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(iw, "BASE_EN_FILES", one_spec):
+                with self.assertRaises(iw.MediaError) as ctx:
+                    iw.ensure_base_en_model(
+                        cache_root=Path(tmp),
+                        opener=lambda req, timeout=30.0: self._response(b"evil"),
+                        retries=0,
+                        retry_delay=0.0,
+                        sleep=lambda _: None,
+                    )
+            self.assertIn("sha256 mismatch", str(ctx.exception))
+            self.assertFalse((Path(tmp) / "base.en" / "config.json").exists())
+
+    def test_short_read_resumes_from_part_with_range(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "config.json"
+            ranges: list[str | None] = []
+            progress: list[int] = []
+
+            def fake_open(req, timeout=30.0):
+                ranges.append(req.get_header("Range"))
+                if len(ranges) == 1:
+                    return self._ranged_response(payload[:6], status=200)
+                return self._ranged_response(
+                    payload[6:],
+                    status=206,
+                    content_range=f"bytes 6-{len(payload) - 1}/{len(payload)}",
+                )
+
+            iw._download_model_file(
+                "https://example.test/config.json",
+                dest,
+                spec,
+                timeout=30.0,
+                retries=1,
+                retry_delay=0.0,
+                opener=fake_open,
+                sleep=lambda _: None,
+                on_progress=progress.append,
+            )
+            self.assertEqual(ranges, [None, "bytes=6-"])
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
+            self.assertEqual(progress, sorted(progress))
+
+    def test_ignored_range_200_overwrites_part_from_scratch(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "config.json"
+            ranges: list[str | None] = []
+            progress: list[int] = []
+
+            def fake_open(req, timeout=30.0):
+                ranges.append(req.get_header("Range"))
+                if len(ranges) == 1:
+                    return self._ranged_response(payload[:5], status=200)
+                return self._ranged_response(payload, status=200)
+
+            iw._download_model_file(
+                "https://example.test/config.json",
+                dest,
+                spec,
+                timeout=30.0,
+                retries=1,
+                retry_delay=0.0,
+                opener=fake_open,
+                sleep=lambda _: None,
+                on_progress=progress.append,
+            )
+            self.assertEqual(ranges, [None, "bytes=5-"])
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
+            self.assertEqual(progress, sorted(progress))
+
+    def test_bad_content_range_is_rejected_without_touching_existing_file(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        for bad_range in (
+            "bytes 0-15/16",
+            "bytes 5-15/17",
+            "bytes 5-15/*",
+            "bytes */16",
+        ):
+            with self.subTest(bad_range=bad_range), tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "config.json"
+                dest.write_bytes(b"keep-me")
+                calls = 0
+
+                def fake_open(req, timeout=30.0):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return self._ranged_response(payload[:5], status=200)
+                    return self._ranged_response(
+                        payload[5:], status=206, content_range=bad_range
+                    )
+
+                with self.assertRaises(iw.MediaError):
+                    iw._download_model_file(
+                        "https://example.test/config.json",
+                        dest,
+                        spec,
+                        timeout=30.0,
+                        retries=1,
+                        retry_delay=0.0,
+                        opener=fake_open,
+                        sleep=lambda _: None,
+                        on_progress=lambda _: None,
+                    )
+                self.assertEqual(calls, 2)
+                self.assertEqual(dest.read_bytes(), b"keep-me")
+                self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
+
+    def test_short_read_resume_exhaustion_cleans_part(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "config.json"
+            ranges: list[str | None] = []
+
+            def fake_open(req, timeout=30.0):
+                ranges.append(req.get_header("Range"))
+                if len(ranges) == 1:
+                    return self._ranged_response(payload[:4], status=200)
+                return self._ranged_response(
+                    payload[4:8], status=206, content_range="bytes 4-7/16"
+                )
+
+            with self.assertRaises(iw.MediaError):
+                iw._download_model_file(
+                    "https://example.test/config.json",
+                    dest,
+                    spec,
+                    timeout=30.0,
+                    retries=1,
+                    retry_delay=0.0,
+                    opener=fake_open,
+                    sleep=lambda _: None,
+                    on_progress=lambda _: None,
+                )
+            self.assertEqual(ranges, [None, "bytes=4-"])
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
+
+
+class TestPackagedModelFlowAndSelfTest(unittest.TestCase):
+    def _fake_info(self) -> dict:
+        return {
+            "id": "8_DemoVid42",
+            "title": "Software Factories",
+            "channel": "AI Engineering",
+            "duration": 5561,
+            "formats": [
+                {
+                    "format_id": "234-20",
+                    "ext": "mp4",
+                    "vcodec": "none",
+                    "acodec": None,
+                    "protocol": "m3u8_native",
+                    "language": "en-US",
+                    "format_note": "English (US) original (default), high",
+                    "url": "https://manifest.googlevideo.com/fake.m3u8",
+                }
+            ],
+        }
+
+    def _fake_words(self):
+        return [
+            iw.WordTok("Welcome", 0.2, 0.7),
+            iw.WordTok("to", 0.75, 0.9),
+            iw.WordTok("Nora", 0.95, 1.4),
+            iw.WordTok("Reed's", 1.45, 1.9),
+            iw.WordTok("software", 2.0, 2.5),
+            iw.WordTok("factory.", 2.55, 3.2),
+        ]
+
+    def test_packaged_import_prepares_model_before_transcribing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            model_dir = Path(tmp) / "model-cache" / "base.en"
+            seen_model_paths: list[str] = []
+
+            def fake_hls(chosen, start_sec, end_sec, tmp_dir: Path, wav_path: Path) -> None:
+                iw.emit_progress("downloading", 35)
+                _write_test_wav(wav_path, duration_sec=end_sec - start_sec)
+
+            def fake_ensure(**kwargs):
+                cb = kwargs.get("progress")
+                for pct in (36, 43, 49):
+                    if cb is not None:
+                        cb(pct)
+                return str(model_dir)
+
+            def fake_transcribe(audio, model_path: str):
+                seen_model_paths.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "is_packaged_app", return_value=True),
+                mock.patch.object(iw, "ensure_base_en_model", side_effect=fake_ensure),
+                mock.patch.object(iw, "_extract_youtube_info", return_value=self._fake_info()),
+                mock.patch.object(iw, "_download_hls_to_wav", side_effect=fake_hls),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main([
+                    "import",
+                    "--url", "https://www.youtube.com/watch?v=8_DemoVid42",
+                    "--start", "0",
+                    "--end", "15",
+                    "--clip-id", "yt-8-demovid42-0000-0015",
+                    "--title", "Software Factory Intro",
+                    "--clips-dir", str(clips_dir),
+                ])
+
+            self.assertEqual(rc, 0, err.getvalue())
+            progress_lines = [ln for ln in err.getvalue().splitlines() if ln.startswith("PROGRESS:")]
+            self.assertEqual(progress_lines, [
+                'PROGRESS:{"stage":"downloading","progress_pct":15}',
+                'PROGRESS:{"stage":"downloading","progress_pct":35}',
+                'PROGRESS:{"stage":"model","progress_pct":36}',
+                'PROGRESS:{"stage":"model","progress_pct":43}',
+                'PROGRESS:{"stage":"model","progress_pct":49}',
+                'PROGRESS:{"stage":"transcribing","progress_pct":50}',
+                'PROGRESS:{"stage":"segmenting","progress_pct":82}',
+                'PROGRESS:{"stage":"writing","progress_pct":95}',
+            ])
+            self.assertEqual(seen_model_paths, [str(model_dir)])
+            self.assertEqual(json.loads(out.getvalue())["segment_count"], 1)
+
+    def test_packaged_import_with_explicit_model_skips_base_en_preparation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            seen_model_paths: list[str] = []
+
+            def fake_hls(chosen, start_sec, end_sec, tmp_dir: Path, wav_path: Path) -> None:
+                iw.emit_progress("downloading", 35)
+                _write_test_wav(wav_path, duration_sec=end_sec - start_sec)
+
+            def fake_transcribe(audio, model_path: str):
+                seen_model_paths.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "is_packaged_app", return_value=True),
+                mock.patch.object(iw, "ensure_base_en_model", side_effect=AssertionError("must not prepare base.en")),
+                mock.patch.object(iw, "_extract_youtube_info", return_value=self._fake_info()),
+                mock.patch.object(iw, "_download_hls_to_wav", side_effect=fake_hls),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main([
+                    "import",
+                    "--url", "https://www.youtube.com/watch?v=8_DemoVid42",
+                    "--start", "0",
+                    "--end", "15",
+                    "--clip-id", "yt-8-demovid42-0000-0015",
+                    "--title", "Software Factory Intro",
+                    "--clips-dir", str(clips_dir),
+                    "--whisper-model", "/custom/model",
+                ])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(seen_model_paths, ["/custom/model"])
+            self.assertNotIn('"stage":"model"', err.getvalue())
+
+    def test_self_test_outputs_json_text_and_measurements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "controlled.wav"
+            _write_test_wav(wav, duration_sec=1.5)
+            seen_model_paths: list[str] = []
+
+            def fake_transcribe(audio, model_path: str):
+                seen_model_paths.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main(["self-test", "--wav", str(wav)])
+
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(len(out.getvalue().strip().splitlines()), 1)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["text"], "Welcome to Nora Reed's software factory.")
+            self.assertEqual(result["word_count"], 6)
+            self.assertEqual(result["wav_duration_ms"], 1500)
+            self.assertEqual(result["sample_rate"], 16000)
+            self.assertEqual(result["model"], "base.en")
+            self.assertEqual(seen_model_paths, ["base.en"])
+            for key in (
+                "wav_load_ms",
+                "model_prepare_ms",
+                "transcribe_ms",
+                "total_ms",
+                "real_time_factor",
+            ):
+                self.assertIn(key, result)
+                self.assertIn(key, result["measurements"])
+                self.assertIsInstance(result[key], (int, float))
+            self.assertEqual(result["measurements"]["word_count"], 6)
+            self.assertEqual(result["first_word_start_sec"], 0.2)
+            self.assertEqual(result["last_word_end_sec"], 3.2)
+            self.assertEqual(len(result["words"]), 6)
+
+    def test_self_test_packaged_prepares_model_with_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "controlled.wav"
+            _write_test_wav(wav, duration_sec=1.0)
+            model_dir = Path(tmp) / "models" / "base.en"
+            seen: list[str] = []
+
+            def fake_ensure(**kwargs):
+                cb = kwargs.get("progress")
+                if cb is not None:
+                    cb(36)
+                    cb(49)
+                return str(model_dir)
+
+            def fake_transcribe(audio, model_path: str):
+                seen.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "is_packaged_app", return_value=True),
+                mock.patch.object(iw, "ensure_base_en_model", side_effect=fake_ensure),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main(["self-test", "--wav", str(wav)])
+
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(seen, [str(model_dir)])
+            progress_lines = [ln for ln in err.getvalue().splitlines() if ln.startswith("PROGRESS:")]
+            self.assertEqual(progress_lines, [
+                'PROGRESS:{"stage":"model","progress_pct":36}',
+                'PROGRESS:{"stage":"model","progress_pct":49}',
+            ])
+            self.assertEqual(json.loads(out.getvalue())["text"], "Welcome to Nora Reed's software factory.")
+
+    def test_self_test_rejects_missing_or_invalid_wav_with_clean_stdout(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = iw.main(["self-test", "--wav", "/tmp/definitely-missing-mora.wav"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("ERROR:", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.wav"
+            bad.write_bytes(b"not a wav")
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = iw.main(["self-test", "--wav", str(bad)])
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("ERROR:", err.getvalue())
+
+
+class TestMediaErrorSanitization(unittest.TestCase):
+    SENSITIVE_URL = (
+        "https://203.0.113.9/api/v1/stream/seg.ts"
+        "?expire=9999&sig=TOPSECRET&ip=198.51.100.7"
+    )
+
+    def test_hls_http_error_hides_signed_url_and_ip_keeps_status(self) -> None:
+        err = urllib.error.HTTPError(
+            self.SENSITIVE_URL, 403, "Forbidden", {}, None
+        )
+        with (
+            mock.patch.object(iw.urllib.request, "urlopen", side_effect=err),
+            mock.patch.object(iw.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._http_get_bytes(self.SENSITIVE_URL, retries=0)
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 403", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_hls_network_timeout_hides_url_keeps_type(self) -> None:
+        with (
+            mock.patch.object(
+                iw.urllib.request,
+                "urlopen",
+                side_effect=urllib.error.URLError(TimeoutError("timed out")),
+            ),
+            mock.patch.object(iw.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._http_get_bytes(self.SENSITIVE_URL, retries=0)
+        msg = str(ctx.exception)
+        self.assertIn("timeout", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_hls_invalid_url_hides_url_and_does_not_retry(self) -> None:
+        errors = [
+            iw.http.client.InvalidURL(f"bad URL: {self.SENSITIVE_URL}"),
+            ValueError(f"invalid URL: {self.SENSITIVE_URL}"),
+        ]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                with (
+                    mock.patch.object(iw.urllib.request, "urlopen", side_effect=error) as urlopen_mock,
+                    mock.patch.object(iw.time, "sleep") as sleep_mock,
+                ):
+                    with self.assertRaises(iw.MediaError) as ctx:
+                        iw._http_get_bytes(self.SENSITIVE_URL, retries=3)
+                msg = str(ctx.exception)
+                self.assertEqual(urlopen_mock.call_count, 1)
+                sleep_mock.assert_not_called()
+                for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+                    self.assertNotIn(leaked, msg)
+
+    def test_hls_generic_http_exception_is_wrapped_and_sanitized(self) -> None:
+        error = iw.http.client.BadStatusLine(f"bad status from {self.SENSITIVE_URL}")
+        with (
+            mock.patch.object(iw.urllib.request, "urlopen", side_effect=error),
+            mock.patch.object(iw.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._http_get_bytes(self.SENSITIVE_URL, retries=1)
+        msg = str(ctx.exception)
+        self.assertIn("network error", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_direct_download_error_hides_signed_url_keeps_http_status(self) -> None:
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def download(self, urls):
+                raise RuntimeError(
+                    f"ERROR: unable to download {self_url} (HTTP Error 403: Forbidden)"
+                )
+
+        self_url = self.SENSITIVE_URL
+        fake_module = types.SimpleNamespace(YoutubeDL=FakeYDL)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, {"yt_dlp": fake_module}):
+                with self.assertRaises(iw.MediaError) as ctx:
+                    iw._download_direct_to_wav(
+                        self_url,
+                        {"format_id": "234-20"},
+                        0.0,
+                        15.0,
+                        Path(tmp),
+                        Path(tmp) / "audio.wav",
+                    )
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 403", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_metadata_extraction_error_hides_signed_url_keeps_http_status(self) -> None:
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download=False):
+                self.url = url
+                raise RuntimeError(
+                    f"ERROR: failed {self.url} HTTP Error 429: Too Many Requests"
+                )
+
+        fake_module = types.SimpleNamespace(YoutubeDL=FakeYDL)
+        with mock.patch.dict(sys.modules, {"yt_dlp": fake_module}):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._extract_youtube_info(self.SENSITIVE_URL)
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 429", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_ytdl_logger_error_sanitizes_signed_url(self) -> None:
+        err = io.StringIO()
+        logger = iw._QuietYdlLogger()
+        with contextlib.redirect_stderr(err):
+            logger.error(f"ERROR: failed {self.SENSITIVE_URL} HTTP Error 403: Forbidden")
+        text = err.getvalue()
+        self.assertIn("HTTP 403", text)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, text)
+
+
+class TestBundledTools(unittest.TestCase):
+    def test_build_ytdl_options_use_bundled_deno_and_disable_remote_components(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            deno = bundle / "deno.exe"
+            deno.write_bytes(b"fake deno")
+            ffmpeg = bundle / "ffmpeg.exe"
+            ffmpeg.write_bytes(b"fake ffmpeg")
+            with (
+                mock.patch.object(iw.sys, "frozen", True, create=True),
+                mock.patch.object(iw.sys, "_MEIPASS", str(bundle), create=True),
+            ):
+                opts = iw.build_ytdl_base_options()
+                self.assertTrue(opts["quiet"])
+                self.assertTrue(opts["no_warnings"])
+                self.assertTrue(opts["noplaylist"])
+                self.assertEqual(opts["remote_components"], [])
+                self.assertEqual(
+                    opts["js_runtimes"],
+                    {"deno": {"path": str(deno)}},
+                )
+                self.assertEqual(iw.resolve_ffmpeg_exe(), str(ffmpeg))
+
+    def test_bundle_dirs_are_empty_when_not_frozen(self) -> None:
+        self.assertEqual(iw.is_packaged_app(), False)
+        self.assertEqual(iw.bundle_dirs(), [])
+        opts = iw.build_ytdl_base_options()
+        self.assertEqual(opts["remote_components"], [])
+        self.assertTrue(opts["noplaylist"])
+        self.assertNotIn("js_runtimes", opts)
 
 
 if __name__ == "__main__":

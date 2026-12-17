@@ -6,16 +6,20 @@ Subcommands:
   probe  --url <youtube_url>
   import --url <youtube_url> --start <sec> --end <sec> --clip-id <slug>
          --title <title> --clips-dir <dir> [--kind podcast] [--whisper-model <dir>]
+  self-test --wav <file> [--whisper-model <dir>]
 
-Stdout emits strictly one JSON payload (`ProbeResult` or `ClipMeta`).
+Stdout emits strictly one JSON payload (`ProbeResult`, `ClipMeta`, or self-test result).
 Stderr emits flushed `PROGRESS:{...}` lines and error diagnostics.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
+import hashlib
+import http.client
 import json
 import math
 import os
@@ -26,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -158,6 +162,45 @@ KNOWN_TECH_TERMS = {
 CONTRACTION_SUFFIXES = frozenset({"'s", "'t", "'re", "'ve", "'ll", "'d", "'m", "n't"})
 PURE_CLOSING_PUNCT = frozenset({".", ",", "?", "!", ";", ":", "..."})
 
+MORA_MODEL_CACHE_ENV = "MORA_MODEL_CACHE"
+BASE_EN_MODEL_NAME = "base.en"
+BASE_EN_REPO = "Systran/faster-whisper-base.en"
+BASE_EN_REVISION = "3d3d5dee26484f91867d81cb899cfcf72b96be6c"
+BASE_EN_RESOLVE_BASE = (
+    f"https://huggingface.co/{BASE_EN_REPO}/resolve/{BASE_EN_REVISION}"
+)
+
+
+@dataclass(frozen=True)
+class ModelFileSpec:
+    name: str
+    size: int
+    sha256: str
+
+
+BASE_EN_FILES = (
+    ModelFileSpec(
+        "config.json",
+        2227,
+        "f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb",
+    ),
+    ModelFileSpec(
+        "model.bin",
+        145216508,
+        "2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef",
+    ),
+    ModelFileSpec(
+        "tokenizer.json",
+        2128466,
+        "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df",
+    ),
+    ModelFileSpec(
+        "vocabulary.txt",
+        422309,
+        "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
+    ),
+)
+
 
 class IngestError(RuntimeError):
     """Base error for YouTube ingest worker failures."""
@@ -223,7 +266,11 @@ class _QuietYdlLogger:
 
     def error(self, msg: str) -> None:
         if msg:
-            print(msg, file=sys.stderr, flush=True)
+            print(
+                f"yt-dlp error: {_media_error_detail(str(msg))}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def emit_progress(stage: str, progress_pct: int) -> None:
@@ -267,7 +314,15 @@ def validate_youtube_url(url: str) -> str:
         vid = (qs.get("v") or [""])[0]
         if not YOUTUBE_ID_RE.match(vid):
             raise ValidationError("YouTube watch URL is missing a valid 'v' parameter")
-        return url
+        # Drop playlist/radio params such as list/index so yt-dlp handles this
+        # strictly as a single video even if noplaylist is ever overridden.
+        return urllib.parse.urlunsplit((
+            parsed.scheme.lower(),
+            parsed.netloc,
+            parsed.path,
+            urllib.parse.urlencode({"v": vid}),
+            "",
+        ))
 
     if first in ("shorts", "live", "embed", "v"):
         if len(path_parts) < 2 or not YOUTUBE_ID_RE.match(path_parts[1]):
@@ -567,6 +622,66 @@ def pick_hls_segments(
     return picked, trim_offset
 
 
+_HTTP_ERROR_STATUS_RE = re.compile(
+    r"\b(?:HTTP(?:\s+Error|\s+error)?\s+|status(?:\s+code)?\s*[:=]?\s*)([1-5]\d\d)\b",
+    re.IGNORECASE,
+)
+
+
+def _http_status_from_text(text: str) -> int | None:
+    match = _HTTP_ERROR_STATUS_RE.search(text)
+    if not match:
+        return None
+    code = int(match.group(1))
+    return code if 100 <= code <= 599 else None
+
+
+def _find_http_status(error: BaseException) -> int | None:
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        code = getattr(cur, "code", None)
+        if isinstance(code, int) and 100 <= code <= 599:
+            return code
+        found = _http_status_from_text(str(cur))
+        if found is not None:
+            return found
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
+def _media_error_detail(error: BaseException | str | None) -> str:
+    """Return only an actionable error type and HTTP status, never URLs or hosts."""
+    if error is None:
+        return "unknown error"
+    if isinstance(error, str):
+        status = _http_status_from_text(error)
+        if status is not None:
+            return f"HTTP {status}"
+        lowered = error.lower()
+        if "timed out" in lowered or "timeout" in lowered:
+            return "timeout"
+        return "download error"
+
+    status = _find_http_status(error)
+    if status is not None:
+        return f"HTTP {status}"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, urllib.error.URLError):
+        reason = error.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower() or "timeout" in str(reason).lower():
+            return "timeout"
+        return "network error"
+    lowered = str(error).lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        return "timeout"
+    if isinstance(error, (ConnectionError, OSError, http.client.HTTPException)):
+        return "network error"
+    return "download error"
+
+
 def _http_get_bytes(
     url: str,
     headers: dict[str, str] | None = None,
@@ -586,16 +701,80 @@ def _http_get_bytes(
             last_err = exc
             if exc.code not in (408, 429, 500, 502, 503, 504) or attempt >= retries:
                 break
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (ValueError, http.client.InvalidURL) as exc:
+            last_err = exc
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             last_err = exc
             if attempt >= retries:
                 break
         time.sleep(0.5 * (2 ** attempt))
 
-    raise MediaError(f"Failed to fetch {url}: {last_err}") from last_err
+    detail = _media_error_detail(last_err)
+    raise MediaError(f"Failed to fetch media: {detail}") from None
+
+
+def is_packaged_app() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def bundle_dirs() -> list[Path]:
+    """Directories that may hold bundled helper executables (PyInstaller onedir)."""
+    if not is_packaged_app():
+        return []
+    dirs: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass))
+    exe_dir = Path(sys.executable).resolve().parent
+    if exe_dir not in dirs:
+        dirs.append(exe_dir)
+    internal = exe_dir / "_internal"
+    if internal not in dirs:
+        dirs.append(internal)
+    return dirs
+
+
+def _bundled_tool_path(*names: str) -> str | None:
+    for directory in bundle_dirs():
+        for name in names:
+            candidate = directory / name
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def build_ytdl_base_options() -> dict[str, Any]:
+    """Options shared by all yt-dlp calls.
+
+    Remote components are explicitly disabled. In packaged builds, the local
+    Deno runtime next to the worker executable is used with the bundled EJS
+    scripts so YouTube JS challenges solve offline.
+    """
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "remote_components": [],
+        "logger": _QuietYdlLogger(),
+    }
+    deno = _bundled_tool_path("deno.exe", "deno")
+    if is_packaged_app():
+        if not deno:
+            raise MediaError("Bundled Deno executable is missing")
+        opts["ffmpeg_location"] = resolve_ffmpeg_exe()
+        opts["cachedir"] = False
+    if deno:
+        opts["js_runtimes"] = {"deno": {"path": deno}}
+    return opts
 
 
 def resolve_ffmpeg_exe() -> str:
+    bundled = _bundled_tool_path("ffmpeg.exe", "ffmpeg")
+    if bundled:
+        return bundled
+    if is_packaged_app():
+        raise MediaError("Bundled FFmpeg executable is missing")
     try:
         import imageio_ffmpeg  # type: ignore[import-not-found]
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -607,7 +786,15 @@ def resolve_ffmpeg_exe() -> str:
     which = shutil.which("ffmpeg")
     if which:
         return which
-    raise MediaError("ffmpeg binary not found (checked imageio_ffmpeg and PATH)")
+    raise MediaError("ffmpeg binary not found (checked bundle, imageio_ffmpeg and PATH)")
+
+
+def _hidden_subprocess_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flag:
+            return {"creationflags": flag}
+    return {}
 
 
 def _run_ffmpeg_to_wav(
@@ -633,7 +820,15 @@ def _run_ffmpeg_to_wav(
         "-map_metadata", "-1",
         str(wav_path),
     ])
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **_hidden_subprocess_kwargs(),
+    )
     if res.returncode != 0:
         err_msg = (res.stderr or res.stdout or "").strip()
         raise MediaError(f"ffmpeg conversion failed (exit {res.returncode}): {err_msg}")
@@ -735,16 +930,17 @@ def _download_direct_to_wav(
 
     fmt_id = str(chosen.get("format_id") or "bestaudio")
     out_tmpl = str(tmp_dir / "source.%(ext)s")
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
+    opts = build_ytdl_base_options()
+    opts.update({
         "noprogress": True,
         "format": fmt_id,
         "outtmpl": out_tmpl,
-        "logger": _QuietYdlLogger(),
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    })
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        raise MediaError(f"Media download failed: {_media_error_detail(exc)}") from None
 
     downloaded = [
         p for p in sorted(tmp_dir.iterdir())
@@ -763,6 +959,244 @@ def _download_direct_to_wav(
         trim_dur=(end_sec - start_sec),
         seek_before_input=True,
     )
+
+
+def default_model_cache_root() -> Path:
+    raw = os.environ.get(MORA_MODEL_CACHE_ENV, "").strip().strip('"')
+    if raw:
+        return Path(raw).expanduser()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("USERPROFILE")
+        if base:
+            return Path(base) / "Mora" / "models"
+    return Path.home() / ".cache" / "mora" / "models"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _model_file_is_valid(path: Path, spec: ModelFileSpec) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size != spec.size:
+            return False
+        return _sha256_file(path).lower() == spec.sha256.lower()
+    except OSError:
+        return False
+
+
+def is_model_cache_complete(model_dir: Path) -> bool:
+    return all(_model_file_is_valid(model_dir / spec.name, spec) for spec in BASE_EN_FILES)
+
+
+def _cleanup_stale_model_parts(model_dir: Path) -> None:
+    """Remove only leftover temp parts for pinned model files with a random suffix."""
+    for spec in BASE_EN_FILES:
+        prefix = f"{spec.name}.part-"
+        for path in model_dir.glob(f"{prefix}*"):
+            suffix = path.name[len(prefix):]
+            if not re.fullmatch(r"[a-z0-9_]{8}", suffix):
+                continue
+            if not path.is_file():
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _model_progress_pct(done_bytes: int, total_bytes: int) -> int:
+    if total_bytes <= 0:
+        return 49
+    pct = 36 + (13 * max(0, int(done_bytes))) // int(total_bytes)
+    return max(36, min(49, pct))
+
+
+def _download_model_file(
+    url: str,
+    dest: Path,
+    spec: ModelFileSpec,
+    *,
+    timeout: float,
+    retries: int,
+    retry_delay: float,
+    opener: Callable[..., Any],
+    sleep: Callable[[float], None],
+    on_progress: Callable[[int], None],
+) -> None:
+    # A failed attempt can reuse only the bytes written by this worker.
+    # A server that ignores Range returns 200, so truncate before retrying.
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".part-", delete=False) as out:
+        part = Path(out.name)
+    last_reported = 0
+    try:
+        for attempt in range(retries + 1):
+            offset = part.stat().st_size
+            headers = {"User-Agent": "mora-worker/1.0"}
+            if offset:
+                headers["Range"] = f"bytes={offset}-"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with opener(req, timeout=timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    limit = spec.size
+                    if status == 206 and offset:
+                        value = resp.headers.get("Content-Range", "")
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", value, re.I)
+                        if not match:
+                            raise MediaError(f"Invalid Content-Range for {spec.name}")
+                        start, end, total = map(int, match.groups())
+                        if start != offset or total != spec.size or not start <= end < total:
+                            raise MediaError(f"Unexpected Content-Range for {spec.name}")
+                        limit = end + 1
+                    elif status == 200:
+                        offset = 0
+                    else:
+                        raise MediaError(f"Unexpected HTTP {status} for {spec.name}")
+                    with part.open("ab" if offset else "wb") as stream:
+                        while chunk := resp.read(1024 * 1024):
+                            offset += len(chunk)
+                            if offset > limit:
+                                raise MediaError(f"Model file {spec.name} size mismatch")
+                            stream.write(chunk)
+                            if offset > last_reported:
+                                on_progress(offset)
+                                last_reported = offset
+                if offset < spec.size:
+                    raise OSError(f"Short read for {spec.name}: {offset}/{spec.size} bytes")
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                if isinstance(exc, (PermissionError, FileNotFoundError)) or getattr(exc, "errno", None) in (errno.ENOSPC, errno.EROFS):
+                    raise MediaError(f"Cannot write {spec.name} to the model cache: {exc}") from exc
+                if isinstance(exc, urllib.error.HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                    raise MediaError(
+                        f"Failed to download {spec.name}: HTTP {exc.code}"
+                    ) from None
+                if attempt >= retries:
+                    raise MediaError(
+                        f"Failed to download {spec.name} after {attempt + 1} attempts: "
+                        f"{_media_error_detail(exc)}"
+                    ) from None
+                sleep(retry_delay * (2 ** attempt))
+        if _sha256_file(part).lower() != spec.sha256.lower():
+            raise MediaError(f"Model file {spec.name} sha256 mismatch")
+        # A Windows scanner can hold the verified file briefly. Retry the
+        # rename without downloading the model a second time.
+        for attempt in range(retries + 1):
+            try:
+                os.replace(part, dest)
+                break
+            except PermissionError:
+                if attempt == retries:
+                    raise
+                sleep(retry_delay * (2 ** attempt))
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _base_en_model_dir(cache_root: Path) -> Path:
+    if cache_root.name.lower() == BASE_EN_MODEL_NAME.lower():
+        return cache_root
+    if (cache_root / "model.bin").is_file() and is_model_cache_complete(cache_root):
+        return cache_root
+    return cache_root / BASE_EN_MODEL_NAME
+
+
+def ensure_base_en_model(
+    cache_root: str | os.PathLike[str] | None = None,
+    *,
+    progress: Callable[[int], None] | None = None,
+    timeout: float = 30.0,
+    retries: int = 3,
+    retry_delay: float = 0.5,
+    opener: Callable[..., Any] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> str:
+    """Ensure the pinned base.en model is present and verified in the cache.
+
+    Cache layout: <root>/base.en/<pinned files>. A complete cache is reused
+    offline without any network access. Incomplete or corrupt entries are
+    re-downloaded atomically with timeout retries.
+    """
+    root = (
+        Path(cache_root).expanduser()
+        if cache_root is not None and str(cache_root).strip()
+        else default_model_cache_root()
+    )
+    model_dir = _base_en_model_dir(root)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_model_parts(model_dir)
+
+    total_bytes = sum(spec.size for spec in BASE_EN_FILES)
+    last_pct = 35
+
+    def report(done_bytes: int) -> None:
+        nonlocal last_pct
+        pct = _model_progress_pct(done_bytes, total_bytes)
+        if pct > last_pct:
+            last_pct = pct
+            if progress is not None:
+                progress(pct)
+
+    valid_bytes = 0
+    missing: list[ModelFileSpec] = []
+    for spec in BASE_EN_FILES:
+        target = model_dir / spec.name
+        if _model_file_is_valid(target, spec):
+            valid_bytes += spec.size
+        else:
+            missing.append(spec)
+
+    if not missing:
+        return str(model_dir)
+
+    report(0)
+    report(valid_bytes)
+    sleep_fn = sleep if sleep is not None else time.sleep
+    opener_fn = opener if opener is not None else urllib.request.urlopen
+    done_bytes = valid_bytes
+    for spec in missing:
+        url = f"{BASE_EN_RESOLVE_BASE}/{spec.name}"
+        base_bytes = done_bytes
+
+        def on_progress(current: int, base: int = base_bytes) -> None:
+            report(base + current)
+
+        _download_model_file(
+            url,
+            model_dir / spec.name,
+            spec,
+            timeout=timeout,
+            retries=retries,
+            retry_delay=retry_delay,
+            opener=opener_fn,
+            sleep=sleep_fn,
+            on_progress=on_progress,
+        )
+        done_bytes += spec.size
+        report(done_bytes)
+
+    if not is_model_cache_complete(model_dir):
+        raise MediaError(f"Whisper model cache incomplete after download: {model_dir}")
+    report(total_bytes)
+    return str(model_dir)
+
+
+def packaged_model_requested(explicit_model: str | None = None) -> bool:
+    if not is_packaged_app():
+        return False
+    if explicit_model and explicit_model.strip():
+        return False
+    if os.environ.get("WHISPER_MODEL_DIR", "").strip():
+        return False
+    return True
 
 
 def resolve_whisper_model(explicit_model: str | None = None) -> str:
@@ -1193,10 +1627,8 @@ def write_clip_atomic(
     if target_dir.exists():
         raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}")
 
-    stage_dir = clips_dir / f".import-{clip_id}.tmp.{os.getpid()}"
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir, ignore_errors=True)
-    stage_dir.mkdir(parents=True, exist_ok=False)
+    scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".import-{clip_id}.tmp.", dir=scratch or clips_dir))
 
     clip_detail = {
         "id": clip_id,
@@ -1241,17 +1673,15 @@ def write_clip_atomic(
 def _extract_youtube_info(url: str) -> dict[str, Any]:
     import yt_dlp  # type: ignore[import-not-found]
 
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "logger": _QuietYdlLogger(),
-    }
+    opts = build_ytdl_base_options()
+    opts["skip_download"] = True
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
-        raise MediaError(f"yt-dlp metadata extraction failed: {exc}") from exc
+        raise MediaError(
+            f"yt-dlp metadata extraction failed: {_media_error_detail(exc)}"
+        ) from None
     if not isinstance(info, dict):
         raise MediaError("yt-dlp returned empty metadata")
     return info
@@ -1300,7 +1730,10 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
     protocol = str(chosen.get("protocol") or "").lower()
 
     emit_progress("downloading", 15)
-    with tempfile.TemporaryDirectory(prefix=f"ingest-{clip_id}-") as tmp_str:
+    scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
+    with tempfile.TemporaryDirectory(
+        prefix=f"ingest-{clip_id}-", dir=scratch, ignore_cleanup_errors=True
+    ) as tmp_str:
         tmp_dir = Path(tmp_str)
         wav_path = tmp_dir / "audio.wav"
         if "m3u8" in protocol:
@@ -1310,8 +1743,15 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
 
         audio, sr, duration_ms = load_wav_16k(wav_path)
 
+        model_path: str | None = None
+        if packaged_model_requested(args.whisper_model):
+            model_path = ensure_base_en_model(
+                progress=lambda pct: emit_progress("model", pct)
+            )
+
         emit_progress("transcribing", 50)
-        model_path = resolve_whisper_model(args.whisper_model)
+        if model_path is None:
+            model_path = resolve_whisper_model(args.whisper_model)
         words = transcribe_wav_local(audio, model_path)
         if not words:
             raise MediaError("No speech detected in the selected audio window")
@@ -1338,6 +1778,65 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
     return meta
 
 
+def cmd_self_test(args: argparse.Namespace) -> dict[str, Any]:
+    wav_path = Path(args.wav)
+    if not wav_path.is_file():
+        raise ValidationError(f"self-test WAV file not found: {wav_path}")
+
+    started = time.perf_counter()
+    audio, sr, duration_ms = load_wav_16k(wav_path)
+    wav_load_ms = int(round((time.perf_counter() - started) * 1000))
+
+    model_started = time.perf_counter()
+    explicit_model = getattr(args, "whisper_model", None)
+    if packaged_model_requested(explicit_model):
+        model_path = ensure_base_en_model(
+            progress=lambda pct: emit_progress("model", pct)
+        )
+    else:
+        model_path = resolve_whisper_model(explicit_model)
+    model_prepare_ms = int(round((time.perf_counter() - model_started) * 1000))
+
+    transcribe_started = time.perf_counter()
+    words = transcribe_wav_local(audio, model_path)
+    transcribe_ms = int(round((time.perf_counter() - transcribe_started) * 1000))
+    if not words:
+        raise MediaError("Self-test transcription produced no words")
+
+    total_ms = int(round((time.perf_counter() - started) * 1000))
+    text = " ".join(w.text for w in words)
+    real_time_factor = round(transcribe_ms / max(1, int(duration_ms)), 4)
+    measurements = {
+        "wav_duration_ms": int(duration_ms),
+        "sample_rate": int(sr),
+        "word_count": len(words),
+        "wav_load_ms": wav_load_ms,
+        "model_prepare_ms": model_prepare_ms,
+        "transcribe_ms": transcribe_ms,
+        "total_ms": total_ms,
+        "real_time_factor": real_time_factor,
+    }
+    return {
+        "status": "ok",
+        "text": text,
+        "words": [
+            {
+                "text": w.text,
+                "start": round(float(w.start), 3),
+                "end": round(float(w.end), 3),
+                "prob": round(float(w.prob), 3),
+            }
+            for w in words
+        ],
+        "wav": str(wav_path),
+        "model": str(model_path),
+        "first_word_start_sec": round(float(words[0].start), 3),
+        "last_word_end_sec": round(float(words[-1].end), 3),
+        "measurements": measurements,
+        **measurements,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ingest_worker.py",
@@ -1357,6 +1856,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--clips-dir", required=True, help="Target clips root directory")
     p_import.add_argument("--kind", default="podcast", help="Clip kind (default: podcast)")
     p_import.add_argument("--whisper-model", default=None, help="Override Whisper model path/name")
+
+    p_self = sub.add_parser(
+        "self-test",
+        help="Transcribe a controlled WAV with the real model and emit JSON text + measurements",
+    )
+    p_self.add_argument("--wav", required=True, help="Path to a 16 kHz mono 16-bit PCM WAV file")
+    p_self.add_argument("--whisper-model", default=None, help="Override Whisper model path/name")
     return parser
 
 
@@ -1368,6 +1874,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = cmd_probe(args)
         elif args.command == "import":
             result = cmd_import(args)
+        elif args.command == "self-test":
+            result = cmd_self_test(args)
         else:
             raise ValidationError(f"Unknown command: {args.command}")
     except IngestError as exc:

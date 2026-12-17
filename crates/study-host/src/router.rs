@@ -927,11 +927,100 @@ pub fn dispatch(
 mod tests {
     use super::*;
     use std::f32::consts::PI;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use study_core::audio::{encode_wav_16bit, WavAudio};
     use study_core::model::{FluencyReport, Segment};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+
+    const TREE_WORKER_PY: &str = r##"#!/usr/bin/env python3
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import wave
+
+def spawn_sleeper():
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdin=subprocess.DEVNULL)
+
+parser = argparse.ArgumentParser()
+sub = parser.add_subparsers(dest="cmd", required=True)
+p_probe = sub.add_parser("probe")
+p_probe.add_argument("--url", required=True)
+p_imp = sub.add_parser("import")
+p_imp.add_argument("--url", required=True)
+p_imp.add_argument("--start", type=float, required=True)
+p_imp.add_argument("--end", type=float, required=True)
+p_imp.add_argument("--clip-id", required=True)
+p_imp.add_argument("--title", required=True)
+p_imp.add_argument("--clips-dir", required=True)
+p_imp.add_argument("--kind", required=True)
+args = parser.parse_args()
+
+if args.cmd == "probe":
+    if "hangtree" in args.url:
+        spawn_sleeper()
+        time.sleep(10)
+        sys.exit(0)
+    spawn_sleeper()
+    print(json.dumps({
+        "video_id": "dQw4w9WgXcQ",
+        "title": "Demo Interview",
+        "channel": "Demo Channel",
+        "duration_sec": 420,
+        "default_start_sec": 30,
+        "default_end_sec": 120,
+        "suggested_clip_id": "yt-demo-0030-0200",
+        "chapters": [{"title": "Intro", "start_sec": 0, "end_sec": 45}]
+    }))
+    sys.exit(0)
+
+if args.clip_id.startswith("hangtree"):
+    spawn_sleeper()
+    time.sleep(10)
+    sys.exit(0)
+spawn_sleeper()
+clip_dir = os.path.join(args.clips_dir, args.clip_id)
+os.makedirs(clip_dir, exist_ok=True)
+with wave.open(os.path.join(clip_dir, "audio.wav"), "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(16000)
+    wf.writeframes(b"\x00\x00" * 16000)
+detail = {
+    "id": args.clip_id,
+    "title": args.title,
+    "source": args.url,
+    "kind": args.kind,
+    "duration_ms": 1000,
+    "proper_nouns": [],
+    "segments": [{
+        "id": 1,
+        "original_start_ms": 0,
+        "original_end_ms": 900,
+        "padded_start_ms": 0,
+        "padded_end_ms": 1000,
+        "text": "Hello world."
+    }]
+}
+with open(os.path.join(clip_dir, "segments.json"), "w", encoding="utf-8") as f:
+    json.dump(detail, f)
+with open(os.path.join(clip_dir, "blindspots.md"), "w", encoding="utf-8") as f:
+    f.write("# Blind Spots — " + args.title + "\n")
+print(json.dumps({
+    "id": args.clip_id,
+    "title": args.title,
+    "source": args.url,
+    "kind": args.kind,
+    "duration_ms": 1000,
+    "segment_count": 1,
+    "blindspot_count": 0
+}))
+"##;
 
     fn setup_fixture(tag: &str) -> (PathBuf, AppContext) {
         let base = std::env::temp_dir().join(format!(
@@ -1231,6 +1320,80 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn prepare_test_worker(base: &Path, worker_py: &str) -> PathBuf {
+        let worker_path = base.join("mock_worker.py");
+        write_executable_script(&worker_path, worker_py);
+        worker_path
+    }
+
+    #[cfg(windows)]
+    fn prepare_test_worker(_base: &Path, _worker_py: &str) -> PathBuf {
+        windows_test_worker_exe()
+    }
+
+    #[cfg(windows)]
+    fn resolve_rustc_for_tests() -> PathBuf {
+        if let Some(raw) = std::env::var_os("RUSTC") {
+            let path = PathBuf::from(raw);
+            if !path.as_os_str().is_empty() {
+                return path;
+            }
+        }
+        if let Some(cargo) = option_env!("CARGO") {
+            let cargo = PathBuf::from(cargo);
+            if let Some(dir) = cargo.parent() {
+                for name in ["rustc.exe", "rustc"] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
+            let candidate = PathBuf::from(cargo_home).join("bin").join("rustc.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("rustc")
+    }
+
+    #[cfg(windows)]
+    fn windows_test_worker_exe() -> PathBuf {
+        use std::sync::OnceLock;
+
+        static WORKER_EXE: OnceLock<PathBuf> = OnceLock::new();
+        WORKER_EXE
+            .get_or_init(|| {
+                let dir = std::env::temp_dir().join(format!(
+                    "study-host-windows-test-worker-{}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&dir).unwrap();
+                let src = dir.join("mock_worker.rs");
+                let exe = dir.join("mock_worker.exe");
+                fs::write(&src, include_str!("../tests/fixtures/windows_worker.rs")).unwrap();
+                let rustc = resolve_rustc_for_tests();
+                let output = std::process::Command::new(&rustc)
+                    .arg("--edition=2021")
+                    .arg("-C")
+                    .arg("debuginfo=0")
+                    .arg("-o")
+                    .arg(&exe)
+                    .arg(&src)
+                    .output()
+                    .unwrap_or_else(|e| panic!("failed to run {:?}: {e}", rustc));
+                assert!(
+                    output.status.success(),
+                    "failed to compile Windows test worker: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                exe
+            })
+            .clone()
+    }
+
     fn setup_import_fixture(tag: &str, worker_py: &str) -> (PathBuf, AppContext) {
         setup_import_fixture_with_timeouts(
             tag,
@@ -1240,7 +1403,6 @@ mod tests {
         )
     }
 
-    #[cfg(unix)]
     fn setup_import_fixture_with_timeouts(
         tag: &str,
         worker_py: &str,
@@ -1248,11 +1410,12 @@ mod tests {
         import_timeout: std::time::Duration,
     ) -> (PathBuf, AppContext) {
         let (base, base_ctx) = setup_fixture(tag);
-        let worker_path = base.join("mock_worker.py");
-        write_executable_script(&worker_path, worker_py);
+        let worker_path = prepare_test_worker(&base, worker_py);
         let import_cfg = ImportConfig {
             worker_script: PathBuf::from("./scripts/ingest_worker.py"),
             worker_cmd: Some(worker_path),
+            desktop_data: None,
+            desktop_scratch: None,
             probe_timeout,
             import_timeout,
         };
@@ -1264,7 +1427,6 @@ mod tests {
         (base, ctx)
     }
 
-    #[cfg(unix)]
     fn poll_job_until_terminal(ctx: &AppContext, job_id: &str) -> serde_json::Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -1319,7 +1481,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn import_probe_and_async_clip_flow_works_end_to_end() {
         let mock_worker = r##"#!/usr/bin/env python3
@@ -1497,7 +1658,6 @@ if args.cmd == "import":
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
     #[test]
     fn import_enforces_concurrency_cap_streams_progress_and_reports_errors() {
         let mock_worker = r#"#!/usr/bin/env python3
@@ -1710,6 +1870,111 @@ if args.cmd == "import":
             .as_str()
             .unwrap()
             .contains("whisper worker boom"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_timeout_kills_worker_tree_without_leaking_pipes() {
+        let (base, ctx) = setup_import_fixture_with_timeouts(
+            "import-tree-probe-timeout",
+            TREE_WORKER_PY,
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(10),
+        );
+
+        let started = std::time::Instant::now();
+        let resp = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/probe",
+            br#"{"url":"https://www.youtube.com/watch?v=hangtree"}"#,
+            None,
+        );
+        assert_eq!(resp.status, 504);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "probe timeout leaked worker descendants or pipe handles: {:?}",
+            started.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_timeout_kills_worker_tree_without_leaking_pipes() {
+        let (base, ctx) = setup_import_fixture_with_timeouts(
+            "import-tree-import-timeout",
+            TREE_WORKER_PY,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(250),
+        );
+
+        let started = std::time::Instant::now();
+        let start = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=hangtree","start_sec":0,"end_sec":30,"title":"Hang Tree","clip_id":"hangtree-clip"}"#,
+            None,
+        );
+        assert_eq!(start.status, 202);
+        let sv: serde_json::Value = serde_json::from_slice(&start.body).unwrap();
+        let job_id = sv["job_id"].as_str().unwrap().to_string();
+        let done = poll_job_until_terminal(&ctx, &job_id);
+        assert_eq!(done["status"], "error");
+        assert!(done["error"].as_str().unwrap().contains("timed out"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "import timeout leaked worker descendants or pipe handles: {:?}",
+            started.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_exit_cleans_up_descendant_processes_and_pipes() {
+        let (base, ctx) = setup_import_fixture_with_timeouts(
+            "import-tree-exit",
+            TREE_WORKER_PY,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10),
+        );
+
+        let started = std::time::Instant::now();
+        let probe = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/probe",
+            br#"{"url":"https://www.youtube.com/watch?v=spawntree"}"#,
+            None,
+        );
+        assert_eq!(probe.status, 200);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "probe exit leaked descendant pipes: {:?}",
+            started.elapsed()
+        );
+
+        let import_started = std::time::Instant::now();
+        let start = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=spawntree","start_sec":0,"end_sec":30,"title":"Spawn Tree","clip_id":"spawntree-clip"}"#,
+            None,
+        );
+        assert_eq!(start.status, 202);
+        let sv: serde_json::Value = serde_json::from_slice(&start.body).unwrap();
+        let job_id = sv["job_id"].as_str().unwrap().to_string();
+        let done = poll_job_until_terminal(&ctx, &job_id);
+        assert_eq!(done["status"], "done", "job failed unexpectedly: {done}");
+        assert!(
+            import_started.elapsed() < std::time::Duration::from_secs(2),
+            "import exit leaked descendant pipes: {:?}",
+            import_started.elapsed()
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
