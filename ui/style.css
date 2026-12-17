@@ -274,7 +274,7 @@ kbd {
 }
 
 .clip-badge:hover .clip-badge-title { color: var(--accent); }
-.clip-badge-seg { font-size: .9375rem; color: var(--secondary); }
+.clip-badge-seg { flex-shrink: 0; font-size: .9375rem; color: var(--secondary); }
 .seg-nav-group { gap: .125rem; flex-shrink: 0; }
 .seg-nav-group svg { width: 1.25rem; height: 1.25rem; }
 
@@ -485,9 +485,10 @@ button.pill:hover:not(:disabled) {
   font-size: max(1.125rem, var(--reading));
   font-weight: 600;
   color: var(--ink);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .clip-row-source {
@@ -551,7 +552,7 @@ button.pill:hover:not(:disabled) {
 
 .seg-preview-item {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   padding: 7px 10px;
@@ -567,13 +568,13 @@ button.pill:hover:not(:disabled) {
   border-bottom: none;
 }
 
-.seg-preview-item:hover {
-  background: var(--paper);
+.seg-preview-item.in-slice {
+  background: var(--canvas);
   color: var(--ink);
 }
 
-.seg-preview-item.in-slice {
-  background: var(--canvas);
+.seg-preview-item:hover:not(.is-active) {
+  background: var(--hover);
   color: var(--ink);
 }
 
@@ -1071,6 +1072,7 @@ button.pill:hover:not(:disabled) {
 
 #dictation-input {
   width: 100%;
+  field-sizing: content;
   min-height: clamp(8rem, 20vh, 17rem);
   padding: 1.25rem 1.5rem;
   background: var(--paper);
@@ -1128,8 +1130,8 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 14px 16px;
-  border-radius: var(--radius);
+  padding: 1rem 1.5rem;
+  border-radius: var(--radius-card);
   background: var(--paper);
   border: 1px solid var(--line);
 }
@@ -1150,8 +1152,8 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px 5px;
-  font-size: 1.125rem;
+  gap: .2em .28em;
+  font-size: calc(var(--reading) + .125rem);
   line-height: 1.7;
 }
 
@@ -1159,7 +1161,7 @@ button.pill:hover:not(:disabled) {
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 1px .28em;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   font-weight: 500;
@@ -1168,9 +1170,9 @@ button.pill:hover:not(:disabled) {
 }
 
 .diff-tok.tier-green {
-  background: var(--mora-diff-pass-bg);
+  padding-inline: 0;
+  border: none;
   color: var(--mora-diff-pass-fg);
-  border-color: var(--mora-diff-pass-bd);
 }
 
 .diff-tok.tier-amber {
@@ -1212,6 +1214,7 @@ button.pill:hover:not(:disabled) {
 .diff-issue-chip {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
   gap: 6px;
   padding: 2px 8px;
   border-radius: var(--radius-sm);
@@ -1240,6 +1243,7 @@ button.pill:hover:not(:disabled) {
 }
 
 .diff-issue-tag {
+  flex: none;
   font-size: .8125rem;
   text-transform: uppercase;
 }
@@ -1304,6 +1308,8 @@ button.pill:hover:not(:disabled) {
   box-shadow: none;
 }
 
+.deep-grid .panel > .section-title { line-height: 1.625rem; }
+
 .chip-list {
   display: flex;
   flex-direction: column;
@@ -1342,6 +1348,7 @@ button.pill:hover:not(:disabled) {
   font-size: var(--reading);
   color: var(--secondary);
   line-height: 1.5;
+  text-wrap: pretty;
 }
 
 .coach-note-list {
@@ -1349,11 +1356,19 @@ button.pill:hover:not(:disabled) {
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 1rem;
+  gap: .875rem;
   color: var(--secondary);
   font-size: var(--reading);
   line-height: 1.7;
+  text-wrap: pretty;
 }
+
+.coach-note-list:first-child {
+  border-top: 1px solid var(--line);
+  padding-top: .5rem;
+}
+
+.coach-summary + .coach-note-list { margin-top: .875rem; }
 
 .coach-summary {
   font-size: var(--reading);
@@ -1444,6 +1459,8 @@ button.pill:hover:not(:disabled) {
 /* =========================================================================
    Stage 4: Extreme Recitation
    ========================================================================= */
+.stage-recite { gap: .875rem; }
+
 .recite-toolbar {
   display: flex;
   align-items: center;
@@ -1454,7 +1471,7 @@ button.pill:hover:not(:disabled) {
 
 .cue-stage-box {
   min-height: 104px;
-  padding: 20px 22px;
+  padding: 1rem 1.375rem;
   border-radius: var(--radius-card);
   background: var(--paper);
   border: 1px solid var(--line);
@@ -1468,7 +1485,7 @@ button.pill:hover:not(:disabled) {
 
 .cue-text {
   font-size: var(--sentence);
-  line-height: 1.65;
+  line-height: 1.5;
   color: var(--ink);
   text-wrap: balance;
   letter-spacing: -.018em;
@@ -1492,14 +1509,13 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 14px;
-  border-radius: var(--radius);
-  background: var(--paper);
-  border: 1px solid var(--accent-border);
+  padding-inline: .25rem;
 }
 
 .chorusing-bar-head {
   display: flex;
+  flex-wrap: wrap;
+  gap: .25rem .75rem;
   align-items: center;
   justify-content: space-between;
   font-size: .875rem;
@@ -1509,7 +1525,7 @@ button.pill:hover:not(:disabled) {
 .chorusing-track {
   height: 3px;
   width: 100%;
-  background: var(--hover);
+  background: var(--line);
   border-radius: 2px;
   overflow: hidden;
 }
@@ -1614,6 +1630,12 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.fluency-flags .pill, .accepted-notes .pill, .fluency-head .pill {
+  max-width: 100%;
+  white-space: normal;
+  border-radius: var(--radius);
 }
 
 /* =========================================================================
@@ -1816,7 +1838,12 @@ button.pill:hover:not(:disabled) {
   .track-heading { margin-bottom: .375rem; }
   .waveform-strip { padding-top: .625rem; }
   .clip-badge-title { font-size: 1.125rem; }
-  .cue-ladder { flex-wrap: wrap; border-radius: var(--radius-card); }
+  .cue-ladder {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    border-radius: var(--radius-card);
+  }
   .cue-tab { padding-inline: .65rem; }
   .blindspot-row { grid-template-columns: minmax(0, 1fr) auto; }
   .blindspot-body { grid-row: 2; grid-column: 1 / -1; }
@@ -1831,6 +1858,17 @@ button.pill:hover:not(:disabled) {
   .telemetry-left { display: none; }
   .telemetry-bar { display: flex; justify-content: center; }
   .envelope-row { grid-template-columns: minmax(0, 1fr); }
+  .cue-tab { padding-inline: .25rem; white-space: normal; }
+  .diff-output, .cue-stage-box, #dictation-input { padding: 1rem; }
+}
+
+@media (min-width: 48.01rem) and (max-height: 46rem) {
+  .waveform-strip { padding-block: .5rem .25rem; }
+  .track-heading { margin-bottom: .375rem; }
+  .waveform-inner { padding-block: .5rem; }
+  .stage-blind { padding-top: .5rem; }
+  .recite-capture-panel { gap: .625rem; padding-block: .75rem; }
+  .envelope-canvas-box { height: 2.75rem; }
 }
 
 @media (max-height: 36rem) {

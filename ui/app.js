@@ -2135,13 +2135,14 @@ function renderStage1() {
           {
             type: 'button',
             className: `clip-row${isSelected ? ' is-selected' : ''}`,
+            'aria-current': String(isSelected),
             dataset: { testid: `clip-item-${c.id}`, clipId: c.id },
             onClick: () => selectClip(c.id),
             onDblclick: () => selectClip(c.id, { autoStage: 2, autoPlay: true }),
           },
           [
             el('div', { className: 'clip-row-main' }, [
-              el('span', { className: 'clip-row-title', text: c.title || c.id }),
+              el('span', { className: 'clip-row-title', text: c.title || c.id, title: c.title || c.id }),
               el('span', { className: 'clip-row-source', text: c.source || t('stage1.defaultSource') }),
             ]),
             el('div', { className: 'clip-row-stats mono' }, [
@@ -2202,6 +2203,7 @@ function renderStage1() {
           {
             type: 'button',
             className: `seg-preview-item${inSlice ? ' in-slice' : ''}${idx === state.segmentIdx ? ' is-active' : ''}`,
+            'aria-current': String(idx === state.segmentIdx),
             onClick: () => {
               state.segmentIdx = idx;
               updateShellHeaderAndTelemetry();
@@ -3183,10 +3185,13 @@ function refreshStage2I18nInPlace() {
   renderStage2Diff();
 }
 
+const supportsFieldSizing = CSS.supports('field-sizing', 'content');
+
 function autoResizeTextarea(ta) {
-  if (!ta) return;
+  if (!ta || supportsFieldSizing) return;
   ta.style.height = 'auto';
-  ta.style.height = `${Math.max(68, ta.scrollHeight)}px`;
+  const borderHeight = ta.offsetHeight - ta.clientHeight;
+  ta.style.height = `${ta.scrollHeight + borderHeight}px`;
 }
 
 function focusDictationInput() {
@@ -3322,7 +3327,7 @@ function renderStage2Diff() {
   const inlineToks = buildInlineDiffTokens(rep, grade.hypothesis);
   const tokWrap = el(
     'div',
-    { className: 'diff-tokens' },
+    { className: 'diff-tokens', lang: 'en' },
     inlineToks.map((t) =>
       el(
         'span',
@@ -3482,6 +3487,7 @@ function renderStage3Context() {
     prevSeg
       ? el('div', {
           className: 'context-neighbor',
+          lang: 'en',
           dataset: { testid: 'deep-context-prev' },
           text: prevSeg.text,
         })
@@ -3494,6 +3500,7 @@ function renderStage3Context() {
       'div',
       {
         className: 'deep-active-text',
+        lang: 'en',
         dataset: { testid: 'deep-segment-text' },
       },
       buildHighlightedTextNodes(seg.text || '', weakForms)
@@ -3501,6 +3508,7 @@ function renderStage3Context() {
     nextSeg
       ? el('div', {
           className: 'context-neighbor',
+          lang: 'en',
           dataset: { testid: 'deep-context-next' },
           text: nextSeg.text,
         })
@@ -3584,7 +3592,7 @@ function renderStage3Coach() {
         wfList.appendChild(
           el('div', { className: 'weak-form-item' }, [
             el('div', { className: 'weak-form-head' }, [
-              el('span', { className: 'weak-form-phrase', text: r.phrase }),
+              el('span', { className: 'weak-form-phrase', lang: 'en', text: r.phrase }),
               r.ipa ? el('span', { className: 'weak-form-ipa', text: r.ipa }) : null,
             ]),
             r.detail ? el('div', { className: 'weak-form-note', text: r.detail }) : null,
@@ -3910,7 +3918,7 @@ function getStage4CueDefs() {
 
 function renderStage4() {
   const root = el('section', {
-    className: 'stage-container',
+    className: 'stage-container stage-recite',
     dataset: { testid: 'stage-view-4' },
   });
 
@@ -4096,7 +4104,7 @@ function renderStage4CueBox() {
     cls += ' is-blind';
   }
 
-  box.appendChild(el('div', { className: cls, text: content }));
+  box.appendChild(el('div', { className: cls, lang: state.cueLevel < 3 ? 'en' : null, text: content }));
 
   // Show weak-form chips only in L0 (Full Chorusing); never leak masked glue words in L1..L3
   const wf = Array.isArray(data.weak_forms) ? data.weak_forms : [];
@@ -4543,6 +4551,9 @@ function executePaletteCommand(cmd) {
 // Shell Controls & Global Conflict-Free Keyboard Map
 // ============================================================================
 function bindShellEvents() {
+  if (!supportsFieldSizing) {
+    window.addEventListener('resize', () => autoResizeTextarea(document.getElementById('dictation-input')));
+  }
   const applyReadingSize = () => {
     document.documentElement.dataset.reading = dom.readingSize.value;
     autoResizeTextarea(document.getElementById('dictation-input'));
