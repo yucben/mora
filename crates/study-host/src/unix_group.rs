@@ -85,9 +85,20 @@ fn terminate_all_groups() {
     }
 }
 
+fn sighup_ignored() -> bool {
+    // SAFETY: query the current disposition with a null new action.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    let queried = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut action) };
+    queried == 0 && action.sa_sigaction == libc::SIG_IGN
+}
+
 pub fn install_signal_handlers() -> io::Result<()> {
-    let mut signals =
-        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])?;
+    let mut handled = vec![libc::SIGINT, libc::SIGTERM];
+    // Respect an inherited SIGHUP ignore (for example from nohup).
+    if !sighup_ignored() {
+        handled.push(libc::SIGHUP);
+    }
+    let mut signals = signal_hook::iterator::Signals::new(handled)?;
     thread::Builder::new()
         .name("study-host-signal".to_string())
         .spawn(move || {

@@ -4,8 +4,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -106,7 +107,7 @@ fn wait_for_process_gone(pid: i32, label: &str) {
     }
 }
 
-fn run_signal_case(signal: i32, tag: &str) {
+fn start_host(tag: &str, ignore_sighup: bool) -> (PathBuf, Child, TcpStream, i32, i32) {
     let base: PathBuf = std::env::temp_dir().join(format!(
         "study-host-unix-shutdown-{}-{}",
         tag,
@@ -125,7 +126,8 @@ fn run_signal_case(signal: i32, tag: &str) {
     fs::set_permissions(&worker_path, perms).unwrap();
 
     let port = free_port();
-    let mut host = Command::new(env!("CARGO_BIN_EXE_study-host"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_study-host"));
+    command
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
@@ -138,9 +140,23 @@ fn run_signal_case(signal: i32, tag: &str) {
         .arg(&worker_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn study-host");
+        .stderr(Stdio::null());
+    let disposition = if ignore_sighup {
+        libc::SIG_IGN
+    } else {
+        libc::SIG_DFL
+    };
+    // SAFETY: setting a signal disposition before exec is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::signal(libc::SIGHUP, disposition) == libc::SIG_ERR {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut host = command.spawn().expect("spawn study-host");
 
     wait_for_health(port, &mut host);
 
@@ -158,16 +174,14 @@ fn run_signal_case(signal: i32, tag: &str) {
     wait_for_file(&base.join("ready"));
     let worker_pid: i32 = wait_for_file(&base.join("worker.pid")).parse().unwrap();
     let child_pid: i32 = wait_for_file(&base.join("child.pid")).parse().unwrap();
-    assert!(!process_gone(worker_pid));
-    assert!(!process_gone(child_pid));
+    (base, host, stream, worker_pid, child_pid)
+}
 
-    // SAFETY: send the requested termination signal to the host process we spawned.
-    assert_eq!(unsafe { libc::kill(host.id() as i32, signal) }, 0);
-
+fn wait_for_host_exit(host: &mut Child, signal: i32) -> ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
+    loop {
         if let Some(status) = host.try_wait().expect("poll host exit") {
-            break status;
+            return status;
         }
         if Instant::now() >= deadline {
             let _ = host.kill();
@@ -175,7 +189,18 @@ fn run_signal_case(signal: i32, tag: &str) {
             panic!("study-host did not exit promptly after signal {signal}");
         }
         thread::sleep(Duration::from_millis(20));
-    };
+    }
+}
+
+fn run_signal_case(signal: i32, tag: &str) {
+    let (base, mut host, stream, worker_pid, child_pid) = start_host(tag, false);
+    assert!(!process_gone(worker_pid));
+    assert!(!process_gone(child_pid));
+
+    // SAFETY: send the requested termination signal to the host process we spawned.
+    assert_eq!(unsafe { libc::kill(host.id() as i32, signal) }, 0);
+
+    let status = wait_for_host_exit(&mut host, signal);
     assert!(
         !status.success(),
         "study-host should exit non-success after signal {signal}: {status}"
@@ -192,4 +217,28 @@ fn host_shutdown_signals_kill_registered_worker_trees() {
     run_signal_case(libc::SIGHUP, "hup");
     run_signal_case(libc::SIGTERM, "term");
     run_signal_case(libc::SIGINT, "int");
+}
+
+#[test]
+fn host_honors_inherited_sighup_ignore() {
+    let (base, mut host, stream, worker_pid, child_pid) = start_host("ignhup", true);
+    assert_eq!(unsafe { libc::kill(host.id() as i32, libc::SIGHUP) }, 0);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        host.try_wait().expect("poll host").is_none(),
+        "study-host should survive SIGHUP inherited as ignored"
+    );
+    assert!(!process_gone(worker_pid));
+    assert!(!process_gone(child_pid));
+
+    assert_eq!(unsafe { libc::kill(host.id() as i32, libc::SIGTERM) }, 0);
+    let status = wait_for_host_exit(&mut host, libc::SIGTERM);
+    assert!(
+        !status.success(),
+        "study-host should exit non-success after SIGTERM: {status}"
+    );
+    wait_for_process_gone(worker_pid, "worker");
+    wait_for_process_gone(child_pid, "worker descendant");
+    drop(stream);
+    let _ = fs::remove_dir_all(&base);
 }

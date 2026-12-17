@@ -20,17 +20,23 @@ fn owned(root: &Path) -> bool {
 /// Leave an unmarked directory alone. If neither location is usable, Python
 /// uses its normal temporary directory and stages clips beside the destination.
 pub fn prepare(library: &Path) -> Option<PathBuf> {
+    let mut chosen = None;
     for name in [DIRECTORY, ".mora-worker-v1-alt"] {
         let root = library.join(name);
-        if fs::create_dir(&root).is_ok() && fs::write(root.join(".owner"), OWNER).is_err() {
+        if chosen.is_none()
+            && fs::create_dir(&root).is_ok()
+            && fs::write(root.join(".owner"), OWNER).is_err()
+        {
             continue;
         }
+        // Reclaim both locations, even if a previously unavailable primary
+        // has recovered since the last launch.
         if owned(&root) {
             reclaim(&root);
-            return Some(root);
+            chosen.get_or_insert(root);
         }
     }
-    None
+    chosen
 }
 
 fn reclaim(root: &Path) {
@@ -86,6 +92,61 @@ mod tests {
         prepare(&library).unwrap();
         assert!(unrelated.is_dir() && root.join("notes").is_dir());
         assert!(!staging.exists());
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn reclaims_both_owned_locations_and_prefers_primary() {
+        let library = std::env::temp_dir().join(format!(
+            "mora-scratch-both-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&library).unwrap();
+        let primary = library.join(DIRECTORY);
+        let alternate = library.join(".mora-worker-v1-alt");
+        fs::create_dir(&primary).unwrap();
+        fs::write(primary.join(".owner"), OWNER).unwrap();
+        let primary_staging = primary.join("ingest-primary");
+        fs::create_dir(&primary_staging).unwrap();
+        let primary_keep = primary.join("notes");
+        fs::create_dir(&primary_keep).unwrap();
+        fs::create_dir(&alternate).unwrap();
+        fs::write(alternate.join(".owner"), OWNER).unwrap();
+        let alternate_staging = alternate.join(".import-clip.tmp.123");
+        fs::create_dir(&alternate_staging).unwrap();
+        let alternate_keep = alternate.join("keep");
+        fs::create_dir(&alternate_keep).unwrap();
+
+        assert_eq!(prepare(&library).unwrap(), primary);
+        assert!(!primary_staging.exists());
+        assert!(!alternate_staging.exists());
+        assert!(primary_keep.is_dir() && alternate_keep.is_dir());
+
+        fs::remove_dir_all(&alternate).unwrap();
+        assert_eq!(prepare(&library).unwrap(), primary);
+        assert!(!alternate.exists());
+
+        fs::create_dir(&alternate).unwrap();
+        fs::write(alternate.join(".owner"), b"other").unwrap();
+        let wrongly_marked_staging = alternate.join("ingest-stale");
+        fs::create_dir(&wrongly_marked_staging).unwrap();
+        assert_eq!(prepare(&library).unwrap(), primary);
+        assert!(wrongly_marked_staging.is_dir());
+
+        fs::remove_dir_all(&alternate).unwrap();
+        fs::remove_dir_all(&primary).unwrap();
+        fs::create_dir(&alternate).unwrap();
+        fs::write(alternate.join(".owner"), OWNER).unwrap();
+        let fallback_staging = alternate.join("ingest-stale-alt");
+        fs::create_dir(&fallback_staging).unwrap();
+        assert_eq!(prepare(&library).unwrap(), primary);
+        assert!(primary.join(".owner").is_file());
+        assert!(!fallback_staging.exists());
+
         fs::remove_dir_all(library).unwrap();
     }
 }

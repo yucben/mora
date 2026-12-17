@@ -517,7 +517,7 @@ def verify_slice_during_import(page, base_url: str) -> None:
     title = page.get_by_test_id("slice-title-input")
     # Each edit must cancel auto-selection on its own. Use real, loadable clip
     # details so a mistaken switch cannot be masked by a failed clip request.
-    for edit in ("start", "end", "title", "empty"):
+    for edit in ("start", "end", "title", "late-title", "empty"):
         clips = [] if edit == "empty" else [original]
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         page.goto(base_url)
@@ -536,13 +536,28 @@ def verify_slice_during_import(page, base_url: str) -> None:
             end.select_option("3")
         elif edit == "title":
             title.fill("My practice draft")
-        else:
+        elif edit == "empty":
             expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
 
         clips.append(imported)
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
-        pending[0].fulfill(json={"status": "done", "clip": imported})
+        done = {"status": "done", "clip": imported}
+        if edit == "late-title":
+            # Hold the real detail request after the list refresh, then edit the original slice.
+            detail = []
+            detail_url = f"**/api/clips/{imported['id']}"
+            page.route(detail_url, detail.append, times=1)
+            page.route("**/api/import/jobs/slice", lambda route: route.fulfill(json=done), times=1)
+            with page.expect_request(detail_url):
+                pending[0].fulfill(json={"status": "running", "job_id": "slice", "progress_pct": 80})
+                expect(page.get_by_test_id("yt-import-progress")).to_be_visible()
+            title.fill("My practice draft")
+            title.evaluate("input => input.setSelectionRange(3, 11)")
+            detail[0].continue_()
+        else:
+            pending[0].fulfill(json=done)
         expect(page.locator("#status-message")).to_contain_text(imported["title"])
+        expect(page.get_by_test_id("yt-import-progress")).to_have_count(0)
         expect(page.get_by_test_id(f"clip-item-{imported['id']}")).to_be_visible()
         if edit == "empty":
             expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
@@ -552,7 +567,10 @@ def verify_slice_during_import(page, base_url: str) -> None:
             expect(page.locator("#topbar-clip-title")).to_have_text(original["title"])
             expect(start).to_have_value("2" if edit == "start" else "1")
             expect(end).to_have_value("3" if edit == "end" else "4")
-            expect(title).to_have_value("My practice draft" if edit == "title" else "")
+            expect(title).to_have_value("My practice draft" if edit in ("title", "late-title") else "")
+            if edit == "late-title":
+                expect(title).to_be_focused()
+                assert title.evaluate("input => [input.selectionStart, input.selectionEnd]") == [3, 11]
 
 
 def verify_microphone(page, base_url: str) -> None:

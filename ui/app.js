@@ -1207,6 +1207,7 @@ async function selectClip(clipId, opts = {}) {
   try {
     const data = await api.getClip(clipId);
     if (opts.fromImport && !state.ytImport.autoSelect) return;
+    if (opts.fromImport) state.stage1RevealText = false;
     state.activeClipId = clipId;
     state.clip = data.clip;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
@@ -2922,13 +2923,14 @@ async function finalizeYoutubeImportDone(job) {
   const targetClipId = job?.clip?.id || job?.clip_id || yt.clipId;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
 
-  if (state.stage === 1) {
-    if (targetClipId && yt.autoSelect) {
-      state.stage1RevealText = false;
-      await selectClip(targetClipId, { fromImport: true });
-    } else {
-      renderStageContent();
-    }
+  if (state.stage === 1 && targetClipId && yt.autoSelect) {
+    await selectClip(targetClipId, { fromImport: true });
+  }
+  // Editing the slice can cancel auto-selection while the clip details are loading.
+  if (state.stage === 1 && (!targetClipId || !yt.autoSelect)) {
+    const saved = captureEditableFocus();
+    renderStageContent();
+    restoreEditableFocus(saved);
   }
   setStatus(t('status.ytImportDone', { title: targetTitle }), 'ok', 4200);
 }
