@@ -11,5 +11,5 @@ The product is formally named **Mora** (all-caps wordmark `MORA`, with no invent
 ## Consequences
 
 - Canonical product and four-stage bilingual terms live in `GLOSSARY.md` (`Clip Selection / 选片`, `Blind Dictation / 盲听`, `Deep Understanding / 精解`, `Extreme Recitation / 背诵`) and drive `ui/i18n.js` without hardcoded duplicates.
-- All UI surfaces derive colors and typography from the `mora-ui-631.css` token contract (`--mora-shell-*`, `--mora-deck-*`, `--mora-accent*`, `--mora-diff-*`) so future Tauri 2 packaging inherits identical WCAG AA contrast on bone paper and dark shell chrome.
+- All UI surfaces derive colors and typography from the tokens in [ui/style.css](../../ui/style.css) (`--mora-shell-*`, `--mora-deck-*`, `--mora-accent*`, `--mora-diff-*`) so future Tauri 2 packaging inherits identical WCAG AA contrast on bone paper and dark shell chrome.
 - `study-host` serves local static assets under `ui/assets/` and `ui/fonts/` (`png`, `svg`, `woff2`) with strict path-segment allowlisting and zero external requests.

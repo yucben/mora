@@ -42,7 +42,7 @@ Mora stores clips, transcripts and study notes under `data/clips/`. The entire `
 
 ## Verification
 
-Build the release binary first. The browser check uses generated test audio and a simulated YouTube worker. It runs against the real local server in a temporary directory.
+Build the release binary first. The checks also use Node.js and Chromium. On Linux systems missing browser libraries, use `playwright install --with-deps chromium` in the installation step. The browser check uses generated test audio and a simulated YouTube worker. It runs against the real local server in a temporary directory.
 
 ```bash
 RUSTFLAGS="-D warnings" cargo test --workspace --locked
