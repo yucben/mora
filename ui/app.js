@@ -131,6 +131,7 @@ const state = {
 // ============================================================================
 const dom = {
   clipBadge: document.querySelector('[data-testid="active-clip-badge"]'),
+  readingSize: document.getElementById('reading-size'),
   topbarClipTitle: document.getElementById('topbar-clip-title'),
   topbarSegCounter: document.getElementById('topbar-seg-counter'),
   stageRail: document.getElementById('stage-rail'),
@@ -959,9 +960,23 @@ const mic = new MicRecorder();
 // ============================================================================
 // High-DPI Canvas Waveform Renderer
 // ============================================================================
+// Stage 4 recreates its canvases on entry. Cache each size between resizes
+// so animation frames don't force layout after updating the time label.
+const waveformSizes = new WeakMap();
+const waveformResizeObserver = new ResizeObserver((entries) => {
+  for (const { target, contentRect } of entries) {
+    waveformSizes.set(target, contentRect);
+  }
+});
+
 function drawWaveformCanvas(canvas, peaks, options = {}) {
   if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
+  let rect = waveformSizes.get(canvas);
+  if (!rect) {
+    rect = canvas.getBoundingClientRect();
+    waveformSizes.set(canvas, rect);
+    waveformResizeObserver.observe(canvas);
+  }
   const cssW = Math.max(1, Math.floor(rect.width));
   const cssH = Math.max(1, Math.floor(rect.height));
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -979,7 +994,7 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
 
   const midY = cssH / 2;
   // Subtle baseline
-  ctx.fillStyle = options.baselineColor || '#252933';
+  ctx.fillStyle = options.baselineColor || '#b7d0c4';
   ctx.fillRect(0, Math.floor(midY), cssW, 1);
 
   if (!peaks || peaks.length === 0) return;
@@ -988,17 +1003,17 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
   if (options.sliceBand && options.sliceBand.end > options.sliceBand.start) {
     const sx = options.sliceBand.start * cssW;
     const ex = options.sliceBand.end * cssW;
-    ctx.fillStyle = options.sliceFillColor || 'rgba(86, 163, 200, 0.14)';
+    ctx.fillStyle = options.sliceFillColor || 'rgba(18, 99, 77, 0.08)';
     ctx.fillRect(sx, 0, Math.max(2, ex - sx), cssH);
-    ctx.fillStyle = options.sliceEdgeColor || 'rgba(86, 163, 200, 0.72)';
+    ctx.fillStyle = options.sliceEdgeColor || 'rgba(18, 99, 77, 0.60)';
     ctx.fillRect(Math.floor(sx), 0, 1, cssH);
     ctx.fillRect(Math.floor(ex), 0, 1, cssH);
   }
 
   const progress = Math.max(0, Math.min(1, options.progress ?? 0));
-  const playedColor = options.playedColor || 'rgba(86, 163, 200, 0.90)';
-  const unplayedColor = options.unplayedColor || '#424854';
-  const hoverColor = options.hoverColor || 'rgba(86, 163, 200, 0.36)';
+  const playedColor = options.playedColor || '#12634d';
+  const unplayedColor = options.unplayedColor || '#698577';
+  const hoverColor = options.hoverColor || '#37735c';
   const hoverRatio = options.hoverRatio;
 
   const count = peaks.length;
@@ -1025,11 +1040,13 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
     ctx.fillRect(x, y, barW, barH);
   }
 
-  // Crisp playhead cursor
+  // Keep the playhead distinct even where it crosses a dark peak.
   if (options.showPlayhead !== false) {
-    const px = Math.max(1, Math.min(cssW - 2, Math.round(progress * cssW)));
-    ctx.fillStyle = options.cursorColor || '#ECEAE4';
-    ctx.fillRect(px, 2, 1.5, cssH - 4);
+    const px = Math.max(1, Math.min(cssW - 1, Math.round(progress * cssW)));
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(px - 2, 1, 4, cssH - 2);
+    ctx.fillStyle = options.cursorColor || '#191b1a';
+    ctx.fillRect(px - 1, 2, 2, cssH - 4);
   }
 }
 
@@ -1097,10 +1114,6 @@ function renderFrameLoop() {
     if (nativeCanvas) {
       drawWaveformCanvas(nativeCanvas, getMainWaveformPeaks(), {
         progress: audio.isPlaying && dur > 0 ? cur / dur : 0,
-        baselineColor: '#D1CCC1',
-        playedColor: 'rgba(43, 110, 140, 0.92)',
-        unplayedColor: 'rgba(43, 110, 140, 0.30)',
-        cursorColor: '#181A1E',
         showPlayhead: audio.isPlaying,
       });
     }
@@ -1112,15 +1125,14 @@ function renderFrameLoop() {
       }
       const userTone = rec.fluency
         ? rec.fluency.passed
-          ? 'rgba(22, 101, 52, 0.85)'
-          : 'rgba(146, 64, 14, 0.85)'
-        : 'rgba(87, 90, 97, 0.75)';
+          ? '#315d94'
+          : '#9f521b'
+        : '#655790';
       drawWaveformCanvas(userCanvas, rec.peaks, {
         progress: rec.playingSelf ? selfProg : 1,
-        baselineColor: '#D1CCC1',
+        baselineColor: '#c5ccdb',
         playedColor: userTone,
-        unplayedColor: 'rgba(87, 90, 97, 0.24)',
-        cursorColor: '#181A1E',
+        unplayedColor: '#8896b2',
         showPlayhead: rec.playingSelf,
       });
     }
@@ -1832,6 +1844,12 @@ function applyStaticI18n() {
   document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
   document.title = t('app.title');
 
+  dom.readingSize.setAttribute('aria-label', t('topbar.readingSize'));
+  dom.readingSize.title = t('topbar.readingSize');
+  for (const option of dom.readingSize.options) {
+    option.textContent = t('topbar.' + option.value);
+  }
+
   dom.clipBadge.title = t('topbar.clipBadgeTitle');
   if (dom.stageRail) {
     dom.stageRail.setAttribute('aria-label', t('topbar.stageRailAria'));
@@ -1876,7 +1894,6 @@ function applyStaticI18n() {
     dom.waveformStrip.setAttribute('aria-label', t('waveform.stripAria'));
   }
   dom.playToggleBtn.title = t('waveform.playTitle');
-  dom.playToggleBtn.setAttribute('aria-label', t('waveform.playAria'));
   dom.prevSegBtn.title = t('waveform.prevSegTitle');
   dom.prevSegBtn.setAttribute('aria-label', t('waveform.prevSegAria'));
   dom.nextSegBtn.title = t('waveform.nextSegTitle');
@@ -1953,7 +1970,7 @@ function handleLocaleToggle() {
 }
 
 function syncTransportUi() {
-  dom.playToggleBtn.textContent = audio.isPlaying ? t('waveform.pause') : t('waveform.play');
+  dom.playToggleBtn.setAttribute('aria-label', audio.isPlaying ? t('waveform.pause') : t('waveform.play'));
   dom.playToggleBtn.classList.toggle('is-playing', audio.isPlaying);
 }
 
@@ -1987,7 +2004,7 @@ function updateShellHeaderAndTelemetry() {
   dom.speedPill.textContent = `${state.speed.toFixed(1)}x`;
   syncTransportUi();
 
-  // Footer left telemetry (keeps SEG and speed numeric units verbatim)
+  // Position and speed are already visible in the player.
   const modeTag =
     state.stage === 2
       ? state.spoiler.mode === 'unlocked'
@@ -2001,7 +2018,7 @@ function updateShellHeaderAndTelemetry() {
           ? t('telemetry.mode.chorusing')
           : getStageShortMode(state.stage);
 
-  dom.telemetryLeft.textContent = `SEG ${String(segNum).padStart(2, '0')}/${String(total).padStart(2, '0')} · ${state.speed.toFixed(1)}x · ${modeTag}`;
+  dom.telemetryLeft.textContent = modeTag;
 
   // Context-aware footer keycaps (keycaps never translated)
   const hintsByStage = {
@@ -2011,11 +2028,9 @@ function updateShellHeaderAndTelemetry() {
       ['Ctrl+K', t('telemetry.hint.commands')],
     ],
     2: [
-      ['Tab', t('telemetry.hint.replay')],
-      ['Alt', t('telemetry.hint.peekL14')],
-      ['Alt+U', t('telemetry.hint.unlock')],
-      ['Enter', t('telemetry.hint.grade')],
+      ['Alt+[', t('telemetry.hint.rewind')],
       ['Alt+←/→', t('telemetry.hint.seg')],
+      ['Ctrl+K', t('telemetry.hint.commands')],
     ],
     3: [
       ['Tab', t('telemetry.hint.replay')],
@@ -2992,7 +3007,6 @@ function buildStage2BarHints() {
 }
 
 function renderStage2() {
-  const seg = currentSegment();
   const key = segKey();
 
   const root = el('section', {
@@ -3009,13 +3023,7 @@ function renderStage2() {
         dataset: { testid: 'spoiler-status-badge' },
         text: t('stage2.badgeBlind'),
       }),
-      el('span', {
-        className: 'mono muted-note',
-        id: 'blind-seg-meta',
-        text: seg
-          ? `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(state.clip.segments.length).padStart(2, '0')}`
-          : t('stage2.noSegment'),
-      }),
+      el('span', { className: 'blind-empty-marker', id: 'blind-empty-marker' }),
     ]),
     el('div', { className: 'blind-controls' }, [
       el('button', {
@@ -3060,10 +3068,6 @@ function renderStage2() {
   // Spoiler Guard Zone (ZERO transcript characters in DOM while hidden!)
   const spoilerZone = el('div', { className: 'spoiler-zone', id: 'spoiler-zone' }, [
     el('div', {
-      className: 'blind-empty-marker mono',
-      id: 'blind-empty-marker',
-    }),
-    el('div', {
       className: 'spoiler-peek-strip',
       id: 'spoiler-peek-strip',
       dataset: { testid: 'spoiler-peek-strip' },
@@ -3082,12 +3086,13 @@ function renderStage2() {
     dataset: { testid: 'cloze-scaffold' },
   });
 
-  // Focus-safe borderless dictation input
+  // Preserve the draft and caret while controls change.
   const textarea = el('textarea', {
     id: 'dictation-input',
     rows: 2,
     dataset: { testid: 'dictation-input' },
     placeholder: t('stage2.inputPlaceholder'),
+    'aria-label': t('stage2.inputPlaceholder'),
     spellcheck: 'false',
     autocomplete: 'off',
     autocorrect: 'off',
@@ -3148,14 +3153,6 @@ function renderStage2() {
 
 function refreshStage2I18nInPlace() {
   // Updates Stage 2 chrome in place without destroying #dictation-input or leaking Spoiler Guard text.
-  const seg = currentSegment();
-  const meta = document.getElementById('blind-seg-meta');
-  if (meta) {
-    meta.textContent =
-      seg && state.clip
-        ? `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(state.clip.segments.length).padStart(2, '0')}`
-        : t('stage2.noSegment');
-  }
   const modeBtn = document.getElementById('dictation-mode-toggle');
   if (modeBtn) {
     modeBtn.textContent = state.dictationMode === 'cloze' ? t('stage2.modeCloze') : t('stage2.modeFull');
@@ -3172,6 +3169,7 @@ function refreshStage2I18nInPlace() {
   const ta = document.getElementById('dictation-input');
   if (ta) {
     ta.placeholder = t('stage2.inputPlaceholder');
+    ta.setAttribute('aria-label', ta.placeholder);
   }
   const barHints = document.getElementById('dictation-bar-hints');
   if (barHints) {
@@ -3199,14 +3197,7 @@ function focusDictationInput() {
 }
 
 function syncStage2OnSegmentChange() {
-  const seg = currentSegment();
   const key = segKey();
-  const meta = document.getElementById('blind-seg-meta');
-  if (meta && state.clip) {
-    meta.textContent = seg
-      ? `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(state.clip.segments.length).padStart(2, '0')}`
-      : t('stage2.noSegment');
-  }
   const ta = document.getElementById('dictation-input');
   if (ta) {
     ta.value = state.drafts.get(key) || '';
@@ -3227,8 +3218,6 @@ function updateStage2SpoilerDom() {
   if (!badge || !emptyMarker || !peekStrip || !unlockedBox) return;
 
   const seg = currentSegment();
-  const total = state.clip?.segments?.length || 0;
-  const idxLabel = `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(total).padStart(2, '0')}`;
 
   // Always clear both text-bearing nodes first before selectively rendering!
   peekStrip.replaceChildren();
@@ -3268,12 +3257,9 @@ function updateStage2SpoilerDom() {
     // Hidden: ZERO transcript characters in DOM
     badge.textContent = t('stage2.badgeBlind');
     emptyMarker.hidden = false;
-    emptyMarker.replaceChildren(
-      el('span', { text: t('stage2.emptyLeft', { idxLabel }) }),
-      el('span', {
-        text: seg && state.passedSegments.has(segKey()) ? t('stage2.emptyPassed') : t('stage2.emptyGuarded'),
-      })
-    );
+    emptyMarker.textContent = !seg
+      ? t('stage2.noSegment')
+      : state.passedSegments.has(segKey()) ? t('stage2.emptyPassed') : t('stage2.emptyGuarded');
     if (unlockBtn) unlockBtn.textContent = t('stage2.unlockBtn');
   }
 
@@ -4557,6 +4543,24 @@ function executePaletteCommand(cmd) {
 // Shell Controls & Global Conflict-Free Keyboard Map
 // ============================================================================
 function bindShellEvents() {
+  const applyReadingSize = () => {
+    document.documentElement.dataset.reading = dom.readingSize.value;
+    autoResizeTextarea(document.getElementById('dictation-input'));
+  };
+  try {
+    const saved = localStorage.getItem('mora.readingSize');
+    if (Array.from(dom.readingSize.options).some((opt) => opt.value === saved)) {
+      dom.readingSize.value = saved;
+    }
+  } catch { /* Storage can be disabled in a local webview. */ }
+  applyReadingSize();
+  dom.readingSize.addEventListener('change', () => {
+    applyReadingSize();
+    try {
+      localStorage.setItem('mora.readingSize', dom.readingSize.value);
+    } catch { /* Keep the selection for this window. */ }
+  });
+
   dom.clipBadge.addEventListener('click', () => setStage(1));
   dom.stageTabs.forEach((btn) => {
     btn.addEventListener('click', () => setStage(Number(btn.dataset.stage)));

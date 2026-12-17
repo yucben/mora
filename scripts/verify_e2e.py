@@ -27,7 +27,7 @@ import time
 import urllib.request
 import wave
 from pathlib import Path
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 HOST_BIN = ROOT / "target" / "release" / "study-host"
@@ -212,12 +212,14 @@ def check_layout_metrics(page, label: str) -> dict:
         const topbar = document.querySelector('.topbar');
         const footer = document.querySelector('.telemetry-bar');
         const rail = document.querySelector('.stage-rail');
-        const clipBadge = document.querySelector('.clip-badge');
+        const waveform = document.querySelector('.waveform-strip');
+        const clipBadge = waveform.querySelector('.clip-badge');
         return {
             vw: window.innerWidth,
             docOverflow: doc.scrollWidth - doc.clientWidth,
             topbarHeight: Math.round(topbar.getBoundingClientRect().height),
             topbarOverflow: topbar.scrollWidth - topbar.clientWidth,
+            waveformOverflow: waveform.scrollWidth - waveform.clientWidth,
             footerHeight: Math.round(footer.getBoundingClientRect().height),
             footerOverflow: footer.scrollWidth - footer.clientWidth,
             railWidth: Math.round(rail.getBoundingClientRect().width),
@@ -226,9 +228,10 @@ def check_layout_metrics(page, label: str) -> dict:
     }""")
     assert m["docOverflow"] <= 0, f"[{label}] Horizontal doc overflow: {m}"
     assert m["topbarOverflow"] <= 0, f"[{label}] Topbar overflow: {m}"
+    assert m["waveformOverflow"] <= 0, f"[{label}] Waveform strip overflow: {m}"
     assert m["footerOverflow"] <= 0, f"[{label}] Footer overflow: {m}"
-    assert m["topbarHeight"] <= 44, f"[{label}] Topbar wrapped taller than single row: {m}"
-    assert m["footerHeight"] <= 34, f"[{label}] Footer wrapped taller than single row: {m}"
+    assert m["topbarHeight"] == 64, f"[{label}] Expected 64px topbar: {m}"
+    assert m["footerHeight"] == 40, f"[{label}] Expected 40px footer: {m}"
     return m
 
 
@@ -479,14 +482,12 @@ def main() -> None:
             assert "Geist" in mora_style["loadedFonts"] and "Geist Mono" in mora_style["loadedFonts"], (
                 f"Expected local Geist + Geist Mono loaded: {mora_style}"
             )
-            assert mora_style["bodyBg"] == "rgb(18, 19, 22)", f"Expected Obsidian #121316: {mora_style}"
-            assert mora_style["clipListBg"] == "rgb(234, 230, 222)", f"Expected Warm Bone #EAE6DE: {mora_style}"
-            assert mora_style["primaryBg"] == "rgb(43, 110, 140)" and mora_style["primaryFg"] == "rgb(255, 255, 255)", (
-                f"Expected Mineral Cobalt CTA: {mora_style}"
+            assert mora_style["bodyBg"] == "rgb(248, 249, 246)", f"Expected #f8f9f6 body: {mora_style}"
+            assert mora_style["clipListBg"] == "rgb(255, 255, 255)", f"Expected white clip list: {mora_style}"
+            assert mora_style["primaryBg"] == "rgb(18, 99, 77)" and mora_style["primaryFg"] == "rgb(255, 255, 255)", (
+                f"Expected white text on #12634d primary button: {mora_style}"
             )
-            assert mora_style["brandColor"] == "rgb(236, 234, 228)", (
-                f"Expected pure monochrome #ECEAE4 brand mark: {mora_style}"
-            )
+            assert mora_style["brandColor"] == "rgb(25, 27, 26)", f"Expected #191b1a wordmark: {mora_style}"
             tab2_text = page.locator('[data-testid="stage-tab-2"]').inner_text()
             assert "盲听" in tab2_text, f"Expected default ZH stage tab, got: {tab2_text}"
             body_s1 = page.inner_text("body")
@@ -521,6 +522,17 @@ def main() -> None:
             inp.click()
             draft = "partial blind draft text"
             inp.fill(draft)
+            reading_size = page.locator(".topbar select#reading-size")
+            assert reading_size.locator("option").evaluate_all("opts => opts.map(o => o.value)") == [
+                "small", "default", "large"
+            ]
+            expect(reading_size).to_have_value("default")
+            expect(inp).to_have_css("font-size", "23px")
+            for size, font_size in [("large", "26px"), ("default", "23px")]:
+                reading_size.select_option(size)
+                expect(inp).to_have_css("font-size", font_size)
+                expect(inp).to_have_value(draft)
+            inp.focus()
             page.evaluate("() => { const el = document.querySelector('[data-testid=\"dictation-input\"]'); el.setSelectionRange(8, 13); }")
 
             # Hot-switch ZH -> EN via topbar toggle
@@ -602,6 +614,8 @@ def main() -> None:
                 "() => (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('习语') || (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('语速')",
                 timeout=3000,
             )
+            expect(page.locator(".deep-active-text")).to_have_css("font-size", "29px")
+            expect(page.locator(".weak-form-note").first).to_have_css("font-size", "16px")
             wf_cards = page.locator('[data-testid="coach-weak-forms"] .weak-form-phrase').all_inner_texts()
             wf_lower = [x.strip().lower() for x in wf_cards]
             assert len(wf_lower) == len(set(wf_lower)), f"Duplicate weak-form cards: {wf_cards}"
