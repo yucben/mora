@@ -13,7 +13,7 @@ import tempfile
 import time
 
 import psutil
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 from verify_e2e import CLIP_FIXTURES, ROOT, create_fictional_clip
 
 
@@ -54,11 +54,11 @@ def connect(playwright, app, profile):
             port = int(active.read_text().partition("\n")[0])
             with local.open(f"http://127.0.0.1:{port}/json/version", timeout=2) as response:
                 endpoint = json.load(response)["webSocketDebuggerUrl"]
-        except (OSError, KeyError, ValueError) as exc:
+            browser = playwright.chromium.connect_over_cdp(endpoint, timeout=10000)
+        except (OSError, KeyError, ValueError, PlaywrightError) as exc:
             last_error = exc
             time.sleep(0.25)
             continue
-        browser = playwright.chromium.connect_over_cdp(endpoint, timeout=15000)
         context = browser.contexts[0]
         page = context.pages[0] if context.pages else context.wait_for_event("page")
         print("Connected to WebView2", browser.version, page.url)

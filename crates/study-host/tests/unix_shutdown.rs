@@ -188,7 +188,8 @@ fn run_signal_case(signal: i32, tag: &str) {
 }
 
 #[test]
-fn host_sigterm_and_sigint_kill_registered_worker_trees() {
+fn host_shutdown_signals_kill_registered_worker_trees() {
+    run_signal_case(libc::SIGHUP, "hup");
     run_signal_case(libc::SIGTERM, "term");
     run_signal_case(libc::SIGINT, "int");
 }

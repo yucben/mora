@@ -111,13 +111,14 @@ fn main() {
                 );
             }
             app.manage(lock);
-            study_host::scratch::prepare(&data)?;
+            let desktop_scratch = study_host::scratch::prepare(&data);
             app.manage(AppContext::with_import_config(
                 clips,
                 PathBuf::new(),
                 ImportConfig {
                     worker_cmd: Some(worker),
                     desktop_data: Some(data),
+                    desktop_scratch,
                     // First use can include a 141 MiB model download on a slow link.
                     import_timeout: std::time::Duration::from_secs(1800),
                     ..ImportConfig::default()

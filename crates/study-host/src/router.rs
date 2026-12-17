@@ -1415,6 +1415,7 @@ print(json.dumps({
             worker_script: PathBuf::from("./scripts/ingest_worker.py"),
             worker_cmd: Some(worker_path),
             desktop_data: None,
+            desktop_scratch: None,
             probe_timeout,
             import_timeout,
         };

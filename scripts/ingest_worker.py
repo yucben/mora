@@ -701,7 +701,10 @@ def _http_get_bytes(
             last_err = exc
             if exc.code not in (408, 429, 500, 502, 503, 504) or attempt >= retries:
                 break
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (ValueError, http.client.InvalidURL) as exc:
+            last_err = exc
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             last_err = exc
             if attempt >= retries:
                 break
@@ -1084,7 +1087,16 @@ def _download_model_file(
                 sleep(retry_delay * (2 ** attempt))
         if _sha256_file(part).lower() != spec.sha256.lower():
             raise MediaError(f"Model file {spec.name} sha256 mismatch")
-        os.replace(part, dest)
+        # A Windows scanner can hold the verified file briefly. Retry the
+        # rename without downloading the model a second time.
+        for attempt in range(retries + 1):
+            try:
+                os.replace(part, dest)
+                break
+            except PermissionError:
+                if attempt == retries:
+                    raise
+                sleep(retry_delay * (2 ** attempt))
     finally:
         part.unlink(missing_ok=True)
 
@@ -1616,10 +1628,7 @@ def write_clip_atomic(
         raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}")
 
     scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
-    stage_dir = (Path(scratch) if scratch else clips_dir) / f".import-{clip_id}.tmp.{os.getpid()}"
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir, ignore_errors=True)
-    stage_dir.mkdir(parents=True, exist_ok=False)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".import-{clip_id}.tmp.", dir=scratch or clips_dir))
 
     clip_detail = {
         "id": clip_id,
@@ -1722,7 +1731,9 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
 
     emit_progress("downloading", 15)
     scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
-    with tempfile.TemporaryDirectory(prefix=f"ingest-{clip_id}-", dir=scratch) as tmp_str:
+    with tempfile.TemporaryDirectory(
+        prefix=f"ingest-{clip_id}-", dir=scratch, ignore_cleanup_errors=True
+    ) as tmp_str:
         tmp_dir = Path(tmp_str)
         wav_path = tmp_dir / "audio.wav"
         if "m3u8" in protocol:

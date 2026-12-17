@@ -509,6 +509,52 @@ def verify_model_download(page, tmp_dir: Path) -> None:
     expect(error).to_have_count(0)
 
 
+def verify_slice_during_import(page, base_url: str) -> None:
+    original, imported = CLIP_FIXTURES
+    metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
+    start = page.get_by_test_id("slice-start-select")
+    end = page.get_by_test_id("slice-end-select")
+    title = page.get_by_test_id("slice-title-input")
+    # Each edit must cancel auto-selection on its own. Use real, loadable clip
+    # details so a mistaken switch cannot be masked by a failed clip request.
+    for edit in ("start", "end", "title", "empty"):
+        clips = [] if edit == "empty" else [original]
+        page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
+        page.goto(base_url)
+        page.get_by_test_id("toggle-import-btn").click()
+        page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
+        pending = []
+        page.route("**/api/import/clip", pending.append, times=1)
+        page.get_by_test_id("yt-url-input").fill("https://www.youtube.com/watch?v=fictclip004")
+        page.get_by_test_id("yt-probe-btn").click()
+        with page.expect_request("**/api/import/clip"):
+            page.get_by_test_id("yt-import-submit-btn").click()
+
+        if edit == "start":
+            start.select_option("2")
+        elif edit == "end":
+            end.select_option("3")
+        elif edit == "title":
+            title.fill("My practice draft")
+        else:
+            expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
+
+        clips.append(imported)
+        page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
+        pending[0].fulfill(json={"status": "done", "clip": imported})
+        expect(page.locator("#status-message")).to_contain_text(imported["title"])
+        expect(page.get_by_test_id(f"clip-item-{imported['id']}")).to_be_visible()
+        if edit == "empty":
+            expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+            page.get_by_test_id("start-blind-btn").click()
+            expect(page.get_by_test_id("dictation-input")).to_be_visible()
+        else:
+            expect(page.locator("#topbar-clip-title")).to_have_text(original["title"])
+            expect(start).to_have_value("2" if edit == "start" else "1")
+            expect(end).to_have_value("3" if edit == "end" else "4")
+            expect(title).to_have_value("My practice draft" if edit == "title" else "")
+
+
 def verify_microphone(page, base_url: str) -> None:
     page.goto(base_url, wait_until="networkidle")
     page.keyboard.press("Control+4")
@@ -759,6 +805,7 @@ def main() -> None:
             page.on("pageerror", lambda e: page_errors.append(str(e)))
             page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
+            verify_slice_during_import(page, base_url)
             verify_microphone(page, base_url)
 
             # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)

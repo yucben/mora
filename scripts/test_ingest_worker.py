@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -781,6 +782,82 @@ class TestAtomicClipWriteAndCli(unittest.TestCase):
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "audio.wav").is_file())
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "blindspots.md").is_file())
 
+    def test_import_succeeds_when_temp_cleanup_fails_after_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            fake_info = {
+                "id": "8_DemoVid42",
+                "title": "Software Factories",
+                "channel": "AI Engineering",
+                "duration": 5561,
+                "formats": [
+                    {
+                        "format_id": "234-20",
+                        "ext": "mp4",
+                        "vcodec": "none",
+                        "acodec": None,
+                        "protocol": "m3u8_native",
+                        "language": "en-US",
+                        "format_note": "English (US) original (default), high",
+                        "url": "https://manifest.googlevideo.com/fake.m3u8",
+                    }
+                ],
+            }
+
+            def fake_hls(chosen, start_sec, end_sec, tmp_dir: Path, wav_path: Path) -> None:
+                iw.emit_progress("downloading", 35)
+                _write_test_wav(wav_path, duration_sec=end_sec - start_sec)
+
+            fake_words = [
+                iw.WordTok("Welcome", 0.2, 0.7),
+                iw.WordTok("to", 0.75, 0.9),
+                iw.WordTok("Nora", 0.95, 1.4),
+                iw.WordTok("Reed's", 1.45, 1.9),
+                iw.WordTok("software", 2.0, 2.5),
+                iw.WordTok("factory.", 2.55, 3.2),
+            ]
+            out = io.StringIO()
+            err = io.StringIO()
+            real_rmtree = shutil.rmtree
+            cleanup_failures: list[str] = []
+
+            def busy_rmtree(path, *args, **kwargs):
+                cleanup_failures.append(os.fspath(path))
+                if kwargs.get("ignore_errors"):
+                    return None
+                onexc = kwargs.get("onexc") or kwargs.get("onerror")
+                if onexc is not None:
+                    onexc(os.unlink, path, OSError("simulated busy temp cleanup"))
+                    return None
+                raise OSError("simulated busy temp cleanup")
+
+            try:
+                with (
+                    mock.patch.object(iw, "_extract_youtube_info", return_value=fake_info),
+                    mock.patch.object(iw, "_download_hls_to_wav", side_effect=fake_hls),
+                    mock.patch.object(iw, "transcribe_wav_local", return_value=fake_words),
+                    mock.patch.object(iw.shutil, "rmtree", side_effect=busy_rmtree),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = iw.main([
+                        "import",
+                        "--url", "https://www.youtube.com/watch?v=8_DemoVid42",
+                        "--start", "0",
+                        "--end", "15",
+                        "--clip-id", "yt-8-demovid42-0000-0015",
+                        "--title", "Software Factory Intro",
+                        "--clips-dir", str(clips_dir),
+                    ])
+            finally:
+                for path in cleanup_failures:
+                    if os.path.exists(path):
+                        real_rmtree(path, ignore_errors=True)
+
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertTrue(cleanup_failures)
+            self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "segments.json").is_file())
+
 
 class TestPinnedBaseEnModelPreparation(unittest.TestCase):
     def _fake_specs(self):
@@ -968,6 +1045,31 @@ class TestPinnedBaseEnModelPreparation(unittest.TestCase):
                 )
             self.assertEqual(Path(model_dir), cache_root)
             self.assertEqual(progress, [])
+
+    def test_temporarily_locked_model_renames_without_redownload(self) -> None:
+        specs, contents = self._fake_specs()
+        spec = specs[0]
+        opener = mock.Mock(return_value=self._response(contents[spec.name]))
+        replace = os.replace
+        attempts = []
+
+        def locked_once(src, dst):
+            attempts.append(src)
+            if len(attempts) == 1:
+                raise PermissionError("scanning")
+            replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("os.replace", side_effect=locked_once):
+            dest = Path(tmp) / spec.name
+            iw._download_model_file(
+                "https://example.test/config.json", dest, spec, timeout=30,
+                retries=1, retry_delay=0, opener=opener, sleep=lambda _: None,
+                on_progress=lambda _: None,
+            )
+            self.assertEqual(dest.read_bytes(), contents[spec.name])
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0], attempts[1])
+            opener.assert_called_once()
 
     def test_corrupt_cached_file_is_redownloaded_only(self) -> None:
         specs, contents = self._fake_specs()
@@ -1477,6 +1579,38 @@ class TestMediaErrorSanitization(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertIn("timeout", msg)
         for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_hls_invalid_url_hides_url_and_does_not_retry(self) -> None:
+        errors = [
+            iw.http.client.InvalidURL(f"bad URL: {self.SENSITIVE_URL}"),
+            ValueError(f"invalid URL: {self.SENSITIVE_URL}"),
+        ]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                with (
+                    mock.patch.object(iw.urllib.request, "urlopen", side_effect=error) as urlopen_mock,
+                    mock.patch.object(iw.time, "sleep") as sleep_mock,
+                ):
+                    with self.assertRaises(iw.MediaError) as ctx:
+                        iw._http_get_bytes(self.SENSITIVE_URL, retries=3)
+                msg = str(ctx.exception)
+                self.assertEqual(urlopen_mock.call_count, 1)
+                sleep_mock.assert_not_called()
+                for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+                    self.assertNotIn(leaked, msg)
+
+    def test_hls_generic_http_exception_is_wrapped_and_sanitized(self) -> None:
+        error = iw.http.client.BadStatusLine(f"bad status from {self.SENSITIVE_URL}")
+        with (
+            mock.patch.object(iw.urllib.request, "urlopen", side_effect=error),
+            mock.patch.object(iw.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._http_get_bytes(self.SENSITIVE_URL, retries=1)
+        msg = str(ctx.exception)
+        self.assertIn("network error", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
             self.assertNotIn(leaked, msg)
 
     def test_direct_download_error_hides_signed_url_keeps_http_status(self) -> None:

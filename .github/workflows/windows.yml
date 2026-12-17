@@ -12,7 +12,9 @@ permissions:
 
 jobs:
   installer:
-    runs-on: windows-2025
+    # WebView2 158 on the elevated windows-2025 runner discards test
+    # browser arguments, including CDP and the synthetic microphone.
+    runs-on: windows-2022
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

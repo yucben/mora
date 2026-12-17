@@ -2267,6 +2267,7 @@ function renderStage1() {
         className: 'field-select mono',
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
+          state.ytImport.autoSelect = false;
           state.sliceStartId = Number(e.target.value);
           if (state.sliceEndId < state.sliceStartId) state.sliceEndId = state.sliceStartId;
           renderStageContent();
@@ -2287,6 +2288,7 @@ function renderStage1() {
         className: 'field-select mono',
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
+          state.ytImport.autoSelect = false;
           state.sliceEndId = Number(e.target.value);
           if (state.sliceStartId > state.sliceEndId) state.sliceStartId = state.sliceEndId;
           renderStageContent();
@@ -2308,6 +2310,7 @@ function renderStage1() {
       placeholder: t('stage1.sliceTitlePlaceholder', { title: state.clip.title }),
       value: state.sliceTitle,
       onInput: (e) => {
+        state.ytImport.autoSelect = false;
         state.sliceTitle = e.target.value;
       },
     });

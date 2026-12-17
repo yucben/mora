@@ -96,6 +96,7 @@ pub struct ImportConfig {
     pub worker_script: PathBuf,
     pub worker_cmd: Option<PathBuf>,
     pub desktop_data: Option<PathBuf>,
+    pub desktop_scratch: Option<PathBuf>,
     pub probe_timeout: Duration,
     pub import_timeout: Duration,
 }
@@ -106,6 +107,7 @@ impl Default for ImportConfig {
             worker_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             worker_cmd: None,
             desktop_data: None,
+            desktop_scratch: None,
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
             import_timeout: Duration::from_secs(DEFAULT_IMPORT_TIMEOUT_SECS),
         }
@@ -620,8 +622,11 @@ fn desktop_command(config: &ImportConfig, executable: &Path) -> Command {
     if let Some(root) = &config.desktop_data {
         cmd.env_remove("WHISPER_MODEL_DIR")
             .env("MORA_MODEL_CACHE", root.join("models"))
-            .env("MORA_IMPORT_TEMP", root.join(crate::scratch::DIRECTORY))
+            .env_remove("MORA_IMPORT_TEMP")
             .env("YTDLP_NO_PLUGINS", "1");
+        if let Some(dir) = &config.desktop_scratch {
+            cmd.env("MORA_IMPORT_TEMP", dir);
+        }
     }
     cmd
 }

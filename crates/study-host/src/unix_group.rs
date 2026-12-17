@@ -86,7 +86,8 @@ fn terminate_all_groups() {
 }
 
 pub fn install_signal_handlers() -> io::Result<()> {
-    let mut signals = signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM])?;
+    let mut signals =
+        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])?;
     thread::Builder::new()
         .name("study-host-signal".to_string())
         .spawn(move || {
