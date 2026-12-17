@@ -804,6 +804,12 @@ class TestPinnedBaseEnModelPreparation(unittest.TestCase):
 
         return _Resp(data)
 
+    def _ranged_response(self, data: bytes, *, status: int = 200, content_range: str | None = None):
+        resp = io.BytesIO(data)
+        resp.status = status
+        resp.headers = {"Content-Range": content_range} if content_range else {}
+        return resp
+
     def test_real_pinned_constants_match_fixed_source_and_hashes(self) -> None:
         self.assertEqual(
             iw.BASE_EN_REVISION,
@@ -1011,6 +1017,148 @@ class TestPinnedBaseEnModelPreparation(unittest.TestCase):
                     )
             self.assertIn("sha256 mismatch", str(ctx.exception))
             self.assertFalse((Path(tmp) / "base.en" / "config.json").exists())
+
+    def test_short_read_resumes_from_part_with_range(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "config.json"
+            ranges: list[str | None] = []
+            progress: list[int] = []
+
+            def fake_open(req, timeout=30.0):
+                ranges.append(req.get_header("Range"))
+                if len(ranges) == 1:
+                    return self._ranged_response(payload[:6], status=200)
+                return self._ranged_response(
+                    payload[6:],
+                    status=206,
+                    content_range=f"bytes 6-{len(payload) - 1}/{len(payload)}",
+                )
+
+            iw._download_model_file(
+                "https://example.test/config.json",
+                dest,
+                spec,
+                timeout=30.0,
+                retries=1,
+                retry_delay=0.0,
+                opener=fake_open,
+                sleep=lambda _: None,
+                on_progress=progress.append,
+            )
+            self.assertEqual(ranges, [None, "bytes=6-"])
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
+            self.assertEqual(progress, sorted(progress))
+
+    def test_ignored_range_200_overwrites_part_from_scratch(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "config.json"
+            ranges: list[str | None] = []
+            progress: list[int] = []
+
+            def fake_open(req, timeout=30.0):
+                ranges.append(req.get_header("Range"))
+                if len(ranges) == 1:
+                    return self._ranged_response(payload[:5], status=200)
+                return self._ranged_response(payload, status=200)
+
+            iw._download_model_file(
+                "https://example.test/config.json",
+                dest,
+                spec,
+                timeout=30.0,
+                retries=1,
+                retry_delay=0.0,
+                opener=fake_open,
+                sleep=lambda _: None,
+                on_progress=progress.append,
+            )
+            self.assertEqual(ranges, [None, "bytes=5-"])
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
+            self.assertEqual(progress, sorted(progress))
+
+    def test_bad_content_range_is_rejected_without_touching_existing_file(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        for bad_range in (
+            "bytes 0-15/16",
+            "bytes 5-15/17",
+            "bytes 5-15/*",
+            "bytes */16",
+        ):
+            with self.subTest(bad_range=bad_range), tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "config.json"
+                dest.write_bytes(b"keep-me")
+                calls = 0
+
+                def fake_open(req, timeout=30.0):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return self._ranged_response(payload[:5], status=200)
+                    return self._ranged_response(
+                        payload[5:], status=206, content_range=bad_range
+                    )
+
+                with self.assertRaises(iw.MediaError):
+                    iw._download_model_file(
+                        "https://example.test/config.json",
+                        dest,
+                        spec,
+                        timeout=30.0,
+                        retries=1,
+                        retry_delay=0.0,
+                        opener=fake_open,
+                        sleep=lambda _: None,
+                        on_progress=lambda _: None,
+                    )
+                self.assertEqual(calls, 2)
+                self.assertEqual(dest.read_bytes(), b"keep-me")
+                self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
+
+    def test_short_read_resume_exhaustion_cleans_part(self) -> None:
+        payload = b"0123456789abcdef"
+        spec = iw.ModelFileSpec(
+            "config.json", len(payload), hashlib.sha256(payload).hexdigest()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "config.json"
+            ranges: list[str | None] = []
+
+            def fake_open(req, timeout=30.0):
+                ranges.append(req.get_header("Range"))
+                if len(ranges) == 1:
+                    return self._ranged_response(payload[:4], status=200)
+                return self._ranged_response(
+                    payload[4:8], status=206, content_range="bytes 4-7/16"
+                )
+
+            with self.assertRaises(iw.MediaError):
+                iw._download_model_file(
+                    "https://example.test/config.json",
+                    dest,
+                    spec,
+                    timeout=30.0,
+                    retries=1,
+                    retry_delay=0.0,
+                    opener=fake_open,
+                    sleep=lambda _: None,
+                    on_progress=lambda _: None,
+                )
+            self.assertEqual(ranges, [None, "bytes=4-"])
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(Path(tmp).glob("*.part-*")), [])
 
 
 class TestPackagedModelFlowAndSelfTest(unittest.TestCase):

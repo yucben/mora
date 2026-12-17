@@ -44,9 +44,17 @@ jobs:
           npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis --ci -- --locked
       - name: Install and exercise WebView2 on a clean runner
         run: |
-          python -m pip install playwright==1.56.0
+          python -m pip install playwright==1.66.0 psutil==7.2.2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python scripts/verify_windows.py
+          python -u scripts/verify_windows.py
+      - name: Keep failed smoke-test builds separate for diagnosis
+        if: failure() && github.event_name == 'push' && hashFiles('src-tauri/target/release/bundle/nsis/*-setup.exe') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unverified-windows-diagnostics
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          retention-days: 1
+          compression-level: 0
       - name: Upload tested installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -29,10 +29,11 @@ fn arg_value(args: &[String], flag: &str) -> String {
 
 fn spawn_tree_child() {
     let exe = env::current_exe().expect("current exe");
-    let _ = Command::new(exe)
+    let _child = Command::new(exe)
         .arg("__sleep_child")
         .stdin(Stdio::null())
-        .spawn();
+        .spawn()
+        .expect("tree child must start");
 }
 
 fn probe(args: &[String]) {

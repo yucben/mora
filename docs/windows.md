@@ -26,6 +26,24 @@ The installer carries a [PyInstaller directory](../packaging/worker/) containing
 
 The first import downloads four [base.en files](https://huggingface.co/Systran/faster-whisper-base.en/tree/3d3d5dee26484f91867d81cb899cfcf72b96be6c) and verifies the size and SHA-256 of each. Downloaded files live in `%LOCALAPPDATA%\com.yucben.mora\models\base.en`. A retry reuses valid files. Saved clips in the sibling `clips` directory work offline. Check access to YouTube for video errors and Hugging Face for model errors. For microphone errors, check Windows microphone privacy settings and the WebView2 permission prompt.
 
+To use a separate study library, set `MORA_DATA_DIR` to an absolute directory before launching Mora. It holds `clips`, `models` and the optional coach configuration. Changing this setting leaves the original library in place.
+
+## Windows 10 measurements
+
+We chose PyInstaller in directory mode so the worker can start directly from installed files. It preserves the existing word timing and segmentation code. The installer supplies the runtime, and a new worker exits after each probe or import.
+
+| Test on Windows 10 x64, commit `b3b6774` | Result |
+| --- | --- |
+| Worker on disk, including FFmpeg and Deno | 480.4 MiB |
+| Worker startup (`--help`) | 1.23 s |
+| 11 s speech sample with verified local model, first / repeat process | 5.07 s / 2.15 s wall time |
+| Transcription within those processes | 3.42 s / 1.59 s |
+| Sampled peak worker memory on the first run | 323 MiB |
+| Transcript after case and punctuation normalization | 0 errors in this 22-word sample |
+| NASA *We Are Going*, first 36 s, model cached | 5.89 s probe, 10.50 s import, 9 segments |
+
+A second test corrupted the model configuration. The worker rejected it offline and retrieved a verified replacement after reconnection. The Windows host tests cover timeout and cleanup when a worker leaves a child holding the output pipe. This small sample checks the packaging and transcription path. For accuracy comparisons, use a larger set of speakers and recording conditions.
+
 ## Measure the packaged worker
 
 Run the following commands from the repository root after building. The test uses a temporary cache, fetches a [fixed 11-second speech sample](https://github.com/ggml-org/whisper.cpp/blob/c331e9ca30b539cb5104150cabd654b6d6cd011c/samples/jfk.wav), then repeats with the model cached and HTTP proxies pointed at a closed port. It reports elapsed time, sampled peak worker memory and word errors against 22 reference words.

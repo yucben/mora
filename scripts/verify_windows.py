@@ -3,6 +3,8 @@
 import ctypes
 from ctypes import wintypes
 import hashlib
+import json
+import urllib.request
 import os
 from pathlib import Path
 import subprocess
@@ -34,20 +36,25 @@ def close_window(pid):
 
 
 def connect(playwright, app, port):
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 45
+    local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    last_error = None
     while time.monotonic() < deadline:
         if app.poll() is not None:
             raise RuntimeError(f"Mora exited early with code {app.returncode}")
         try:
-            browser = playwright.chromium.connect_over_cdp(
-                f"http://127.0.0.1:{port}", timeout=2000
-            )
-        except Exception:
+            with local.open(f"http://127.0.0.1:{port}/json/version", timeout=2) as response:
+                endpoint = json.load(response)["webSocketDebuggerUrl"]
+        except (OSError, KeyError, ValueError) as exc:
+            last_error = exc
             time.sleep(0.25)
             continue
+        browser = playwright.chromium.connect_over_cdp(endpoint, timeout=15000)
         context = browser.contexts[0]
-        return context.pages[0] if context.pages else context.wait_for_event("page")
-    raise TimeoutError("WebView2 did not start")
+        page = context.pages[0] if context.pages else context.wait_for_event("page")
+        print("Connected to WebView2", browser.version, page.url)
+        return page
+    raise TimeoutError(f"WebView2 debugging endpoint unavailable: {last_error}")
 
 
 def exercise(playwright, exe, profile, restart):
@@ -64,6 +71,8 @@ def exercise(playwright, exe, profile, restart):
     with subprocess.Popen([exe], env=env) as app:
         try:
             page = connect(playwright, app, port)
+            page.on("console", lambda msg: print("WebView", msg.type, msg.text[:300]))
+            page.on("requestfailed", lambda req: print("Request failed", req.url, req.failure))
             errors = []
             page.on("pageerror", lambda e: errors.append(str(e)))
             test = page.get_by_test_id
@@ -97,7 +106,11 @@ def exercise(playwright, exe, profile, restart):
             assert app.returncode == 0
         finally:
             if app.poll() is None:
-                app.kill()
+                close_window(app.pid)
+                try:
+                    app.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    app.kill()
 
 
 def main():
@@ -114,17 +127,21 @@ def main():
         f"{digest}  {installer.name}\n", encoding="ascii"
     )
     print(f"Installer {installer.stat().st_size} bytes, SHA256 {digest}")
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / "Mora 测试"
         # NSIS requires an unquoted /D argument at the end of the command line.
         subprocess.run(f'"{installer}" /S /D={dest}', check=True, timeout=180)
         worker = dest / "worker/mora-worker.exe"
         subprocess.run([worker, "--help"], check=True, timeout=30)
+        subprocess.run([worker.parent / "_internal/ffmpeg.exe", "-version"], check=True, timeout=15)
+        subprocess.run([worker.parent / "_internal/deno.exe", "--version"], check=True, timeout=15)
         print("Installed bytes", sum(p.stat().st_size for p in dest.rglob("*") if p.is_file()))
         create_fictional_clip(data / "clips", CLIP_FIXTURES[0])
         with sync_playwright() as playwright:
             for restart in (False, True):
                 exercise(playwright, dest / "mora.exe", Path(tmp) / "profile", restart)
+        from benchmark_worker import benchmark
+        benchmark(worker)
         print("PASS installed app, synthetic microphone, playback and restart")
 
 

@@ -54,10 +54,12 @@ fn attach_and_resume(job: &OwnedHandle, child: &Child) -> io::Result<()> {
         while found != 0 {
             if entry.th32OwnerProcessID == child.id() {
                 let thread = owned(OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID))?;
-                if ResumeThread(thread.as_raw_handle()) == u32::MAX {
-                    return Err(io::Error::last_os_error());
+                match ResumeThread(thread.as_raw_handle()) {
+                    u32::MAX => return Err(io::Error::last_os_error()),
+                    1 => return Ok(()),
+                    0 => {} // This was not the suspended primary thread.
+                    _ => return Err(io::Error::other("Worker remains suspended")),
                 }
-                return Ok(());
             }
             entry.dwSize = size_of::<THREADENTRY32>() as u32;
             found = Thread32Next(snapshot.as_raw_handle(), &mut entry);

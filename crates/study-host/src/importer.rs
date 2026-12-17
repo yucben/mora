@@ -123,6 +123,7 @@ use process_tree::ProcessTree;
 pub struct ImportConfig {
     pub worker_script: PathBuf,
     pub worker_cmd: Option<PathBuf>,
+    pub desktop_data: Option<PathBuf>,
     pub probe_timeout: Duration,
     pub import_timeout: Duration,
 }
@@ -132,6 +133,7 @@ impl Default for ImportConfig {
         Self {
             worker_script: PathBuf::from(DEFAULT_WORKER_SCRIPT),
             worker_cmd: None,
+            desktop_data: None,
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
             import_timeout: Duration::from_secs(DEFAULT_IMPORT_TIMEOUT_SECS),
         }
@@ -635,9 +637,20 @@ fn resolve_uv_bin_with(env_val: Option<String>, fallback_path: Option<&Path>) ->
     PathBuf::from("uv")
 }
 
+fn desktop_command(config: &ImportConfig, executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
+    if let Some(root) = &config.desktop_data {
+        cmd.env_remove("WHISPER_MODEL_DIR")
+            .env("MORA_MODEL_CACHE", root.join("models"))
+            .env("MORA_IMPORT_TEMP", root.join(".worker-temp"))
+            .env("YTDLP_NO_PLUGINS", "1");
+    }
+    cmd
+}
+
 fn build_probe_command(config: &ImportConfig, url: &str) -> Command {
     if let Some(worker_cmd) = &config.worker_cmd {
-        let mut cmd = Command::new(worker_cmd);
+        let mut cmd = desktop_command(config, worker_cmd);
         cmd.args(["probe", "--url", url]);
         cmd
     } else {
@@ -658,7 +671,7 @@ fn build_import_command(
     let end_str = format!("{}", req.end_sec);
 
     if let Some(worker_cmd) = &config.worker_cmd {
-        let mut cmd = Command::new(worker_cmd);
+        let mut cmd = desktop_command(config, worker_cmd);
         cmd.args([
             "import",
             "--url",

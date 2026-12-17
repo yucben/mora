@@ -15,6 +15,7 @@ Stderr emits flushed `PROGRESS:{...}` lines and error diagnostics.
 from __future__ import annotations
 
 import argparse
+import errno
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 import hashlib
@@ -681,6 +682,11 @@ def build_ytdl_base_options() -> dict[str, Any]:
         "logger": _QuietYdlLogger(),
     }
     deno = _bundled_tool_path("deno.exe", "deno")
+    if is_packaged_app():
+        if not deno:
+            raise MediaError("Bundled Deno executable is missing")
+        opts["ffmpeg_location"] = resolve_ffmpeg_exe()
+        opts["cachedir"] = False
     if deno:
         opts["js_runtimes"] = {"deno": {"path": deno}}
     return opts
@@ -690,6 +696,8 @@ def resolve_ffmpeg_exe() -> str:
     bundled = _bundled_tool_path("ffmpeg.exe", "ffmpeg")
     if bundled:
         return bundled
+    if is_packaged_app():
+        raise MediaError("Bundled FFmpeg executable is missing")
     try:
         import imageio_ffmpeg  # type: ignore[import-not-found]
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -927,63 +935,62 @@ def _download_model_file(
     sleep: Callable[[float], None],
     on_progress: Callable[[int], None],
 ) -> None:
-    part = dest.with_name(dest.name + f".part-{os.getpid()}")
-    last_err: Exception | None = None
-
-    def _cleanup_part() -> None:
-        try:
-            part.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-
-    for attempt in range(retries + 1):
-        downloaded = 0
-        try:
-            _cleanup_part()
-            req = urllib.request.Request(url, headers={"User-Agent": "mora-worker/1.0"})
-            with opener(req, timeout=timeout) as resp, open(part, "wb") as out:
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-                    if downloaded > spec.size:
-                        raise MediaError(f"Model file {spec.name} size mismatch")
-                    out.write(chunk)
-                    on_progress(downloaded)
-            size = part.stat().st_size
-            if size != spec.size:
-                raise MediaError(
-                    f"Model file {spec.name} size mismatch: expected {spec.size}, got {size}"
-                )
-            actual = _sha256_file(part)
-            if actual.lower() != spec.sha256.lower():
-                raise MediaError(
-                    f"Model file {spec.name} sha256 mismatch: expected {spec.sha256}, got {actual}"
-                )
-            os.replace(part, dest)
-            return
-        except MediaError:
-            _cleanup_part()
-            raise
-        except urllib.error.HTTPError as exc:
-            _cleanup_part()
-            last_err = exc
-            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt >= retries:
-                raise MediaError(f"Failed to download {url}: {exc}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-            _cleanup_part()
-            last_err = exc
-            if attempt >= retries:
-                raise MediaError(
-                    f"Failed to download {url} after {retries + 1} attempts: {exc}"
-                ) from exc
-        if retry_delay > 0:
-            sleep(retry_delay * (2 ** attempt))
-
-    raise MediaError(f"Failed to download {url}: {last_err}")
+    # A failed attempt can reuse only the bytes written by this worker.
+    # A server that ignores Range returns 200, so truncate before retrying.
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".part-", delete=False) as out:
+        part = Path(out.name)
+    last_reported = 0
+    try:
+        for attempt in range(retries + 1):
+            offset = part.stat().st_size
+            headers = {"User-Agent": "mora-worker/1.0"}
+            if offset:
+                headers["Range"] = f"bytes={offset}-"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with opener(req, timeout=timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    limit = spec.size
+                    if status == 206 and offset:
+                        value = resp.headers.get("Content-Range", "")
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", value, re.I)
+                        if not match:
+                            raise MediaError(f"Invalid Content-Range for {spec.name}")
+                        start, end, total = map(int, match.groups())
+                        if start != offset or total != spec.size or not start <= end < total:
+                            raise MediaError(f"Unexpected Content-Range for {spec.name}")
+                        limit = end + 1
+                    elif status == 200:
+                        offset = 0
+                    else:
+                        raise MediaError(f"Unexpected HTTP {status} for {spec.name}")
+                    with part.open("ab" if offset else "wb") as stream:
+                        while chunk := resp.read(1024 * 1024):
+                            offset += len(chunk)
+                            if offset > limit:
+                                raise MediaError(f"Model file {spec.name} size mismatch")
+                            stream.write(chunk)
+                            if offset > last_reported:
+                                on_progress(offset)
+                                last_reported = offset
+                if offset < spec.size:
+                    raise OSError(f"Short read for {spec.name}: {offset}/{spec.size} bytes")
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                if isinstance(exc, (PermissionError, FileNotFoundError)) or getattr(exc, "errno", None) in (errno.ENOSPC, errno.EROFS):
+                    raise MediaError(f"Cannot write {spec.name} to the model cache: {exc}") from exc
+                if isinstance(exc, urllib.error.HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                    raise MediaError(f"Failed to download {spec.name}: {exc}") from exc
+                if attempt >= retries:
+                    raise MediaError(
+                        f"Failed to download {spec.name} after {attempt + 1} attempts: {exc}"
+                    ) from exc
+                sleep(retry_delay * (2 ** attempt))
+        if _sha256_file(part).lower() != spec.sha256.lower():
+            raise MediaError(f"Model file {spec.name} sha256 mismatch")
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def _base_en_model_dir(cache_root: Path) -> Path:
@@ -1516,7 +1523,8 @@ def write_clip_atomic(
     if target_dir.exists():
         raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}")
 
-    stage_dir = clips_dir / f".import-{clip_id}.tmp.{os.getpid()}"
+    scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
+    stage_dir = (Path(scratch) if scratch else clips_dir) / f".import-{clip_id}.tmp.{os.getpid()}"
     if stage_dir.exists():
         shutil.rmtree(stage_dir, ignore_errors=True)
     stage_dir.mkdir(parents=True, exist_ok=False)
@@ -1619,7 +1627,8 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
     protocol = str(chosen.get("protocol") or "").lower()
 
     emit_progress("downloading", 15)
-    with tempfile.TemporaryDirectory(prefix=f"ingest-{clip_id}-") as tmp_str:
+    scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
+    with tempfile.TemporaryDirectory(prefix=f"ingest-{clip_id}-", dir=scratch) as tmp_str:
         tmp_dir = Path(tmp_str)
         wav_path = tmp_dir / "audio.wav"
         if "m3u8" in protocol:

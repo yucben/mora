@@ -1414,6 +1414,7 @@ print(json.dumps({
         let import_cfg = ImportConfig {
             worker_script: PathBuf::from("./scripts/ingest_worker.py"),
             worker_cmd: Some(worker_path),
+            desktop_data: None,
             probe_timeout,
             import_timeout,
         };

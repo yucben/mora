@@ -21,6 +21,10 @@ fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> HttpResponse {
     if req.body().len() > MAX_BODY_BYTES {
         return HttpResponse::error(413, "Request too large");
     }
+    // Wry maps https://mora.localhost/... back to mora://localhost/...
+    if req.uri().host() != Some("localhost") || req.uri().port().is_some() {
+        return HttpResponse::error(403, "Unexpected host");
+    }
     let path = req.uri().path();
     if path.starts_with("/api/") {
         let url = req
@@ -41,7 +45,12 @@ fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> HttpResponse {
     }
 
     if req.method() == "GET" {
-        if let Some(asset) = app.asset_resolver().get(path.into()) {
+        let key = if path == "/" { "/index.html" } else { path };
+        let resolver = app.asset_resolver();
+        if !resolver.iter().any(|(name, _)| name == key) {
+            return HttpResponse::error(404, "Asset not found");
+        }
+        if let Some(asset) = resolver.get(key.into()) {
             let mime = match path.rsplit('.').next() {
                 Some("js") => "text/javascript; charset=utf-8",
                 Some("css") => "text/css; charset=utf-8",
@@ -79,16 +88,42 @@ fn main() {
             });
         })
         .setup(|app| {
-            let data = app.path().app_local_data_dir()?;
-            let worker = app.path().resource_dir()?.join("worker/mora-worker.exe");
+            let data = match std::env::var_os("MORA_DATA_DIR").map(PathBuf::from) {
+                Some(dir) if dir.is_absolute() => dir,
+                Some(_) => return Err("MORA_DATA_DIR must be an absolute directory".into()),
+                None => app.path().app_local_data_dir()?,
+            };
+            let worker = app
+                .path()
+                .resource_dir()?
+                .join("worker")
+                .join("mora-worker.exe");
             let clips = data.join("clips");
             std::fs::create_dir_all(&clips)?;
-            std::env::set_var("MORA_MODEL_CACHE", data.join("models"));
+            let lock = std::fs::File::options()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(data.join(".mora.lock"))?;
+            if lock.try_lock().is_err() {
+                return Err(
+                    "Mora could not lock this library. Close any other Mora window.".into(),
+                );
+            }
+            app.manage(lock);
+            // Only this library's worker uses this directory. A forced exit
+            // cannot run Python's finally blocks, so reclaim it on startup.
+            let scratch = data.join(".worker-temp");
+            if scratch.exists() {
+                std::fs::remove_dir_all(&scratch)?;
+            }
+            std::fs::create_dir(&scratch)?;
             app.manage(AppContext::with_import_config(
                 clips,
                 PathBuf::new(),
                 ImportConfig {
                     worker_cmd: Some(worker),
+                    desktop_data: Some(data),
                     // First use can include a 141 MiB model download on a slow link.
                     import_timeout: std::time::Duration::from_secs(1800),
                     ..ImportConfig::default()
