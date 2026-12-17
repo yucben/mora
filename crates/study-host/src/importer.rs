@@ -79,39 +79,11 @@ impl Drop for WorkerProcess {
 }
 
 #[cfg(unix)]
-mod process_tree {
-    use std::io;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command};
+#[path = "unix_group.rs"]
+mod process_tree;
 
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-
-    const SIGKILL: i32 = 9;
-
-    pub struct ProcessTree {
-        pgid: Option<i32>,
-    }
-
-    impl ProcessTree {
-        pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Self)> {
-            cmd.process_group(0);
-            let child = cmd.spawn()?;
-            let pgid = child.id() as i32;
-            Ok((child, Self { pgid: Some(pgid) }))
-        }
-
-        pub fn close(&mut self) {
-            if let Some(pgid) = self.pgid.take() {
-                // SAFETY: kill has no memory-safety preconditions; ESRCH is harmless.
-                unsafe {
-                    kill(-pgid, SIGKILL);
-                }
-            }
-        }
-    }
-}
+#[cfg(unix)]
+pub use process_tree::install_signal_handlers;
 
 #[cfg(windows)]
 #[path = "windows_job.rs"]

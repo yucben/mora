@@ -393,6 +393,56 @@ if __name__ == "__main__":
     os.chmod(dest_path, 0o755)
 
 
+def verify_changed_youtube_url(page) -> None:
+    url = page.get_by_test_id("yt-url-input")
+    probe = page.get_by_test_id("yt-probe-btn")
+    submit = page.get_by_test_id("yt-import-submit-btn")
+    error = page.get_by_test_id("yt-import-error")
+    original = "https://www.youtube.com/watch?v=fictclip002"
+    replacement = "https://www.youtube.com/watch?v=fictclip001"
+    metadata = {"video_id": "fictclip002", "title": "Old video", "duration_sec": 90}
+
+    page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=2)
+    page.route(
+        "**/api/import/clip",
+        lambda route: route.fulfill(json={"status": "error", "error": "Simulated failure"}),
+        times=1,
+    )
+    url.fill(original)
+    probe.click()
+    submit.click()
+    expect(error).to_contain_text("Simulated failure")
+    url.fill(replacement)
+    expect(url).to_be_focused()
+    expect(submit).to_have_count(0)
+    expect(error).to_have_count(0)
+    expect(page.get_by_test_id("yt-probe-result")).to_have_count(0)
+    page.screenshot(path=SHOT_DIR / "09-zh-changed-url-1280.png")
+
+    # Submission must also check the displayed value if no input event fired.
+    url.fill(original)
+    probe.click()
+    expect(submit).to_be_enabled()
+    url.evaluate("(input, value) => { input.value = value; }", replacement)
+    submit.click()
+    expect(submit).to_have_count(0)
+    expect(url).to_have_value(replacement)
+
+    # Replace the URL while the old probe is still in flight.
+    def delayed_probe(route):
+        url.fill(replacement)
+        route.fulfill(json=metadata)
+
+    url.fill(original)
+    page.route("**/api/import/probe", delayed_probe, times=1)
+    with page.expect_response("**/api/import/probe") as late:
+        probe.click()
+    late.value.finished()
+    expect(url).to_have_value(replacement)
+    expect(probe).to_be_enabled()
+    expect(page.get_by_test_id("yt-probe-result")).to_have_count(0)
+
+
 def verify_model_download(page, tmp_dir: Path) -> None:
     submit = page.get_by_test_id("yt-import-submit-btn")
     progress = page.get_by_test_id("yt-import-progress")
@@ -420,6 +470,8 @@ def verify_model_download(page, tmp_dir: Path) -> None:
 
     with page.expect_request("**/api/import/clip") as first:
         submit.click()
+    assert first.value.post_data_json["url"] == "https://www.youtube.com/watch?v=fictclip001"
+    assert first.value.post_data_json["clip_id"] == "yt-fictclip001-0000-0254"
     expect(stage).to_contain_text("First import")
     expect(stage).to_contain_text("caching the speech model locally")
     check_progress(36, "11-en-model-36-1024.png")
@@ -455,6 +507,122 @@ def verify_model_download(page, tmp_dir: Path) -> None:
         submit.click()
     assert retry.value.post_data_json == first.value.post_data_json
     expect(error).to_have_count(0)
+
+
+def verify_microphone(page, base_url: str) -> None:
+    page.goto(base_url, wait_until="networkidle")
+    page.keyboard.press("Control+4")
+    record = page.get_by_test_id("record-btn")
+    expect(record).to_be_visible()
+    # Synthetic Web Audio tracks only. Control exactly when the permission prompt settles.
+    page.evaluate("""() => {
+        const ctx = new AudioContext();
+        const mic = window.testMic = {
+            requests: [], tracks: [],
+            grant(index) {
+                const stream = ctx.createMediaStreamDestination().stream;
+                this.tracks.push(...stream.getTracks());
+                this.requests[index].resolve(stream);
+            },
+            deny(index) {
+                this.requests[index].reject(new DOMException("Test denial", "NotAllowedError"));
+            },
+        };
+        navigator.mediaDevices.getUserMedia = () => new Promise((resolve, reject) => {
+            mic.requests.push({resolve, reject});
+        });
+        const addModule = AudioWorklet.prototype.addModule;
+        AudioWorklet.prototype.addModule = async function(url) {
+            await new Promise(resolve => { mic.load = resolve; });
+            return addModule.call(this, url);
+        };
+    }""")
+
+    def track_states():
+        return page.evaluate("testMic.tracks.map(t => t.readyState)")
+
+    record.click()
+    page.keyboard.press("Control+2")
+    expect(record).to_have_count(0)
+    page.evaluate("testMic.grant(0)")
+    assert track_states() == ["ended"], f"Live microphone outside recitation: {track_states()}"
+
+    page.keyboard.press("Control+4")
+    record.click()
+    page.keyboard.press("Alt+ArrowRight")
+    expect(page.get_by_test_id("segment-counter")).to_have_text("02/04")
+    page.keyboard.press("Alt+ArrowLeft")
+    expect(page.get_by_test_id("segment-counter")).to_have_text("01/04")
+    page.evaluate("testMic.grant(1)")
+    assert track_states() == ["ended"] * 2
+
+    record.click()
+    page.keyboard.press("Control+k")
+    page.get_by_test_id("cmd-palette-input").fill(CLIP_FIXTURES[1]["title"])
+    page.keyboard.press("Enter")
+    expect(page.locator("#topbar-clip-title")).to_have_text(CLIP_FIXTURES[1]["title"])
+    page.evaluate("testMic.grant(2)")
+    assert track_states() == ["ended"] * 3
+
+    record.evaluate("btn => { btn.click(); btn.click(); }")
+    page.keyboard.press("Alt+r")
+    assert page.evaluate("testMic.requests.length") == 4
+    expect(record).to_be_disabled()
+    page.screenshot(path=SHOT_DIR / "15-zh-mic-pending-1280.png", animations="disabled")
+    page.evaluate("testMic.deny(3)")
+    status = page.get_by_test_id("status-message")
+    expect(status).to_contain_text("Test denial")
+    expect(record).to_be_enabled()
+
+    # Leave after permission, while the worklet module is still loading.
+    record.click()
+    page.evaluate("testMic.grant(4)")
+    page.wait_for_function("() => !!testMic.load", timeout=3000)
+    assert track_states()[-1] == "live"
+    page.keyboard.press("Control+2")
+    assert track_states() == ["ended"] * 4
+    page.keyboard.press("Control+4")
+    page.evaluate("testMic.load()")
+    record.click()
+    page.evaluate("testMic.grant(5)")
+    expect(record).to_contain_text("停止录音")
+    assert track_states() == ["ended"] * 4 + ["live"]
+    page.keyboard.press("Alt+ArrowRight")
+    assert track_states() == ["ended"] * 5
+    expect(record).to_contain_text("录音检测")
+    expect(status).not_to_contain_text("正在录制")
+
+    # Fail after acquiring a stream. A retry must still work.
+    page.evaluate("""() => {
+        const proto = AudioContext.prototype;
+        const create = proto.createMediaStreamSource;
+        proto.createMediaStreamSource = function(stream) {
+            proto.createMediaStreamSource = create;
+            throw new Error("Test setup failure");
+        };
+    }""")
+    record.click()
+    page.evaluate("testMic.grant(6)")
+    expect(status).to_contain_text("Test setup failure")
+    assert track_states() == ["ended"] * 6
+
+    # Out-of-order permission responses must not affect a newer recording of the same sentence.
+    for _ in range(2):
+        record.click()
+        page.keyboard.press("Control+2")
+        page.keyboard.press("Control+4")
+    record.click()
+    page.evaluate("testMic.grant(9)")
+    expect(record).to_contain_text("停止录音")
+    page.evaluate("testMic.deny(8); testMic.grant(7)")
+    assert track_states() == ["ended"] * 6 + ["live", "ended"]
+    expect(status).to_contain_text("正在录制")
+    expect(record).to_contain_text("停止录音")
+    expect(record).to_be_enabled()
+    page.screenshot(path=SHOT_DIR / "16-zh-mic-active-1280.png", animations="disabled")
+    record.click()
+    assert track_states() == ["ended"] * 8
+    expect(record).to_be_enabled()
 
 
 def main() -> None:
@@ -510,7 +678,7 @@ def main() -> None:
         )
 
         with sync_playwright() as p:
-            launch_kwargs = {"headless": True}
+            launch_kwargs = {"headless": True, "args": ["--use-fake-device-for-media-stream"]}
             if CHROME_BIN:
                 launch_kwargs["executable_path"] = CHROME_BIN
             browser = p.chromium.launch(**launch_kwargs)
@@ -520,6 +688,8 @@ def main() -> None:
             page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
             page.on("pageerror", lambda e: page_errors.append(str(e)))
             page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+            verify_microphone(page, base_url)
 
             # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)
             page.goto(base_url, wait_until="networkidle")
@@ -791,7 +961,7 @@ def main() -> None:
             page.keyboard.press("Enter")
             page.wait_for_selector('[data-testid="yt-url-input"]', timeout=2000)
 
-            page.locator('[data-testid="yt-url-input"]').fill("https://www.youtube.com/watch?v=fictclip001")
+            verify_changed_youtube_url(page)
             page.locator('[data-testid="yt-probe-btn"]').click()
             page.wait_for_selector('[data-testid="yt-chapters-list"]', timeout=4000)
             chapters_text = page.locator('[data-testid="yt-chapters-list"]').inner_text()

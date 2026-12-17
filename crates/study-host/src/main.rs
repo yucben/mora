@@ -27,6 +27,12 @@ fn main() -> ExitCode {
         }
     };
 
+    #[cfg(unix)]
+    if let Err(err) = study_host::importer::install_signal_handlers() {
+        eprintln!("error: failed to install shutdown signal handlers: {err}");
+        return ExitCode::FAILURE;
+    }
+
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let server = match Server::http(&bind_addr) {
         Ok(s) => Arc::new(s),
