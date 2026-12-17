@@ -1,5 +1,7 @@
 # Mora
 
+[简体中文](README.zh-CN.md)
+
 Practice English with short clips. Listen without seeing the transcript, type what you hear, review missed words and weak forms, then record yourself and compare your timing with the original.
 
 Mora runs a local Rust server and a browser interface in Chinese and English. The import worker transcribes audio on your CPU with Whisper. Once a clip is saved, you can practice offline.

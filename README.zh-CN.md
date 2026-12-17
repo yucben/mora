@@ -1,0 +1,98 @@
+# Mora
+
+[English](README.md)
+
+Mora 是一款在本机运行的英语精听工具。选一小段英文访谈，逐句听写，找出漏听的词。练熟以后，录下自己的背诵，和原声对比停顿和节奏。
+
+比如，原句里有 *learns to keep it together*，你听写时漏了 *to*。在精解页重播这一句，留意 *learns* 和 *keep* 之间的声音。这里的 *to* 常轻读成 /tə/，跟读时试着把这几个词连起来说。
+
+![Mora 精解页标出了英文原句中的弱读词和缩读形式，下方有中文讲解](docs/mora-deep.png)
+
+## 启动 Mora
+
+在 Linux 或 Windows 的 WSL 中准备好 Git、[Rust 稳定版](https://rustup.rs/)、Python 3.10 或更高版本，以及 [uv](https://docs.astral.sh/uv/)。在终端运行以下命令。
+
+```bash
+git clone https://github.com/yucben/mora.git
+cd mora
+cargo build --workspace --release --locked
+./target/release/study-host
+```
+
+保持终端运行，在浏览器打开 [http://127.0.0.1:4173](http://127.0.0.1:4173)。使用 WSL 时，可以直接在 Windows 浏览器里打开这个地址。练习结束后，回到终端按 `Ctrl+C` 停止服务。
+
+## 用一段访谈练习
+
+### 1. 选片
+
+首次打开时，片段列表为空。点击 **+ 导入 YouTube**，粘贴有权使用的视频链接，点击 **解析视频**。
+
+选择一个章节，或手动填写开始和结束时间。每次可以截取 **10 秒到 6 分钟**。第一次可以先选 30 秒，例如从 `01:00` 到 `01:30`，然后点击 **导入为本地片段**。
+
+首次导入需要联网下载依赖和 Whisper 的 `base.en` 模型。Mora 在本机用 CPU 转写音频，按语句切分。片段保存后就可以离线练习。
+
+### 2. 盲听
+
+选中片段，按 `Enter` 开始听写。原文会先隐藏。按 `Tab` 重听当前句，输入听到的内容，再按 `Enter` 批改。
+
+听不清时，按住 `Alt` 查看提示，连续按 `H` 逐级增加提示。松开 `Alt`，提示就会消失。想核对完整原句时，按 `Alt+U` 显示原文，再按一次隐藏。
+
+### 3. 精解
+
+按 `Ctrl+3` 查看原句、前后文和中文讲解。在「弱读与缩读」里找找刚才漏听的词，再对照「语块搭配与语流节奏」按 `Tab` 重听。把想复习的词组和自己的理解写进「盲点记录」。
+
+### 4. 背诵
+
+按 `Ctrl+4` 进入背诵，按 `Alt+C` 开启齐声跟读。熟悉后，用 `Alt+0` 到 `Alt+3` 逐步减少提示，从看全文、遮住弱读词、只看关键词，练到完全脱稿。
+
+按 `Alt+R` 开始录音，再按一次停止。首次录音时，允许浏览器使用麦克风。用 `Alt+M` 回放自己的录音，再按 `Tab` 听原声，比较两遍在哪儿停顿、哪些词读得更重。
+
+## 常用操作
+
+顶栏的 **Aa** 提供小号、标准和大号三档字号。调整字号时会保留听写草稿，浏览器会记住字号偏好。点击 **中 / EN** 可以切换界面语言。
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 打开命令面板，用中文或英文搜索操作 | `Ctrl+K` |
+| 依次切换到选片、盲听、精解、背诵 | `Ctrl+1` 至 `Ctrl+4` |
+| 播放或暂停 | `Ctrl+Space` |
+| 重播当前句段 | `Tab` |
+| 上一句、下一句 | `Alt+←`、`Alt+→` |
+| 回退 1.5 秒 | `Alt+[` |
+| 减速、加速（0.7 至 1.3 倍速） | `Ctrl+-`、`Ctrl+=` |
+| 批改听写、进入下一句段 | `Enter`、`Ctrl+Enter` |
+
+## 本地数据
+
+每个片段在 `data/clips/` 下都有自己的目录。备份练习资料时，复制整个 `data/clips/` 目录即可。
+
+| 文件 | 内容 |
+| --- | --- |
+| `audio.wav` | 片段音频 |
+| `segments.json` | 片段信息、每句的原文和起止时间 |
+| `blindspots.md` | 听写盲点和手动添加的笔记 |
+
+如果本机已有 faster-whisper 模型，可以在启动服务前用环境变量 `WHISPER_MODEL_DIR` 指定模型目录。要指定 uv 可执行文件的路径，设置 `STUDY_UV_BIN`。
+
+## 开发与验证
+
+Rust 核心负责音频处理、听写批改和本地存储。HTTP 服务提供网页和接口，调用独立的 Python 进程导入片段。界面支持中英文切换。
+
+[Rust 核心](crates/study-core/) · [HTTP 服务](crates/study-host/) · [导入脚本](scripts/ingest_worker.py) · [前端](ui/) · [术语表](GLOSSARY.md) · [架构决策](docs/adr/)
+
+完成上面的 release 构建并安装 Node.js 后，在仓库根目录运行以下命令。浏览器测试会启动本地服务，用合成音频和模拟的 YouTube 导入流程检查四个阶段。
+
+```bash
+RUSTFLAGS="-D warnings" cargo test --workspace --locked
+uv run --with numpy python3 -m unittest scripts/test_ingest_worker.py
+node --check ui/i18n.js
+node --check ui/app.js
+uv run --with playwright playwright install chromium
+uv run --with playwright python3 scripts/verify_e2e.py
+```
+
+如果 Linux 缺少 Chromium 依赖，可将安装命令换成 `uv run --with playwright playwright install --with-deps chromium`。
+
+## 许可证
+
+Mora 采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）。Geist 和 Geist Mono 字体采用 [SIL 开放字体许可证 1.1](ui/fonts/OFL.txt)。
