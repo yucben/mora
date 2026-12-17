@@ -1,0 +1,630 @@
+//! Per-clip isolated filesystem store rooted at `data/clips/`.
+//!
+//! Zero global shared mutable lock: each clip owns its own directory (`segments.json`,
+//! `audio.wav`, `blindspots.md`) and commits mutations atomically via temp file + rename.
+
+use crate::audio::{encode_wav_16bit, slice_loop_with_fade, WavAudio};
+use crate::model::{
+    compute_loop_window, BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError,
+    DiffTier, GradeReport, Segment,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct ClipStore {
+    clips_root: PathBuf,
+}
+
+impl ClipStore {
+    pub fn new(clips_root: impl Into<PathBuf>) -> Self {
+        Self {
+            clips_root: clips_root.into(),
+        }
+    }
+
+    pub fn clips_root(&self) -> &Path {
+        &self.clips_root
+    }
+
+    pub fn clip_dir(&self, id: &ClipId) -> PathBuf {
+        self.clips_root.join(id.as_str())
+    }
+
+    pub fn list_clips(&self) -> Result<Vec<ClipMeta>, CoreError> {
+        if !self.clips_root.exists() {
+            return Ok(vec![]);
+        }
+        let mut metas = Vec::new();
+        for entry in fs::read_dir(&self.clips_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(id) = ClipId::parse(&name) else {
+                continue;
+            };
+            if !path.join("segments.json").is_file() {
+                continue;
+            }
+            let detail = self.load_clip(&id)?;
+            let (blindspots, _) = self.load_blindspots(&id)?;
+            metas.push(detail.to_meta(blindspots.len()));
+        }
+        metas.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(metas)
+    }
+
+    pub fn load_clip(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
+        let seg_path = self.clip_dir(id).join("segments.json");
+        if !seg_path.is_file() {
+            return Err(CoreError::NotFound(format!("clip '{}'", id.as_str())));
+        }
+        let raw = fs::read_to_string(&seg_path)?;
+        let detail: ClipDetail =
+            serde_json::from_str(&raw).map_err(|e| CoreError::Parse(e.to_string()))?;
+        Ok(detail)
+    }
+
+    pub fn load_audio(&self, id: &ClipId) -> Result<WavAudio, CoreError> {
+        let wav_path = self.clip_dir(id).join("audio.wav");
+        if !wav_path.is_file() {
+            return Err(CoreError::NotFound(format!(
+                "audio.wav for clip '{}'",
+                id.as_str()
+            )));
+        }
+        WavAudio::from_file(wav_path)
+    }
+
+    pub fn load_blindspots(&self, id: &ClipId) -> Result<(Vec<BlindSpot>, String), CoreError> {
+        let clip = self.load_clip(id)?;
+        let md_path = self.clip_dir(id).join("blindspots.md");
+        if !md_path.is_file() {
+            let md = format_blindspots_markdown(&clip.title, &[]);
+            return Ok((vec![], md));
+        }
+        let markdown = fs::read_to_string(&md_path)?;
+        let entries = parse_blindspots_markdown(&markdown);
+        Ok((entries, markdown))
+    }
+
+    /// Idempotently inserts or updates a single blind spot entry in `{clip}/blindspots.md`.
+    pub fn upsert_blindspot(
+        &self,
+        id: &ClipId,
+        segment_id: u32,
+        kind: BlindSpotKind,
+        phrase: &str,
+        note: &str,
+        overwrite_existing_note: bool,
+    ) -> Result<Vec<BlindSpot>, CoreError> {
+        let clip = self.load_clip(id)?;
+        clip.segment(segment_id)?;
+
+        let clean_phrase = sanitize_phrase(phrase);
+        if clean_phrase.is_empty() {
+            return Err(CoreError::InvalidParameter(
+                "blindspot phrase must not be empty".into(),
+            ));
+        }
+        let clean_note = sanitize_note(note);
+
+        let (mut entries, _) = self.load_blindspots(id)?;
+        merge_blindspot(
+            &mut entries,
+            BlindSpot {
+                id: BlindSpot::stable_id(segment_id, kind, &clean_phrase),
+                segment_id,
+                kind,
+                phrase: clean_phrase,
+                note: clean_note,
+            },
+            overwrite_existing_note,
+        );
+        self.write_blindspots_atomic(id, &clip.title, &mut entries)?;
+        Ok(entries)
+    }
+
+    /// Idempotently records actionable dictation diff issues into `{clip}/blindspots.md`.
+    pub fn record_grade_blindspots(
+        &self,
+        id: &ClipId,
+        segment_id: u32,
+        report: &GradeReport,
+    ) -> Result<Vec<BlindSpot>, CoreError> {
+        let clip = self.load_clip(id)?;
+        clip.segment(segment_id)?;
+
+        let (mut entries, _) = self.load_blindspots(id)?;
+        let mut changed = false;
+
+        for issue in &report.issues {
+            let Some((kind, phrase, note)) = issue_to_blindspot_parts(issue) else {
+                continue;
+            };
+            let clean_phrase = sanitize_phrase(&phrase);
+            if clean_phrase.is_empty() {
+                continue;
+            }
+            let bs = BlindSpot {
+                id: BlindSpot::stable_id(segment_id, kind, &clean_phrase),
+                segment_id,
+                kind,
+                phrase: clean_phrase,
+                note: sanitize_note(&note),
+            };
+            if merge_blindspot(&mut entries, bs, false) {
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.write_blindspots_atomic(id, &clip.title, &mut entries)?;
+        }
+        Ok(entries)
+    }
+
+    /// Idempotently deletes a blind spot by its ID from `{clip}/blindspots.md`.
+    pub fn delete_blindspot(&self, id: &ClipId, bs_id: &str) -> Result<Vec<BlindSpot>, CoreError> {
+        let clip = self.load_clip(id)?;
+        let (mut entries, _) = self.load_blindspots(id)?;
+        let before = entries.len();
+        entries.retain(|b| b.id != bs_id);
+        if entries.len() != before {
+            self.write_blindspots_atomic(id, &clip.title, &mut entries)?;
+        }
+        Ok(entries)
+    }
+
+    /// Slices `[start_seg_id..=end_seg_id]` from `parent_id` into a new self-contained clip dir.
+    pub fn slice_subclip(
+        &self,
+        parent_id: &ClipId,
+        new_id: &ClipId,
+        title: &str,
+        start_seg_id: u32,
+        end_seg_id: u32,
+    ) -> Result<ClipMeta, CoreError> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(CoreError::InvalidParameter(
+                "subclip title must not be empty".into(),
+            ));
+        }
+        if parent_id == new_id {
+            return Err(CoreError::AlreadyExists(format!(
+                "new_id '{}' cannot equal parent_id",
+                new_id.as_str()
+            )));
+        }
+
+        let target_dir = self.clip_dir(new_id);
+        if target_dir.exists() {
+            return Err(CoreError::AlreadyExists(format!(
+                "clip '{}' already exists",
+                new_id.as_str()
+            )));
+        }
+
+        let parent = self.load_clip(parent_id)?;
+        let parent_audio = self.load_audio(parent_id)?;
+
+        let start_idx = parent.segment_index(start_seg_id)?;
+        let end_idx = parent.segment_index(end_seg_id)?;
+        if start_idx > end_idx {
+            return Err(CoreError::InvalidRange {
+                start_id: start_seg_id,
+                end_id: end_seg_id,
+            });
+        }
+
+        let parent_dur = parent_audio.duration_ms().max(parent.duration_ms);
+        let first_win =
+            compute_loop_window(&parent.segments, start_idx, parent_dur, 100, 180).unwrap();
+        let last_win =
+            compute_loop_window(&parent.segments, end_idx, parent_dur, 100, 180).unwrap();
+        let base_start_ms = first_win.start_ms;
+        let base_end_ms = last_win.end_ms.min(parent_dur);
+
+        let sliced_pcm = slice_loop_with_fade(
+            &parent_audio.samples,
+            parent_audio.sample_rate,
+            base_start_ms,
+            base_end_ms,
+            15,
+        );
+        let new_duration_ms = if parent_audio.sample_rate > 0 {
+            ((sliced_pcm.len() as u64 * 1000) / (parent_audio.sample_rate as u64)) as u32
+        } else {
+            base_end_ms.saturating_sub(base_start_ms)
+        };
+
+        let mut new_segments: Vec<Segment> = parent.segments[start_idx..=end_idx]
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| Segment {
+                id: (i + 1) as u32,
+                original_start_ms: seg.original_start_ms.saturating_sub(base_start_ms),
+                original_end_ms: seg.original_end_ms.saturating_sub(base_start_ms),
+                padded_start_ms: 0,
+                padded_end_ms: 0,
+                text: seg.text.clone(),
+            })
+            .collect();
+
+        // Populate midpoint-clamped padded bounds on the new segments.
+        let snapshot = new_segments.clone();
+        for (i, seg) in new_segments.iter_mut().enumerate() {
+            if let Some(w) = compute_loop_window(&snapshot, i, new_duration_ms, 100, 180) {
+                seg.padded_start_ms = w.start_ms;
+                seg.padded_end_ms = w.end_ms;
+            }
+        }
+
+        let new_detail = ClipDetail {
+            id: new_id.clone(),
+            title: clean_title.to_string(),
+            source: format!("{} (slice S{}-S{})", parent.source, start_seg_id, end_seg_id),
+            kind: parent.kind.clone(),
+            duration_ms: new_duration_ms,
+            proper_nouns: parent.proper_nouns.clone(),
+            segments: new_segments,
+        };
+
+        let wav_bytes = encode_wav_16bit(&sliced_pcm, parent_audio.sample_rate);
+        let seg_json =
+            serde_json::to_string_pretty(&new_detail).map_err(|e| CoreError::Parse(e.to_string()))?;
+        let blindspots_md = format_blindspots_markdown(&new_detail.title, &[]);
+
+        fs::create_dir_all(&self.clips_root)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = self.clips_root.join(format!(
+            ".slice-{}.tmp.{}.{}",
+            new_id.as_str(),
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&stage_dir)?;
+
+        let write_res = (|| -> Result<(), CoreError> {
+            fs::write(stage_dir.join("audio.wav"), &wav_bytes)?;
+            fs::write(stage_dir.join("segments.json"), seg_json.as_bytes())?;
+            fs::write(stage_dir.join("blindspots.md"), blindspots_md.as_bytes())?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&stage_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            if target_dir.exists() {
+                return Err(CoreError::AlreadyExists(format!(
+                    "clip '{}' already exists",
+                    new_id.as_str()
+                )));
+            }
+            return Err(CoreError::Io(err.to_string()));
+        }
+
+        Ok(new_detail.to_meta(0))
+    }
+
+    fn write_blindspots_atomic(
+        &self,
+        id: &ClipId,
+        clip_title: &str,
+        entries: &mut [BlindSpot],
+    ) -> Result<(), CoreError> {
+        entries.sort_by(|a, b| {
+            (a.segment_id, a.kind, a.id.as_str()).cmp(&(b.segment_id, b.kind, b.id.as_str()))
+        });
+        let md = format_blindspots_markdown(clip_title, entries);
+        let dir = self.clip_dir(id);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(".blindspots.md.tmp.{}.{}", std::process::id(), seq));
+        let final_path = dir.join("blindspots.md");
+
+        if let Err(err) = fs::write(&tmp_path, md.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(err.to_string()));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(err.to_string()));
+        }
+        Ok(())
+    }
+}
+
+fn issue_to_blindspot_parts(
+    issue: &crate::model::DiffIssue,
+) -> Option<(BlindSpotKind, String, String)> {
+    let ref_phrase = issue.ref_tokens.join(" ");
+    let hyp_phrase = issue.hyp_tokens.join(" ");
+    match issue.tier {
+        DiffTier::WeakFormOmission => Some((
+            BlindSpotKind::WeakForm,
+            ref_phrase.clone(),
+            format!("Omitted unstressed weak form '{ref_phrase}' in blind dictation."),
+        )),
+        DiffTier::InflectionMiss => Some((
+            BlindSpotKind::Inflection,
+            ref_phrase.clone(),
+            format!("Heard '{hyp_phrase}' instead of inflected form '{ref_phrase}'."),
+        )),
+        DiffTier::HomophoneOrPhonetic => Some((
+            BlindSpotKind::Homophone,
+            ref_phrase.clone(),
+            format!("Confused homophone/phonetic pair: wrote '{hyp_phrase}' for '{ref_phrase}'."),
+        )),
+        DiffTier::ContentMiss => {
+            let note = if hyp_phrase.is_empty() {
+                format!("Missed content word '{ref_phrase}' in blind dictation.")
+            } else {
+                format!("Wrote '{hyp_phrase}' instead of '{ref_phrase}' in blind dictation.")
+            };
+            Some((BlindSpotKind::Vocabulary, ref_phrase, note))
+        }
+        DiffTier::EquivalentNote | DiffTier::ExtraWord => None,
+    }
+}
+
+fn merge_blindspot(
+    entries: &mut Vec<BlindSpot>,
+    incoming: BlindSpot,
+    overwrite_existing_note: bool,
+) -> bool {
+    if let Some(existing) = entries.iter_mut().find(|e| e.id == incoming.id) {
+        if overwrite_existing_note && existing.note != incoming.note {
+            existing.note = incoming.note;
+            return true;
+        }
+        return false;
+    }
+    entries.push(incoming);
+    true
+}
+
+fn sanitize_phrase(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+        .replace("**", "*")
+        .trim()
+        .to_string()
+}
+
+fn sanitize_note(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+pub fn format_blindspots_markdown(clip_title: &str, entries: &[BlindSpot]) -> String {
+    let mut out = format!("# Blind Spots — {}\n", clip_title.trim());
+    if !entries.is_empty() {
+        out.push('\n');
+        for bs in entries {
+            out.push_str(&format!(
+                "- [{}] **S{:02}** · `{}` · **{}** — {}\n",
+                bs.id,
+                bs.segment_id,
+                bs.kind.as_str(),
+                sanitize_phrase(&bs.phrase),
+                sanitize_note(&bs.note),
+            ));
+        }
+    }
+    out
+}
+
+pub fn parse_blindspots_markdown(markdown: &str) -> Vec<BlindSpot> {
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        if let Some(bs) = parse_blindspot_line(line.trim()) {
+            if !out.iter().any(|e: &BlindSpot| e.id == bs.id) {
+                out.push(bs);
+            }
+        }
+    }
+    out
+}
+
+fn parse_blindspot_line(line: &str) -> Option<BlindSpot> {
+    let rest = line.strip_prefix("- [")?;
+    let (id, rest) = rest.split_once("] ")?;
+    let rest = rest.strip_prefix("**S")?;
+    let (seg_str, rest) = rest.split_once("** · `")?;
+    let segment_id: u32 = seg_str.parse().ok()?;
+    let (kind_str, rest) = rest.split_once("` · **")?;
+    let kind = BlindSpotKind::parse(kind_str).ok()?;
+    let (phrase, note) = if let Some((p, n)) = rest.split_once("** — ") {
+        (p, n)
+    } else if let Some(p) = rest.strip_suffix("** —") {
+        (p, "")
+    } else if let Some(p) = rest.strip_suffix("**") {
+        (p, "")
+    } else {
+        return None;
+    };
+    Some(BlindSpot {
+        id: id.trim().to_string(),
+        segment_id,
+        kind,
+        phrase: phrase.trim().to_string(),
+        note: note.trim().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::grade_dictation;
+    use std::f32::consts::PI;
+
+    fn make_temp_store(tag: &str) -> (PathBuf, ClipStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "study-core-store-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ClipStore::new(&dir);
+        (dir, store)
+    }
+
+    fn seed_test_clip(clips_root: &Path, id: &str) {
+        let clip_dir = clips_root.join(id);
+        fs::create_dir_all(&clip_dir).unwrap();
+        let sr = 16_000u32;
+        let samples: Vec<f32> = (0..sr * 6)
+            .map(|i| (2.0 * PI * 300.0 * (i as f32) / (sr as f32)).sin() * 0.4)
+            .collect();
+        fs::write(clip_dir.join("audio.wav"), encode_wav_16bit(&samples, sr)).unwrap();
+
+        let detail = ClipDetail {
+            id: ClipId::parse(id).unwrap(),
+            title: "Test Clip Title".into(),
+            source: "Unit Test Source".into(),
+            kind: "interview".into(),
+            duration_ms: 6000,
+            proper_nouns: vec!["Robin".into()],
+            segments: vec![
+                Segment {
+                    id: 1,
+                    original_start_ms: 0,
+                    original_end_ms: 1500,
+                    padded_start_ms: 0,
+                    padded_end_ms: 1650,
+                    text: "for having me.".into(),
+                },
+                Segment {
+                    id: 2,
+                    original_start_ms: 2000,
+                    original_end_ms: 4000,
+                    padded_start_ms: 1900,
+                    padded_end_ms: 4180,
+                    text: "There's something so demoralizing about that attitude.".into(),
+                },
+                Segment {
+                    id: 3,
+                    original_start_ms: 4400,
+                    original_end_ms: 5800,
+                    padded_start_ms: 4300,
+                    padded_end_ms: 5980,
+                    text: "And Robin's learning how to keep it together.".into(),
+                },
+            ],
+        };
+        fs::write(
+            clip_dir.join("segments.json"),
+            serde_json::to_string_pretty(&detail).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            clip_dir.join("blindspots.md"),
+            "# Blind Spots — Test Clip Title\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn blindspots_store_is_idempotent_human_readable_and_deletable() {
+        let (dir, store) = make_temp_store("blindspots");
+        seed_test_clip(&dir, "demo-clip");
+        let cid = ClipId::parse("demo-clip").unwrap();
+
+        let rep = grade_dictation(
+            "There's something so demoralizing about that attitude.",
+            "there's something so about attitude",
+            &[],
+        );
+        assert!(!rep.passed);
+
+        // Recording twice produces the exact same entries and markdown (zero duplicates!).
+        let first = store.record_grade_blindspots(&cid, 2, &rep).unwrap();
+        let (_, md1) = store.load_blindspots(&cid).unwrap();
+        let second = store.record_grade_blindspots(&cid, 2, &rep).unwrap();
+        let (_, md2) = store.load_blindspots(&cid).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(md1, md2);
+        assert_eq!(first.len(), 2); // demoralizing (Vocabulary) + that (WeakForm)
+
+        // Manual upsert updates note without duplicating.
+        let updated = store
+            .upsert_blindspot(
+                &cid,
+                2,
+                BlindSpotKind::Vocabulary,
+                "demoralizing",
+                "Custom learner note",
+                true,
+            )
+            .unwrap();
+        assert_eq!(updated.len(), 2);
+        assert!(updated
+            .iter()
+            .any(|b| b.phrase == "demoralizing" && b.note == "Custom learner note"));
+
+        // Re-running auto-record preserves custom learner note!
+        let after_regrade = store.record_grade_blindspots(&cid, 2, &rep).unwrap();
+        assert!(after_regrade
+            .iter()
+            .any(|b| b.phrase == "demoralizing" && b.note == "Custom learner note"));
+
+        // Delete is idempotent.
+        let target_id = after_regrade[0].id.clone();
+        let after_del = store.delete_blindspot(&cid, &target_id).unwrap();
+        assert_eq!(after_del.len(), 1);
+        let after_del2 = store.delete_blindspot(&cid, &target_id).unwrap();
+        assert_eq!(after_del2.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice_subclip_creates_self_contained_rebased_clip() {
+        let (dir, store) = make_temp_store("slice");
+        seed_test_clip(&dir, "parent-clip");
+        let parent_id = ClipId::parse("parent-clip").unwrap();
+        let sub_id = ClipId::parse("sub-clip-2-3").unwrap();
+
+        let meta = store
+            .slice_subclip(&parent_id, &sub_id, "Sub Clip 2-3", 2, 3)
+            .unwrap();
+        assert_eq!(meta.id, sub_id);
+        assert_eq!(meta.segment_count, 2);
+        assert_eq!(meta.blindspot_count, 0);
+
+        let sub = store.load_clip(&sub_id).unwrap();
+        assert_eq!(sub.segments.len(), 2);
+        assert_eq!(sub.segments[0].id, 1);
+        assert_eq!(sub.segments[1].id, 2);
+        // Segment timestamps must be re-based near 0 (within the 100ms lead-in padding).
+        assert!(sub.segments[0].original_start_ms <= 100);
+        assert!(sub.segments[1].original_end_ms <= sub.duration_ms);
+
+        let sub_audio = store.load_audio(&sub_id).unwrap();
+        assert_eq!(sub_audio.sample_rate, 16_000);
+        assert!(sub_audio.duration_ms() >= 3800);
+
+        // Slicing again into the same ID must fail with AlreadyExists.
+        let dup = store.slice_subclip(&parent_id, &sub_id, "Dup", 2, 3);
+        assert!(matches!(dup, Err(CoreError::AlreadyExists(_))));
+
+        // Both parent and child appear in list_clips.
+        let list = store.list_clips().unwrap();
+        assert_eq!(list.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

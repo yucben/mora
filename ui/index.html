@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mora — 英语精听与极限背诵</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16.png">
+  <link rel="icon" type="image/png" sizes="48x48" href="/assets/favicon-48.png">
+  <link rel="icon" type="image/svg+xml" href="/assets/app-icon-512.svg">
+  <link rel="apple-touch-icon" href="/assets/app-icon-512.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 40px Ultra-Thin Top Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <span class="brand-lockup" data-testid="brand-lockup">
+          <svg class="brand-symbol" viewBox="0 0 100 100" width="14" height="14" fill="currentColor" aria-hidden="true">
+            <path d="M18 16L82 16C85.314 16 88 18.686 88 22L88 78C88 81.314 85.314 84 82 84L72 84L72 34L58 34L58 58L42 58L42 34L28 34L28 84L18 84C14.686 84 12 81.314 12 78L12 22C12 18.686 14.686 16 18 16ZM57.5 75C57.5 79.142 54.142 82.5 50 82.5C45.858 82.5 42.5 79.142 42.5 75C42.5 70.858 45.858 67.5 50 67.5C54.142 67.5 57.5 70.858 57.5 75Z"/>
+          </svg>
+          <span class="brand-wordmark">MORA</span>
+        </span>
+        <button
+          type="button"
+          class="clip-badge"
+          data-testid="active-clip-badge"
+          title="跳转至精学片段选择 (Ctrl+1)"
+        >
+          <span class="clip-badge-title" id="topbar-clip-title">加载片段中...</span>
+          <span class="clip-badge-seg mono" id="topbar-seg-counter" data-testid="segment-counter">--/--</span>
+        </button>
+      </div>
+
+      <nav class="stage-rail" id="stage-rail" data-testid="stage-rail" aria-label="学习阶段">
+        <button type="button" class="stage-tab" data-stage="1" data-testid="stage-tab-1" aria-pressed="false" title="Select Clip · Ctrl+1">
+          <span class="stage-num mono">1</span>
+          <span class="stage-label">选片</span>
+        </button>
+        <button type="button" class="stage-tab" data-stage="2" data-testid="stage-tab-2" aria-pressed="false" title="Blind Dictation · Ctrl+2">
+          <span class="stage-num mono">2</span>
+          <span class="stage-label">盲听</span>
+        </button>
+        <button type="button" class="stage-tab" data-stage="3" data-testid="stage-tab-3" aria-pressed="false" title="Deep Understanding · Ctrl+3">
+          <span class="stage-num mono">3</span>
+          <span class="stage-label">精解</span>
+        </button>
+        <button type="button" class="stage-tab" data-stage="4" data-testid="stage-tab-4" aria-pressed="false" title="Extreme Recitation · Ctrl+4">
+          <span class="stage-num mono">4</span>
+          <span class="stage-label">背诵</span>
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="speed-control">
+          <button type="button" class="icon-mini mono" id="speed-down-btn" title="减速 (Ctrl+-)" aria-label="降低语速">-</button>
+          <button type="button" class="speed-pill mono" id="speed-pill" data-testid="speed-pill" title="播放语速 (Ctrl+- / Ctrl+=)">1.0x</button>
+          <button type="button" class="icon-mini mono" id="speed-up-btn" title="加速 (Ctrl+=)" aria-label="提高语速">+</button>
+        </div>
+        <button
+          type="button"
+          class="locale-toggle mono"
+          id="locale-toggle"
+          data-testid="locale-toggle"
+          title="切换界面语言：中文 / English"
+          aria-label="切换为英文界面"
+        >
+          <span class="locale-opt is-active" data-locale-opt="zh">中</span>
+          <span class="locale-sep" aria-hidden="true">/</span>
+          <span class="locale-opt" data-locale-opt="en">EN</span>
+        </button>
+        <button
+          type="button"
+          class="cmd-trigger mono"
+          id="cmd-palette-trigger"
+          data-testid="cmd-palette-trigger"
+          title="打开命令面板 (Ctrl+K)"
+        >
+          <kbd>Ctrl+K</kbd>
+        </button>
+      </div>
+    </header>
+
+    <!-- 56px High-DPI Minimalist Waveform Strip -->
+    <section class="waveform-strip" id="waveform-strip" data-testid="waveform-strip" aria-label="音频波形">
+      <div class="waveform-inner">
+        <div class="waveform-controls">
+          <button
+            type="button"
+            class="transport-btn mono"
+            id="play-toggle-btn"
+            data-testid="play-toggle-btn"
+            title="播放 / 暂停 (Ctrl+Space) · 重播句段 (Tab)"
+            aria-label="播放或暂停"
+          >
+            播放
+          </button>
+          <div class="seg-nav-group">
+            <button type="button" class="icon-mini mono" id="prev-seg-btn" data-testid="prev-seg-btn" title="上一句段 (Alt+←)" aria-label="上一句段">&lt;</button>
+            <button type="button" class="icon-mini mono" id="next-seg-btn" data-testid="next-seg-btn" title="下一句段 (Alt+→)" aria-label="下一句段">&gt;</button>
+          </div>
+        </div>
+
+        <div class="waveform-canvas-wrap" id="waveform-canvas-wrap">
+          <canvas id="waveform-canvas" data-testid="waveform-canvas"></canvas>
+        </div>
+
+        <div class="waveform-meta mono" id="waveform-time" data-testid="waveform-time">
+          00:00.0 / 00:00.0
+        </div>
+      </div>
+    </section>
+
+    <!-- Single-Focus Primary Stage Viewport (Inactive stages are cleared from DOM for zero-leakage Spoiler Guard) -->
+    <main class="stage-viewport" id="stage-viewport" role="main"></main>
+
+    <!-- 28px Low-Contrast Telemetry & Keycap Bar -->
+    <footer class="telemetry-bar mono" data-testid="telemetry-bar" role="contentinfo">
+      <div class="telemetry-left" id="telemetry-left">就绪</div>
+      <div class="telemetry-status" id="status-message" data-testid="status-message" role="status" aria-live="polite"></div>
+      <div class="telemetry-hints" id="telemetry-hints"></div>
+    </footer>
+  </div>
+
+  <!-- Fuzzy Command Palette (Ctrl+K) -->
+  <div class="palette-backdrop" id="palette-backdrop" hidden>
+    <div
+      class="palette-dialog"
+      id="cmd-palette-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-label="命令面板"
+      data-testid="cmd-palette"
+    >
+      <div class="palette-header">
+        <span class="palette-prefix mono">&gt;</span>
+        <input
+          type="text"
+          id="cmd-palette-input"
+          class="palette-input"
+          data-testid="cmd-palette-input"
+          placeholder="输入命令、阶段、片段或语速（支持中英文检索）..."
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <kbd class="mono">Esc</kbd>
+      </div>
+      <div class="palette-list" id="cmd-palette-list" data-testid="cmd-palette-list" role="listbox"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

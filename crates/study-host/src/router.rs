@@ -1,0 +1,1788 @@
+//! Thin HTTP boundary router: validates paths, query params, headers, and payloads,
+//! then delegates all domain logic directly to `study-core`.
+
+use crate::importer::{ImportClipRequest, ImportConfig, ImportError, ImportManager};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use study_core::audio::{
+    analyze_fluency_with_rates, extract_waveform_peaks, render_segment_wav, slice_raw_ms,
+};
+use study_core::cues::{build_recall_cues, count_words, hint_for_level, DeepCoach, OfflineHeuristicCoach};
+use study_core::diff::grade_dictation;
+use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport};
+use study_core::store::ClipStore;
+
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+pub struct AppContext {
+    pub store: ClipStore,
+    pub ui_dir: PathBuf,
+    pub coach: OfflineHeuristicCoach,
+    pub importer: ImportManager,
+}
+
+impl AppContext {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new(data_dir: PathBuf, ui_dir: PathBuf) -> Self {
+        Self::with_import_config(data_dir, ui_dir, ImportConfig::default())
+    }
+
+    pub fn with_import_config(
+        data_dir: PathBuf,
+        ui_dir: PathBuf,
+        import_config: ImportConfig,
+    ) -> Self {
+        let config_path = data_dir
+            .parent()
+            .map(|p| p.join("config.toml"))
+            .unwrap_or_else(|| PathBuf::from("data/config.toml"));
+        let store = ClipStore::new(data_dir);
+        let importer = ImportManager::new(store.clone(), import_config);
+        Self {
+            store,
+            ui_dir,
+            coach: OfflineHeuristicCoach::from_optional_config(config_path),
+            importer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Delete,
+    Options,
+    Other(String),
+}
+
+impl HttpMethod {
+    pub fn parse(raw: &str) -> Self {
+        match raw.to_ascii_uppercase().as_str() {
+            "GET" => Self::Get,
+            "POST" => Self::Post,
+            "DELETE" => Self::Delete,
+            "OPTIONS" => Self::Options,
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    StaticAsset(String),
+    Health,
+    ListClips,
+    GetClip {
+        id: ClipId,
+    },
+    SegmentAudio {
+        id: ClipId,
+        seg_id: u32,
+        speed: f32,
+        pad_start_ms: u32,
+        pad_end_ms: u32,
+    },
+    SegmentWaveform {
+        id: ClipId,
+        seg_id: u32,
+        bars: usize,
+        pad_start_ms: u32,
+        pad_end_ms: u32,
+    },
+    SegmentHint {
+        id: ClipId,
+        seg_id: u32,
+        level: u8,
+    },
+    GradeSegment {
+        id: ClipId,
+        seg_id: u32,
+    },
+    SegmentCues {
+        id: ClipId,
+        seg_id: u32,
+    },
+    SegmentCoach {
+        id: ClipId,
+        seg_id: u32,
+    },
+    ListBlindSpots {
+        id: ClipId,
+    },
+    CreateBlindSpot {
+        id: ClipId,
+    },
+    DeleteBlindSpot {
+        id: ClipId,
+        bs_id: String,
+    },
+    SegmentFluency {
+        id: ClipId,
+        seg_id: u32,
+    },
+    SliceClip {
+        id: ClipId,
+    },
+    ImportProbe,
+    ImportClip,
+    GetImportJob {
+        job_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn json<T: Serialize>(status: u16, value: &T) -> Self {
+        match serde_json::to_vec(value) {
+            Ok(body) => Self {
+                status,
+                content_type: "application/json; charset=utf-8",
+                body,
+            },
+            Err(e) => Self::error(500, format!("serialization failed: {e}")),
+        }
+    }
+
+    pub fn error(status: u16, message: impl Into<String>) -> Self {
+        #[derive(Serialize)]
+        struct ErrBody {
+            error: String,
+        }
+        let body = serde_json::to_vec(&ErrBody {
+            error: message.into(),
+        })
+        .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body,
+        }
+    }
+
+    pub fn from_core_error(err: CoreError) -> Self {
+        let status = match err {
+            CoreError::InvalidClipId(_)
+            | CoreError::InvalidParameter(_)
+            | CoreError::InvalidRange { .. } => 400,
+            CoreError::NotFound(_) | CoreError::InvalidSegmentId(_) => 404,
+            CoreError::AlreadyExists(_) => 409,
+            CoreError::Parse(_) | CoreError::Io(_) => 500,
+        };
+        Self::error(status, err.to_string())
+    }
+
+    pub fn from_import_error(err: ImportError) -> Self {
+        let status = match err {
+            ImportError::BadRequest(_) => 400,
+            ImportError::Conflict(_) => 409,
+            ImportError::Busy(_) => 429,
+            ImportError::WorkerFailed(_) => 502,
+            ImportError::Timeout(_) => 504,
+        };
+        Self::error(status, err.to_string())
+    }
+}
+
+fn parse_query(raw_query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if raw_query.is_empty() {
+        return map;
+    }
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(k.to_string(), v.to_string());
+    }
+    map
+}
+
+fn parse_u32_bounded(
+    q: &HashMap<String, String>,
+    key: &str,
+    default: u32,
+    max: u32,
+) -> Result<u32, HttpResponse> {
+    match q.get(key) {
+        None => Ok(default),
+        Some(raw) => {
+            let v: u32 = raw
+                .parse()
+                .map_err(|_| HttpResponse::error(400, format!("invalid integer query param '{key}'")))?;
+            if v > max {
+                return Err(HttpResponse::error(
+                    400,
+                    format!("query param '{key}' must be <= {max}"),
+                ));
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn parse_speed_param(q: &HashMap<String, String>) -> Result<f32, HttpResponse> {
+    match q.get("speed") {
+        None => Ok(1.0),
+        Some(raw) => {
+            let v: f32 = raw
+                .parse()
+                .map_err(|_| HttpResponse::error(400, "invalid 'speed' query param"))?;
+            if !v.is_finite() || !(0.7..=1.3).contains(&v) {
+                return Err(HttpResponse::error(
+                    400,
+                    "query param 'speed' must be within 0.7..=1.3",
+                ));
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn parse_u8_range(
+    q: &HashMap<String, String>,
+    key: &str,
+    default: u8,
+    min: u8,
+    max: u8,
+) -> Result<u8, HttpResponse> {
+    match q.get(key) {
+        None => Ok(default),
+        Some(raw) => {
+            let v: u8 = raw
+                .parse()
+                .map_err(|_| HttpResponse::error(400, format!("invalid integer query param '{key}'")))?;
+            if !(min..=max).contains(&v) {
+                return Err(HttpResponse::error(
+                    400,
+                    format!("query param '{key}' must be within {min}..={max}"),
+                ));
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn parse_usize_range(
+    q: &HashMap<String, String>,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, HttpResponse> {
+    match q.get(key) {
+        None => Ok(default),
+        Some(raw) => {
+            let v: usize = raw
+                .parse()
+                .map_err(|_| HttpResponse::error(400, format!("invalid integer query param '{key}'")))?;
+            if !(min..=max).contains(&v) {
+                return Err(HttpResponse::error(
+                    400,
+                    format!("query param '{key}' must be within {min}..={max}"),
+                ));
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn parse_clip_id(raw: &str) -> Result<ClipId, HttpResponse> {
+    ClipId::parse(raw).map_err(HttpResponse::from_core_error)
+}
+
+fn parse_seg_id(raw: &str) -> Result<u32, HttpResponse> {
+    raw.parse::<u32>()
+        .map_err(|_| HttpResponse::error(400, format!("invalid segment id '{raw}'")))
+}
+
+fn is_valid_bs_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 96
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_job_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn static_content_type(filename: &str) -> Option<&'static str> {
+    if filename.ends_with(".html") {
+        Some("text/html; charset=utf-8")
+    } else if filename.ends_with(".css") {
+        Some("text/css; charset=utf-8")
+    } else if filename.ends_with(".js") {
+        Some("application/javascript; charset=utf-8")
+    } else if filename.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else if filename.ends_with(".png") {
+        Some("image/png")
+    } else if filename.ends_with(".json") {
+        Some("application/json; charset=utf-8")
+    } else if filename.ends_with(".ico") {
+        Some("image/x-icon")
+    } else if filename.ends_with(".woff2") {
+        Some("font/woff2")
+    } else {
+        None
+    }
+}
+
+fn is_safe_static_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 96
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_safe_static_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+        || rel_path.contains("..")
+        || rel_path == "api"
+        || rel_path.starts_with("api/")
+    {
+        return false;
+    }
+
+    let mut segments = rel_path.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let filename = match (segments.next(), segments.next()) {
+        (None, _) => first,
+        (Some(second), None) if matches!(first, "assets" | "fonts") => second,
+        _ => return false,
+    };
+
+    is_safe_static_segment(first)
+        && is_safe_static_segment(filename)
+        && static_content_type(filename).is_some()
+}
+
+/// Parses and validates an HTTP method + raw URL into a strongly typed `Route`.
+pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResponse> {
+    let (path, query_str) = raw_url.split_once('?').unwrap_or((raw_url, ""));
+    let query = parse_query(query_str);
+
+    if *method == HttpMethod::Get {
+        if path == "/" || path == "/index.html" {
+            return Ok(Route::StaticAsset("index.html".to_string()));
+        }
+        if let Some(rel) = path.strip_prefix('/') {
+            if is_safe_static_path(rel) {
+                return Ok(Route::StaticAsset(rel.to_string()));
+            }
+        }
+    }
+
+    let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+
+    match (method, parts.as_slice()) {
+        (HttpMethod::Get, ["api", "health"]) => Ok(Route::Health),
+        (HttpMethod::Get, ["api", "clips"]) => Ok(Route::ListClips),
+        (HttpMethod::Get, ["api", "clips", id]) => Ok(Route::GetClip {
+            id: parse_clip_id(id)?,
+        }),
+        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "audio.wav"]) => {
+            Ok(Route::SegmentAudio {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+                speed: parse_speed_param(&query)?,
+                pad_start_ms: parse_u32_bounded(&query, "pad_start_ms", 100, 2000)?,
+                pad_end_ms: parse_u32_bounded(&query, "pad_end_ms", 180, 2000)?,
+            })
+        }
+        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "waveform"]) => {
+            Ok(Route::SegmentWaveform {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+                bars: parse_usize_range(&query, "bars", 120, 1, 1024)?,
+                pad_start_ms: parse_u32_bounded(&query, "pad_start_ms", 100, 2000)?,
+                pad_end_ms: parse_u32_bounded(&query, "pad_end_ms", 180, 2000)?,
+            })
+        }
+        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "hint"]) => {
+            Ok(Route::SegmentHint {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+                level: parse_u8_range(&query, "level", 1, 1, 4)?,
+            })
+        }
+        (HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "grade"]) => {
+            Ok(Route::GradeSegment {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+            })
+        }
+        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "cues"]) => {
+            Ok(Route::SegmentCues {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+            })
+        }
+        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "coach"]) => {
+            Ok(Route::SegmentCoach {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+            })
+        }
+        (HttpMethod::Get, ["api", "clips", id, "blindspots"]) => Ok(Route::ListBlindSpots {
+            id: parse_clip_id(id)?,
+        }),
+        (HttpMethod::Post, ["api", "clips", id, "blindspots"]) => Ok(Route::CreateBlindSpot {
+            id: parse_clip_id(id)?,
+        }),
+        (HttpMethod::Delete, ["api", "clips", id, "blindspots", bs_id]) => {
+            if !is_valid_bs_id(bs_id) {
+                return Err(HttpResponse::error(
+                    400,
+                    format!("invalid blindspot id '{bs_id}'"),
+                ));
+            }
+            Ok(Route::DeleteBlindSpot {
+                id: parse_clip_id(id)?,
+                bs_id: (*bs_id).to_string(),
+            })
+        }
+        (HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "fluency"]) => {
+            Ok(Route::SegmentFluency {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+            })
+        }
+        (HttpMethod::Post, ["api", "clips", id, "slice"]) => Ok(Route::SliceClip {
+            id: parse_clip_id(id)?,
+        }),
+        (HttpMethod::Post, ["api", "import", "probe"]) => Ok(Route::ImportProbe),
+        (HttpMethod::Post, ["api", "import", "clip"]) => Ok(Route::ImportClip),
+        (HttpMethod::Get, ["api", "import", "jobs", job_id]) => {
+            if !is_valid_job_id(job_id) {
+                return Err(HttpResponse::error(
+                    400,
+                    format!("invalid job id '{job_id}'"),
+                ));
+            }
+            Ok(Route::GetImportJob {
+                job_id: (*job_id).to_string(),
+            })
+        }
+        _ => Err(HttpResponse::error(404, format!("route not found: {path}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct GradeRequest {
+    hypothesis: String,
+    #[serde(default)]
+    auto_record_blindspots: bool,
+}
+
+#[derive(Deserialize)]
+struct CreateBlindSpotRequest {
+    segment_id: u32,
+    kind: BlindSpotKind,
+    phrase: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+struct SliceRequest {
+    new_id: String,
+    title: String,
+    start_segment_id: u32,
+    end_segment_id: u32,
+}
+
+#[derive(Deserialize)]
+struct ProbeRequest {
+    url: String,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    ok: bool,
+    version: &'static str,
+    core: &'static str,
+}
+
+#[derive(Serialize)]
+struct ClipsListResponse {
+    clips: Vec<ClipMeta>,
+}
+
+#[derive(Serialize)]
+struct ClipDetailResponse {
+    clip: ClipDetail,
+    waveform_peaks: Vec<f32>,
+    blindspots: Vec<BlindSpot>,
+}
+
+#[derive(Serialize)]
+struct SegmentWaveformResponse {
+    peaks: Vec<f32>,
+    start_ms: u32,
+    end_ms: u32,
+    duration_ms: u32,
+}
+
+#[derive(Serialize)]
+struct HintResponse {
+    level: u8,
+    hint_text: String,
+    word_count: usize,
+}
+
+#[derive(Serialize)]
+struct GradeResponse {
+    report: GradeReport,
+    blindspots: Vec<BlindSpot>,
+}
+
+#[derive(Serialize)]
+struct BlindSpotsMarkdownResponse {
+    blindspots: Vec<BlindSpot>,
+    markdown: String,
+}
+
+#[derive(Serialize)]
+struct BlindSpotsListResponse {
+    blindspots: Vec<BlindSpot>,
+}
+
+#[derive(Serialize)]
+struct SliceResponse {
+    clip: ClipMeta,
+}
+
+pub fn parse_sample_rate_header(raw: Option<&str>) -> Result<u32, HttpResponse> {
+    match raw {
+        None => Ok(16_000),
+        Some(s) => {
+            let sr: u32 = s
+                .trim()
+                .parse()
+                .map_err(|_| HttpResponse::error(400, "invalid X-Sample-Rate header"))?;
+            if !(8_000..=192_000).contains(&sr) {
+                return Err(HttpResponse::error(
+                    400,
+                    "X-Sample-Rate must be within 8000..=192000",
+                ));
+            }
+            Ok(sr)
+        }
+    }
+}
+
+pub fn decode_f32_le_pcm(body: &[u8]) -> Result<Vec<f32>, HttpResponse> {
+    if body.is_empty() {
+        return Err(HttpResponse::error(400, "empty PCM body"));
+    }
+    if body.len() % 4 != 0 {
+        return Err(HttpResponse::error(
+            400,
+            "PCM f32 body length must be a multiple of 4 bytes",
+        ));
+    }
+    let mut samples = Vec::with_capacity(body.len() / 4);
+    for chunk in body.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !v.is_finite() {
+            return Err(HttpResponse::error(
+                400,
+                "PCM body contains non-finite f32 sample",
+            ));
+        }
+        samples.push(v);
+    }
+    Ok(samples)
+}
+
+pub fn dispatch(
+    ctx: &AppContext,
+    method: &HttpMethod,
+    raw_url: &str,
+    body: &[u8],
+    x_sample_rate: Option<&str>,
+) -> HttpResponse {
+    if *method == HttpMethod::Options {
+        return HttpResponse {
+            status: 204,
+            content_type: "text/plain; charset=utf-8",
+            body: vec![],
+        };
+    }
+
+    let route = match parse_route(method, raw_url) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
+    match route {
+        Route::StaticAsset(rel_path) => {
+            let mut path = ctx.ui_dir.clone();
+            for segment in rel_path.split('/') {
+                path.push(segment);
+            }
+            let Some(ct) = static_content_type(&rel_path) else {
+                return HttpResponse::error(404, "asset not found");
+            };
+            match fs::read(&path) {
+                Ok(bytes) => HttpResponse {
+                    status: 200,
+                    content_type: ct,
+                    body: bytes,
+                },
+                Err(_) => HttpResponse::error(404, format!("static asset '{rel_path}' not found")),
+            }
+        }
+        Route::Health => HttpResponse::json(
+            200,
+            &HealthResponse {
+                ok: true,
+                version: env!("CARGO_PKG_VERSION"),
+                core: "study-core",
+            },
+        ),
+        Route::ListClips => match ctx.store.list_clips() {
+            Ok(clips) => HttpResponse::json(200, &ClipsListResponse { clips }),
+            Err(e) => HttpResponse::from_core_error(e),
+        },
+        Route::GetClip { id } => {
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let audio = match ctx.store.load_audio(&id) {
+                Ok(a) => a,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let (blindspots, _) = match ctx.store.load_blindspots(&id) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let waveform_peaks = extract_waveform_peaks(&audio.samples, 240);
+            HttpResponse::json(
+                200,
+                &ClipDetailResponse {
+                    clip,
+                    waveform_peaks,
+                    blindspots,
+                },
+            )
+        }
+        Route::SegmentAudio {
+            id,
+            seg_id,
+            speed,
+            pad_start_ms,
+            pad_end_ms,
+        } => {
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let idx = match clip.segment_index(seg_id) {
+                Ok(i) => i,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let audio = match ctx.store.load_audio(&id) {
+                Ok(a) => a,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            match render_segment_wav(&audio, &clip.segments, idx, speed, pad_start_ms, pad_end_ms) {
+                Some(wav) => HttpResponse {
+                    status: 200,
+                    content_type: "audio/wav",
+                    body: wav,
+                },
+                None => HttpResponse::error(404, format!("segment {seg_id} not found")),
+            }
+        }
+        Route::SegmentWaveform {
+            id,
+            seg_id,
+            bars,
+            pad_start_ms,
+            pad_end_ms,
+        } => {
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let win = match clip.loop_window_for_segment(seg_id, pad_start_ms, pad_end_ms) {
+                Ok(w) => w,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let audio = match ctx.store.load_audio(&id) {
+                Ok(a) => a,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let slice = slice_raw_ms(&audio.samples, audio.sample_rate, win.start_ms, win.end_ms);
+            let peaks = extract_waveform_peaks(slice, bars);
+            HttpResponse::json(
+                200,
+                &SegmentWaveformResponse {
+                    peaks,
+                    start_ms: win.start_ms,
+                    end_ms: win.end_ms,
+                    duration_ms: win.end_ms.saturating_sub(win.start_ms),
+                },
+            )
+        }
+        Route::SegmentHint { id, seg_id, level } => {
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let seg = match clip.segment(seg_id) {
+                Ok(s) => s,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            HttpResponse::json(
+                200,
+                &HintResponse {
+                    level,
+                    hint_text: hint_for_level(&seg.text, level),
+                    word_count: count_words(&seg.text),
+                },
+            )
+        }
+        Route::GradeSegment { id, seg_id } => {
+            let req: GradeRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let seg = match clip.segment(seg_id) {
+                Ok(s) => s,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let proper_refs: Vec<&str> = clip.proper_nouns.iter().map(String::as_str).collect();
+            let report = grade_dictation(&seg.text, &req.hypothesis, &proper_refs);
+            let blindspots = if req.auto_record_blindspots {
+                match ctx.store.record_grade_blindspots(&id, seg_id, &report) {
+                    Ok(bs) => bs,
+                    Err(e) => return HttpResponse::from_core_error(e),
+                }
+            } else {
+                match ctx.store.load_blindspots(&id) {
+                    Ok((bs, _)) => bs,
+                    Err(e) => return HttpResponse::from_core_error(e),
+                }
+            };
+            HttpResponse::json(200, &GradeResponse { report, blindspots })
+        }
+        Route::SegmentCues { id, seg_id } => {
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let seg = match clip.segment(seg_id) {
+                Ok(s) => s,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            HttpResponse::json(200, &build_recall_cues(seg))
+        }
+        Route::SegmentCoach { id, seg_id } => {
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let seg = match clip.segment(seg_id) {
+                Ok(s) => s,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            HttpResponse::json(200, &ctx.coach.analyze_segment(seg))
+        }
+        Route::ListBlindSpots { id } => match ctx.store.load_blindspots(&id) {
+            Ok((blindspots, markdown)) => {
+                HttpResponse::json(200, &BlindSpotsMarkdownResponse { blindspots, markdown })
+            }
+            Err(e) => HttpResponse::from_core_error(e),
+        },
+        Route::CreateBlindSpot { id } => {
+            let req: CreateBlindSpotRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            match ctx.store.upsert_blindspot(
+                &id,
+                req.segment_id,
+                req.kind,
+                &req.phrase,
+                &req.note,
+                true,
+            ) {
+                Ok(blindspots) => HttpResponse::json(200, &BlindSpotsListResponse { blindspots }),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
+        }
+        Route::DeleteBlindSpot { id, bs_id } => match ctx.store.delete_blindspot(&id, &bs_id) {
+            Ok(blindspots) => HttpResponse::json(200, &BlindSpotsListResponse { blindspots }),
+            Err(e) => HttpResponse::from_core_error(e),
+        },
+        Route::SegmentFluency { id, seg_id } => {
+            let hyp_sr = match parse_sample_rate_header(x_sample_rate) {
+                Ok(sr) => sr,
+                Err(resp) => return resp,
+            };
+            let hyp_pcm = match decode_f32_le_pcm(body) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            let clip = match ctx.store.load_clip(&id) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let seg = match clip.segment(seg_id) {
+                Ok(s) => s,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let audio = match ctx.store.load_audio(&id) {
+                Ok(a) => a,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            let ref_pcm = slice_raw_ms(
+                &audio.samples,
+                audio.sample_rate,
+                seg.original_start_ms,
+                seg.original_end_ms,
+            );
+            let report = analyze_fluency_with_rates(ref_pcm, audio.sample_rate, &hyp_pcm, hyp_sr);
+            HttpResponse::json(200, &report)
+        }
+        Route::SliceClip { id } => {
+            let req: SliceRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            let new_id = match ClipId::parse(&req.new_id) {
+                Ok(cid) => cid,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            match ctx.store.slice_subclip(
+                &id,
+                &new_id,
+                &req.title,
+                req.start_segment_id,
+                req.end_segment_id,
+            ) {
+                Ok(clip) => HttpResponse::json(201, &SliceResponse { clip }),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
+        }
+        Route::ImportProbe => {
+            let req: ProbeRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            match ctx.importer.probe_url(&req.url) {
+                Ok(res) => HttpResponse::json(200, &res),
+                Err(e) => HttpResponse::from_import_error(e),
+            }
+        }
+        Route::ImportClip => {
+            let req: ImportClipRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            match ctx.importer.start_import(req) {
+                Ok(job) => HttpResponse::json(202, &job),
+                Err(e) => HttpResponse::from_import_error(e),
+            }
+        }
+        Route::GetImportJob { job_id } => match ctx.importer.get_job(&job_id) {
+            Some(job) => HttpResponse::json(200, &job),
+            None => HttpResponse::error(404, format!("import job '{job_id}' not found")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use study_core::audio::{encode_wav_16bit, WavAudio};
+    use study_core::model::{FluencyReport, Segment};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn setup_fixture(tag: &str) -> (PathBuf, AppContext) {
+        let base = std::env::temp_dir().join(format!(
+            "study-host-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data/clips");
+        let ui_dir = base.join("ui");
+        fs::create_dir_all(data_dir.join("sample-clip")).unwrap();
+        fs::create_dir_all(&ui_dir).unwrap();
+
+        fs::write(ui_dir.join("index.html"), "<!doctype html><h1>OK</h1>").unwrap();
+        fs::write(ui_dir.join("style.css"), "body{}").unwrap();
+        fs::write(ui_dir.join("app.js"), "console.log('ok');").unwrap();
+
+        let sr = 16_000u32;
+        let samples: Vec<f32> = (0..sr * 5)
+            .map(|i| (2.0 * PI * 240.0 * (i as f32) / (sr as f32)).sin() * 0.5)
+            .collect();
+        fs::write(
+            data_dir.join("sample-clip/audio.wav"),
+            encode_wav_16bit(&samples, sr),
+        )
+        .unwrap();
+
+        let detail = ClipDetail {
+            id: ClipId::parse("sample-clip").unwrap(),
+            title: "Sample Clip".into(),
+            source: "Test Feed".into(),
+            kind: "interview".into(),
+            duration_ms: 5000,
+            proper_nouns: vec!["Robin".into()],
+            segments: vec![
+                Segment {
+                    id: 1,
+                    original_start_ms: 0,
+                    original_end_ms: 1500,
+                    padded_start_ms: 0,
+                    padded_end_ms: 1680,
+                    text: "for having me.".into(),
+                },
+                Segment {
+                    id: 2,
+                    original_start_ms: 2000,
+                    original_end_ms: 4200,
+                    padded_start_ms: 1900,
+                    padded_end_ms: 4380,
+                    text: "There's something so demoralizing about that attitude.".into(),
+                },
+            ],
+        };
+        fs::write(
+            data_dir.join("sample-clip/segments.json"),
+            serde_json::to_string_pretty(&detail).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("sample-clip/blindspots.md"),
+            "# Blind Spots — Sample Clip\n",
+        )
+        .unwrap();
+
+        let ctx = AppContext::new(data_dir, ui_dir);
+        (base, ctx)
+    }
+
+    #[test]
+    fn route_parser_validates_boundary_inputs_strictly() {
+        // Traversal and invalid slugs must be rejected with 400.
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/api/clips/..%2Fetc").unwrap_err().status,
+            400
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/api/clips/BAD_SLUG").unwrap_err().status,
+            400
+        );
+        // Invalid speed / hint level / bars rejected with 400.
+        assert_eq!(
+            parse_route(
+                &HttpMethod::Get,
+                "/api/clips/sample-clip/segments/1/audio.wav?speed=2.5"
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            parse_route(
+                &HttpMethod::Get,
+                "/api/clips/sample-clip/segments/1/hint?level=5"
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            parse_route(
+                &HttpMethod::Get,
+                "/api/clips/sample-clip/segments/1/waveform?bars=0"
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/api/clips/sample-clip/segments/abc/cues")
+                .unwrap_err()
+                .status,
+            400
+        );
+        // Valid static assets & audio query parse cleanly.
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/").unwrap(),
+            Route::StaticAsset("index.html".into())
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/style.css").unwrap(),
+            Route::StaticAsset("style.css".into())
+        );
+        let audio = parse_route(
+            &HttpMethod::Get,
+            "/api/clips/sample-clip/segments/2/audio.wav?speed=0.85&pad_start_ms=80&pad_end_ms=150",
+        )
+        .unwrap();
+        assert!(matches!(
+            audio,
+            Route::SegmentAudio {
+                seg_id: 2,
+                pad_start_ms: 80,
+                pad_end_ms: 150,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn full_http_dispatch_contract_works_end_to_end() {
+        let (base, ctx) = setup_fixture("e2e");
+
+        // 1. Static files + health
+        let idx = dispatch(&ctx, &HttpMethod::Get, "/", &[], None);
+        assert_eq!(idx.status, 200);
+        assert_eq!(idx.content_type, "text/html; charset=utf-8");
+
+        let health = dispatch(&ctx, &HttpMethod::Get, "/api/health", &[], None);
+        assert_eq!(health.status, 200);
+        let hv: serde_json::Value = serde_json::from_slice(&health.body).unwrap();
+        assert_eq!(hv["ok"], true);
+        assert_eq!(hv["core"], "study-core");
+
+        // 2. List & get clip
+        let clips = dispatch(&ctx, &HttpMethod::Get, "/api/clips", &[], None);
+        assert_eq!(clips.status, 200);
+        let cv: serde_json::Value = serde_json::from_slice(&clips.body).unwrap();
+        assert_eq!(cv["clips"].as_array().unwrap().len(), 1);
+
+        let detail = dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None);
+        assert_eq!(detail.status, 200);
+        let dv: serde_json::Value = serde_json::from_slice(&detail.body).unwrap();
+        assert_eq!(dv["waveform_peaks"].as_array().unwrap().len(), 240);
+
+        // 3. Segment WAV at 1.0x and 0.8x WSOLA
+        let wav_resp = dispatch(
+            &ctx,
+            &HttpMethod::Get,
+            "/api/clips/sample-clip/segments/2/audio.wav?speed=0.8",
+            &[],
+            None,
+        );
+        assert_eq!(wav_resp.status, 200);
+        assert_eq!(wav_resp.content_type, "audio/wav");
+        let decoded = WavAudio::from_bytes(&wav_resp.body).unwrap();
+        assert!(decoded.duration_ms() > 2600);
+
+        // 4. Waveform, Hint, Cues, Coach
+        let wf = dispatch(
+            &ctx,
+            &HttpMethod::Get,
+            "/api/clips/sample-clip/segments/2/waveform?bars=120",
+            &[],
+            None,
+        );
+        assert_eq!(wf.status, 200);
+        let wfv: serde_json::Value = serde_json::from_slice(&wf.body).unwrap();
+        assert_eq!(wfv["peaks"].as_array().unwrap().len(), 120);
+
+        let hint = dispatch(
+            &ctx,
+            &HttpMethod::Get,
+            "/api/clips/sample-clip/segments/2/hint?level=2",
+            &[],
+            None,
+        );
+        assert_eq!(hint.status, 200);
+        let htv: serde_json::Value = serde_json::from_slice(&hint.body).unwrap();
+        assert_eq!(htv["level"], 2);
+        assert_eq!(htv["word_count"], 7);
+
+        let cues = dispatch(
+            &ctx,
+            &HttpMethod::Get,
+            "/api/clips/sample-clip/segments/2/cues",
+            &[],
+            None,
+        );
+        assert_eq!(cues.status, 200);
+
+        let coach = dispatch(
+            &ctx,
+            &HttpMethod::Get,
+            "/api/clips/sample-clip/segments/2/coach",
+            &[],
+            None,
+        );
+        assert_eq!(coach.status, 200);
+
+        // 5. Grade with auto_record_blindspots + manual blindspot + delete
+        let grade_body = br#"{"hypothesis":"there's something so about attitude","auto_record_blindspots":true}"#;
+        let grade = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/clips/sample-clip/segments/2/grade",
+            grade_body,
+            None,
+        );
+        assert_eq!(grade.status, 200);
+        let gv: serde_json::Value = serde_json::from_slice(&grade.body).unwrap();
+        assert_eq!(gv["report"]["passed"], false);
+        assert_eq!(gv["blindspots"].as_array().unwrap().len(), 2);
+
+        let bs_create = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/clips/sample-clip/blindspots",
+            br#"{"segment_id":1,"kind":"Pragmatic","phrase":"for having me","note":"polite opener"}"#,
+            None,
+        );
+        assert_eq!(bs_create.status, 200);
+        let bsv: serde_json::Value = serde_json::from_slice(&bs_create.body).unwrap();
+        assert_eq!(bsv["blindspots"].as_array().unwrap().len(), 3);
+
+        let first_id = bsv["blindspots"][0]["id"].as_str().unwrap();
+        let bs_del = dispatch(
+            &ctx,
+            &HttpMethod::Delete,
+            &format!("/api/clips/sample-clip/blindspots/{first_id}"),
+            &[],
+            None,
+        );
+        assert_eq!(bs_del.status, 200);
+        let bdv: serde_json::Value = serde_json::from_slice(&bs_del.body).unwrap();
+        assert_eq!(bdv["blindspots"].as_array().unwrap().len(), 2);
+
+        // 6. Fluency with raw little-endian f32 PCM at 16kHz
+        let mut pcm_bytes = Vec::new();
+        for i in 0..(16_000 * 22 / 10) {
+            let s = (2.0 * PI * 240.0 * (i as f32) / 16_000.0).sin() * 0.5;
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let fluency = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/clips/sample-clip/segments/2/fluency",
+            &pcm_bytes,
+            Some("16000"),
+        );
+        assert_eq!(fluency.status, 200);
+        let rep: FluencyReport = serde_json::from_slice(&fluency.body).unwrap();
+        assert!(rep.passed, "matching tone fluency should pass: {:?}", rep.flags);
+
+        // 7. Slice subclip
+        let slice = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/clips/sample-clip/slice",
+            br#"{"new_id":"sub-one","title":"Sub One","start_segment_id":2,"end_segment_id":2}"#,
+            None,
+        );
+        assert_eq!(slice.status, 201);
+        let sv: serde_json::Value = serde_json::from_slice(&slice.body).unwrap();
+        assert_eq!(sv["clip"]["id"], "sub-one");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &std::path::Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, content).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn setup_import_fixture(tag: &str, worker_py: &str) -> (PathBuf, AppContext) {
+        setup_import_fixture_with_timeouts(
+            tag,
+            worker_py,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10),
+        )
+    }
+
+    #[cfg(unix)]
+    fn setup_import_fixture_with_timeouts(
+        tag: &str,
+        worker_py: &str,
+        probe_timeout: std::time::Duration,
+        import_timeout: std::time::Duration,
+    ) -> (PathBuf, AppContext) {
+        let (base, base_ctx) = setup_fixture(tag);
+        let worker_path = base.join("mock_worker.py");
+        write_executable_script(&worker_path, worker_py);
+        let import_cfg = ImportConfig {
+            worker_script: PathBuf::from("./scripts/ingest_worker.py"),
+            worker_cmd: Some(worker_path),
+            probe_timeout,
+            import_timeout,
+        };
+        let ctx = AppContext::with_import_config(
+            base_ctx.store.clips_root().to_path_buf(),
+            base_ctx.ui_dir,
+            import_cfg,
+        );
+        (base, ctx)
+    }
+
+    #[cfg(unix)]
+    fn poll_job_until_terminal(ctx: &AppContext, job_id: &str) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let resp = dispatch(
+                ctx,
+                &HttpMethod::Get,
+                &format!("/api/import/jobs/{job_id}"),
+                &[],
+                None,
+            );
+            assert_eq!(resp.status, 200);
+            let val: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            if val["status"] != "running" {
+                return val;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for job {job_id}: {val}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn import_routes_parse_and_validate_job_ids() {
+        assert_eq!(
+            parse_route(&HttpMethod::Post, "/api/import/probe").unwrap(),
+            Route::ImportProbe
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Post, "/api/import/clip").unwrap(),
+            Route::ImportClip
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/api/import/jobs/imp-42").unwrap(),
+            Route::GetImportJob {
+                job_id: "imp-42".into()
+            }
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/api/import/jobs/BAD_JOB")
+                .unwrap_err()
+                .status,
+            400
+        );
+        let oversized = format!("/api/import/jobs/{}", "a".repeat(65));
+        assert_eq!(
+            parse_route(&HttpMethod::Get, &oversized)
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_probe_and_async_clip_flow_works_end_to_end() {
+        let mock_worker = r##"#!/usr/bin/env python3
+import argparse
+import json
+import os
+import sys
+import wave
+
+parser = argparse.ArgumentParser()
+sub = parser.add_subparsers(dest="cmd", required=True)
+
+p_probe = sub.add_parser("probe")
+p_probe.add_argument("--url", required=True)
+
+p_imp = sub.add_parser("import")
+p_imp.add_argument("--url", required=True)
+p_imp.add_argument("--start", type=float, required=True)
+p_imp.add_argument("--end", type=float, required=True)
+p_imp.add_argument("--clip-id", required=True)
+p_imp.add_argument("--title", required=True)
+p_imp.add_argument("--clips-dir", required=True)
+p_imp.add_argument("--kind", required=True)
+
+args = parser.parse_args()
+
+if args.cmd == "probe":
+    print(json.dumps({
+        "video_id": "dQw4w9WgXcQ",
+        "title": "Demo Interview",
+        "channel": "Demo Channel",
+        "duration_sec": 420,
+        "default_start_sec": 30,
+        "default_end_sec": 120,
+        "suggested_clip_id": "yt-demo-0030-0200",
+        "chapters": [
+            {"title": "Intro", "start_sec": 0, "end_sec": 45},
+            {"title": "Main Topic", "start_sec": 45, "end_sec": 210}
+        ]
+    }))
+    sys.exit(0)
+
+if args.cmd == "import":
+    print('PROGRESS:{"stage":"downloading","progress_pct":30}', file=sys.stderr, flush=True)
+    print('PROGRESS:{"stage":"transcribing","progress_pct":75}', file=sys.stderr, flush=True)
+
+    clip_dir = os.path.join(args.clips_dir, args.clip_id)
+    os.makedirs(clip_dir, exist_ok=True)
+
+    with wave.open(os.path.join(clip_dir, "audio.wav"), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000 * 2)
+
+    detail = {
+        "id": args.clip_id,
+        "title": args.title,
+        "source": args.url,
+        "kind": args.kind,
+        "duration_ms": 2000,
+        "proper_nouns": [],
+        "segments": [
+            {
+                "id": 1,
+                "original_start_ms": 0,
+                "original_end_ms": 900,
+                "padded_start_ms": 0,
+                "padded_end_ms": 1000,
+                "text": "Welcome back to the show."
+            },
+            {
+                "id": 2,
+                "original_start_ms": 1000,
+                "original_end_ms": 1900,
+                "padded_start_ms": 950,
+                "padded_end_ms": 2000,
+                "text": "Today we look at real English speech."
+            }
+        ]
+    }
+    with open(os.path.join(clip_dir, "segments.json"), "w", encoding="utf-8") as f:
+        json.dump(detail, f)
+    with open(os.path.join(clip_dir, "blindspots.md"), "w", encoding="utf-8") as f:
+        f.write(f"# Blind Spots — {args.title}\n")
+
+    print(json.dumps({
+        "id": args.clip_id,
+        "title": args.title,
+        "source": args.url,
+        "kind": args.kind,
+        "duration_ms": 2000,
+        "segment_count": 2,
+        "blindspot_count": 0
+    }))
+    sys.exit(0)
+"##;
+
+        let (base, ctx) = setup_import_fixture("import-e2e", mock_worker);
+
+        // 1. Probe returns chapters and suggested_clip_id
+        let probe = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/probe",
+            br#"{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}"#,
+            None,
+        );
+        assert_eq!(probe.status, 200);
+        let pv: serde_json::Value = serde_json::from_slice(&probe.body).unwrap();
+        assert_eq!(pv["video_id"], "dQw4w9WgXcQ");
+        assert_eq!(pv["suggested_clip_id"], "yt-demo-0030-0200");
+        assert_eq!(pv["chapters"].as_array().unwrap().len(), 2);
+        assert_eq!(pv["chapters"][1]["title"], "Main Topic");
+
+        // 2. Start async import -> 202 Accepted
+        let start = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","start_sec":30,"end_sec":120,"title":"Demo Interview Clip","clip_id":"yt-demo-0030-0200","kind":"interview"}"#,
+            None,
+        );
+        assert_eq!(start.status, 202);
+        let sv: serde_json::Value = serde_json::from_slice(&start.body).unwrap();
+        assert_eq!(sv["status"], "running");
+        assert_eq!(sv["clip_id"], "yt-demo-0030-0200");
+        let job_id = sv["job_id"].as_str().unwrap().to_string();
+
+        // 3. Poll until done
+        let done = poll_job_until_terminal(&ctx, &job_id);
+        assert_eq!(done["status"], "done", "job failed unexpectedly: {done}");
+        assert_eq!(done["stage"], "ready");
+        assert_eq!(done["progress_pct"], 100);
+        assert_eq!(done["clip"]["id"], "yt-demo-0030-0200");
+        assert_eq!(done["clip"]["segment_count"], 2);
+        assert!(done["error"].is_null());
+
+        // 4. GET /api/clips lists the newly imported clip
+        let clips = dispatch(&ctx, &HttpMethod::Get, "/api/clips", &[], None);
+        assert_eq!(clips.status, 200);
+        let cv: serde_json::Value = serde_json::from_slice(&clips.body).unwrap();
+        let ids: Vec<&str> = cv["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"sample-clip"));
+        assert!(ids.contains(&"yt-demo-0030-0200"));
+
+        let fetched = dispatch(
+            &ctx,
+            &HttpMethod::Get,
+            "/api/clips/yt-demo-0030-0200",
+            &[],
+            None,
+        );
+        assert_eq!(fetched.status, 200);
+
+        // 5. Re-importing same clip_id returns 409 Conflict
+        let dup = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","start_sec":30,"end_sec":120,"title":"Duplicate","clip_id":"yt-demo-0030-0200"}"#,
+            None,
+        );
+        assert_eq!(dup.status, 409);
+
+        // 6. Unknown job returns 404
+        let missing = dispatch(&ctx, &HttpMethod::Get, "/api/import/jobs/imp-9999", &[], None);
+        assert_eq!(missing.status, 404);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_enforces_concurrency_cap_streams_progress_and_reports_errors() {
+        let mock_worker = r#"#!/usr/bin/env python3
+import argparse
+import json
+import os
+import sys
+import time
+import wave
+
+parser = argparse.ArgumentParser()
+sub = parser.add_subparsers(dest="cmd", required=True)
+
+p_probe = sub.add_parser("probe")
+p_probe.add_argument("--url", required=True)
+
+p_imp = sub.add_parser("import")
+p_imp.add_argument("--url", required=True)
+p_imp.add_argument("--start", type=float, required=True)
+p_imp.add_argument("--end", type=float, required=True)
+p_imp.add_argument("--clip-id", required=True)
+p_imp.add_argument("--title", required=True)
+p_imp.add_argument("--clips-dir", required=True)
+p_imp.add_argument("--kind", required=True)
+
+args = parser.parse_args()
+
+if args.cmd == "probe":
+    if "failprobe" in args.url:
+        print("yt-dlp stderr: video unavailable", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if "hangprobe" in args.url:
+        time.sleep(5)
+        sys.exit(0)
+
+if args.cmd == "import":
+    if args.clip_id == "will-fail":
+        print("whisper worker boom on bad stream", file=sys.stderr, flush=True)
+        sys.exit(2)
+
+    gate_dir = os.path.dirname(args.clips_dir)
+    started_flag = os.path.join(gate_dir, "started.flag")
+    release_flag = os.path.join(gate_dir, "release.flag")
+
+    print('PROGRESS:{"stage":"transcribing","progress_pct":55}', file=sys.stderr, flush=True)
+    with open(started_flag, "w", encoding="utf-8") as f:
+        f.write("ok")
+
+    deadline = time.time() + 5.0
+    while not os.path.exists(release_flag) and time.time() < deadline:
+        time.sleep(0.02)
+
+    clip_dir = os.path.join(args.clips_dir, args.clip_id)
+    os.makedirs(clip_dir, exist_ok=True)
+    with wave.open(os.path.join(clip_dir, "audio.wav"), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)
+    detail = {
+        "id": args.clip_id,
+        "title": args.title,
+        "source": args.url,
+        "kind": args.kind,
+        "duration_ms": 1000,
+        "proper_nouns": [],
+        "segments": [
+            {
+                "id": 1,
+                "original_start_ms": 0,
+                "original_end_ms": 900,
+                "padded_start_ms": 0,
+                "padded_end_ms": 1000,
+                "text": "Hello world."
+            }
+        ]
+    }
+    with open(os.path.join(clip_dir, "segments.json"), "w", encoding="utf-8") as f:
+        json.dump(detail, f)
+    print(json.dumps({
+        "id": args.clip_id,
+        "title": args.title,
+        "source": args.url,
+        "kind": args.kind,
+        "duration_ms": 1000,
+        "segment_count": 1,
+        "blindspot_count": 0
+    }))
+"#;
+
+        let (base, ctx) = setup_import_fixture_with_timeouts(
+            "import-concurrency",
+            mock_worker,
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(10),
+        );
+
+        // Probe error -> 502 with sanitized stderr line; bad URL -> 400; slow probe -> 504
+        let bad_url = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/probe",
+            br#"{"url":"http://evil.com/watch?v=1"}"#,
+            None,
+        );
+        assert_eq!(bad_url.status, 400);
+
+        let probe_err = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/probe",
+            br#"{"url":"https://www.youtube.com/watch?v=failprobe"}"#,
+            None,
+        );
+        assert_eq!(probe_err.status, 502);
+        let pev: serde_json::Value = serde_json::from_slice(&probe_err.body).unwrap();
+        assert!(pev["error"].as_str().unwrap().contains("video unavailable"));
+
+        let t0 = std::time::Instant::now();
+        let probe_timeout = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/probe",
+            br#"{"url":"https://www.youtube.com/watch?v=hangprobe"}"#,
+            None,
+        );
+        assert_eq!(probe_timeout.status, 504);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "probe timeout should kill hung worker promptly"
+        );
+
+        // Launch active import job gated by started.flag / release.flag
+        let started_flag = base.join("data/started.flag");
+        let release_flag = base.join("data/release.flag");
+
+        let start = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=abc12345678","start_sec":0,"end_sec":30,"title":"Gated Clip","clip_id":"gated-clip"}"#,
+            None,
+        );
+        assert_eq!(start.status, 202);
+        let sv: serde_json::Value = serde_json::from_slice(&start.body).unwrap();
+        let job_id = sv["job_id"].as_str().unwrap().to_string();
+
+        // Wait until worker reports progress and writes started.flag
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_progress = false;
+        while std::time::Instant::now() < wait_deadline {
+            if started_flag.exists() {
+                let snap_resp = dispatch(
+                    &ctx,
+                    &HttpMethod::Get,
+                    &format!("/api/import/jobs/{job_id}"),
+                    &[],
+                    None,
+                );
+                let snap: serde_json::Value = serde_json::from_slice(&snap_resp.body).unwrap();
+                if snap["stage"] == "transcribing" && snap["progress_pct"] == 55 {
+                    saw_progress = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_progress, "expected live PROGRESS update while worker was running");
+
+        // While running: duplicate clip_id -> 409; different clip_id -> 429 Busy
+        let same_clip = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=abc12345678","start_sec":0,"end_sec":30,"title":"Dup","clip_id":"gated-clip"}"#,
+            None,
+        );
+        assert_eq!(same_clip.status, 409);
+
+        let other_clip = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=xyz98765432","start_sec":0,"end_sec":30,"title":"Other","clip_id":"other-clip"}"#,
+            None,
+        );
+        assert_eq!(other_clip.status, 429);
+
+        // Release worker and verify clean completion
+        fs::write(&release_flag, "go").unwrap();
+        let done = poll_job_until_terminal(&ctx, &job_id);
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["progress_pct"], 100);
+
+        // Failed worker job transitions to error and frees the concurrency slot
+        let fail_start = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://www.youtube.com/watch?v=abc12345678","start_sec":0,"end_sec":30,"title":"Fail Clip","clip_id":"will-fail"}"#,
+            None,
+        );
+        assert_eq!(fail_start.status, 202);
+        let fv: serde_json::Value = serde_json::from_slice(&fail_start.body).unwrap();
+        let fail_id = fv["job_id"].as_str().unwrap().to_string();
+        let failed = poll_job_until_terminal(&ctx, &fail_id);
+        assert_eq!(failed["status"], "error");
+        assert_eq!(failed["stage"], "failed");
+        assert!(failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("whisper worker boom"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nested_static_asset_routes_allow_only_safe_assets_and_fonts() {
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/assets/favicon-32.png").unwrap(),
+            Route::StaticAsset("assets/favicon-32.png".into())
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/assets/app-icon-512.svg").unwrap(),
+            Route::StaticAsset("assets/app-icon-512.svg".into())
+        );
+        assert_eq!(
+            parse_route(&HttpMethod::Get, "/fonts/geist-latin.woff2").unwrap(),
+            Route::StaticAsset("fonts/geist-latin.woff2".into())
+        );
+
+        let oversized_path = format!("/assets/{}.png", "a".repeat(93));
+        let rejected = [
+            "/assets/../index.html",
+            "/fonts/..%2Fsecret.woff2",
+            "/assets/.hidden.png",
+            "/other/foo.png",
+            "/assets/sub/deep.png",
+            "/api/health.png",
+            "/assets/shell.sh",
+            "/assets/",
+            "//assets/favicon-32.png",
+            "/assets//favicon-32.png",
+            "/.hidden.css",
+            "/assets/bad\\name.png",
+            "/assets/null\0.png",
+            "/api",
+            oversized_path.as_str(),
+        ];
+        for path in rejected {
+            assert_eq!(
+                parse_route(&HttpMethod::Get, path).unwrap_err().status,
+                404,
+                "expected 404 for rejected static path {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_serves_nested_png_and_woff2_assets_and_blocks_traversal() {
+        let (base, ctx) = setup_fixture("nested-static");
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+        let woff2_bytes = b"wOF2\x00\x01\x00\x00fake-font-payload";
+
+        fs::create_dir_all(ctx.ui_dir.join("assets")).unwrap();
+        fs::create_dir_all(ctx.ui_dir.join("fonts")).unwrap();
+        fs::write(ctx.ui_dir.join("assets").join("favicon-32.png"), png_bytes).unwrap();
+        fs::write(ctx.ui_dir.join("fonts").join("geist-latin.woff2"), woff2_bytes).unwrap();
+
+        let png_resp = dispatch(&ctx, &HttpMethod::Get, "/assets/favicon-32.png", &[], None);
+        assert_eq!(png_resp.status, 200);
+        assert_eq!(png_resp.content_type, "image/png");
+        assert_eq!(png_resp.body, png_bytes);
+
+        let woff2_resp = dispatch(&ctx, &HttpMethod::Get, "/fonts/geist-latin.woff2", &[], None);
+        assert_eq!(woff2_resp.status, 200);
+        assert_eq!(woff2_resp.content_type, "font/woff2");
+        assert_eq!(woff2_resp.body, woff2_bytes);
+
+        let missing = dispatch(&ctx, &HttpMethod::Get, "/assets/missing.png", &[], None);
+        assert_eq!(missing.status, 404);
+
+        let traversal = dispatch(&ctx, &HttpMethod::Get, "/assets/../index.html", &[], None);
+        assert_eq!(traversal.status, 404);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

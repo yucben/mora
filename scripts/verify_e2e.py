@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""
+Deterministic end-to-end verification lever for English Study.
+
+Starts the real release `study-host` binary against two short fictional English clips synthesized
+at runtime with the Python standard library in an isolated temporary directory (16 kHz mono WAV
+with amplitude variation, original text and metadata). Drives all 4 stages in headless Chromium
+via Playwright across `zh` and `en` locales and `1024x700` / `1280x800` viewports, asserts zero
+console/page/HTTP errors, zero horizontal overflow, zero-leakage Spoiler Guard, live locale
+hot-switch state preservation, bilingual Ctrl+K search, structured Rust Coach & Fluency
+diagnostics, and captures screenshots for visual review.
+
+Run (uses Playwright's bundled Chromium unless PLAYWRIGHT_CHROMIUM_PATH is set):
+  uv run --with playwright python3 scripts/verify_e2e.py
+"""
+
+from __future__ import annotations
+import json
+import math
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import urllib.request
+import wave
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+HOST_BIN = ROOT / "target" / "release" / "study-host"
+UI_DIR = ROOT / "ui"
+SHOT_DIR = Path(
+    os.environ.get("VERIFY_SHOT_DIR") or (Path(tempfile.gettempdir()) / "englishStudy_verify")
+)
+CHROME_BIN = os.environ.get("PLAYWRIGHT_CHROMIUM_PATH", "").strip()
+
+SAMPLE_RATE = 16000
+# Segment 2 keeps a spoken contraction + the "keep it together" idiom, and puts
+# "something" at index 1 and a possessive name at index len(words)//2 so the
+# existing omission-diff assertions still exercise both inline-diff tiers.
+SEG2_TEXT = (
+    "There's something steadying about the simple way that "
+    "Nora's team learns to keep it together daily."
+)
+CLIP_FIXTURES = [
+    {
+        "id": "atlas-dialogue-owen",
+        "title": "Atlas Studio · A Quiet Practice",
+        "source": "Atlas Audio Archive (Fictional)",
+        "kind": "interview",
+        "duration_ms": 13400,
+        "pitch_hz": 170.0,
+        "proper_nouns": ["Nora", "Atlas", "Harbor"],
+        "segments": [
+            {
+                "id": 1,
+                "original_start_ms": 0,
+                "original_end_ms": 2500,
+                "padded_start_ms": 0,
+                "padded_end_ms": 2600,
+                "text": "Thanks for meeting me at the harbor studio.",
+            },
+            {
+                "id": 2,
+                "original_start_ms": 2800,
+                "original_end_ms": 7200,
+                "padded_start_ms": 2700,
+                "padded_end_ms": 7350,
+                "text": SEG2_TEXT,
+            },
+            {
+                "id": 3,
+                "original_start_ms": 7400,
+                "original_end_ms": 10200,
+                "padded_start_ms": 7350,
+                "padded_end_ms": 10350,
+                "text": "We rehearse the opening lines until the whole room settles down.",
+            },
+            {
+                "id": 4,
+                "original_start_ms": 10400,
+                "original_end_ms": 13100,
+                "padded_start_ms": 10350,
+                "padded_end_ms": 13250,
+                "text": "Then everyone walks back out into the bright morning air.",
+            },
+        ],
+    },
+    {
+        "id": "beacon-briefing-harbor",
+        "title": "Beacon Briefing · Harbor Ferry Update",
+        "source": "Beacon Wire (Fictional)",
+        "kind": "news",
+        "duration_ms": 8000,
+        "pitch_hz": 205.0,
+        "proper_nouns": ["Beacon", "Harbor", "Ferry"],
+        "segments": [
+            {
+                "id": 1,
+                "original_start_ms": 0,
+                "original_end_ms": 3700,
+                "padded_start_ms": 0,
+                "padded_end_ms": 3800,
+                "text": "The harbor ferry resumed its morning route after a brief inspection.",
+            },
+            {
+                "id": 2,
+                "original_start_ms": 3900,
+                "original_end_ms": 7400,
+                "padded_start_ms": 3800,
+                "padded_end_ms": 7500,
+                "text": "Officials said the next crossing would leave on schedule.",
+            },
+        ],
+    },
+]
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_health(base_url: str, timeout_s: float = 10.0) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/health", timeout=1.0) as r:
+                if r.status == 200:
+                    data = json.loads(r.read())
+                    if data.get("ok") is True:
+                        return
+        except Exception:
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"study-host did not become healthy at {base_url}")
+
+
+def read_proc_rss_kb(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except Exception:
+        pass
+    return 0
+
+
+def verify_structured_backend(
+    base_url: str, clip_id: str, wav_path: Path, seg_start_ms: int, seg_end_ms: int, seg_id: int
+) -> dict:
+    # 1. Verify structured Coach codes & cadence_items
+    with urllib.request.urlopen(
+        f"{base_url}/api/clips/{clip_id}/segments/{seg_id}/coach", timeout=5.0
+    ) as r:
+        assert r.status == 200
+        coach = json.loads(r.read())
+    assert coach.get("cadence_items"), f"Expected structured cadence_items: {coach}"
+    assert all(item.get("code") for item in coach["cadence_items"]), "Every cadence_item must carry a code"
+    assert any(n.get("code") == "contraction" for n in coach.get("contractions", [])), "Expected contraction code"
+    assert any(n.get("code") == "chunk_keep_it_together" for n in coach.get("chunks", [])), "Expected chunk code"
+
+    # 2. Verify structured Fluency flags on real audio + 650ms stall
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    n = len(raw) // 2
+    samples = [s / 32768.0 for s in struct.unpack(f"<{n}h", raw)]
+    s_i = int(seg_start_ms * sr / 1000)
+    e_i = int(seg_end_ms * sr / 1000)
+    seg_pcm = samples[s_i:e_i]
+
+    def post_pcm(floats: list[float]) -> dict:
+        payload = struct.pack(f"<{len(floats)}f", *floats)
+        req = urllib.request.Request(
+            f"{base_url}/api/clips/{clip_id}/segments/{seg_id}/fluency",
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/octet-stream", "X-Sample-Rate": str(sr)},
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            assert r.status == 200
+            return json.loads(r.read())
+
+    native_res = post_pcm(seg_pcm)
+    assert native_res["passed"] is True, f"Native self-match should pass: {native_res}"
+    assert native_res.get("structured_flags") == [], "Native self-match must have 0 structured_flags"
+
+    mid = len(seg_pcm) // 2
+    stalled = seg_pcm[:mid] + [0.0] * int(sr * 0.65) + seg_pcm[mid:]
+    stall_res = post_pcm(stalled)
+    assert stall_res["passed"] is False, f"650ms stall should fail: {stall_res}"
+    assert any(f.get("code") == "hesitation_stall" for f in stall_res.get("structured_flags", [])), (
+        f"Expected structured hesitation_stall: {stall_res}"
+    )
+    return {
+        "native_passed": native_res["passed"],
+        "stall_flags": stall_res["flags"],
+        "stall_codes": [f["code"] for f in stall_res["structured_flags"]],
+        "stall_dtw": stall_res["rhythm_dtw"],
+        "coach_cadence_codes": [c["code"] for c in coach["cadence_items"]],
+    }
+
+
+def check_layout_metrics(page, label: str) -> dict:
+    m = page.evaluate("""() => {
+        const doc = document.documentElement;
+        const topbar = document.querySelector('.topbar');
+        const footer = document.querySelector('.telemetry-bar');
+        const rail = document.querySelector('.stage-rail');
+        const clipBadge = document.querySelector('.clip-badge');
+        return {
+            vw: window.innerWidth,
+            docOverflow: doc.scrollWidth - doc.clientWidth,
+            topbarHeight: Math.round(topbar.getBoundingClientRect().height),
+            topbarOverflow: topbar.scrollWidth - topbar.clientWidth,
+            footerHeight: Math.round(footer.getBoundingClientRect().height),
+            footerOverflow: footer.scrollWidth - footer.clientWidth,
+            railWidth: Math.round(rail.getBoundingClientRect().width),
+            clipBadgeWidth: Math.round(clipBadge.getBoundingClientRect().width),
+        };
+    }""")
+    assert m["docOverflow"] <= 0, f"[{label}] Horizontal doc overflow: {m}"
+    assert m["topbarOverflow"] <= 0, f"[{label}] Topbar overflow: {m}"
+    assert m["footerOverflow"] <= 0, f"[{label}] Footer overflow: {m}"
+    assert m["topbarHeight"] <= 44, f"[{label}] Topbar wrapped taller than single row: {m}"
+    assert m["footerHeight"] <= 34, f"[{label}] Footer wrapped taller than single row: {m}"
+    return m
+
+
+def write_synthetic_wav(path: Path, duration_ms: int, pitch_hz: float, sample_rate: int = SAMPLE_RATE) -> None:
+    total_frames = max(1, int(sample_rate * duration_ms / 1000))
+    pcm = bytearray()
+    tau = 2.0 * math.pi
+    for i in range(total_frames):
+        t = i / sample_rate
+        pitch = pitch_hz * (1.0 + 0.10 * math.sin(tau * 0.35 * t))
+        carrier = (
+            0.55 * math.sin(tau * pitch * t)
+            + 0.25 * math.sin(tau * 2.0 * pitch * t + 0.4)
+            + 0.12 * math.sin(tau * 3.0 * pitch * t + 1.1)
+        )
+        # Explicit slow + fast amplitude variation with no long silence inside any segment.
+        amp = (
+            0.42
+            + 0.20 * math.sin(tau * 0.8 * t)
+            + 0.08 * math.sin(tau * 2.3 * t + 0.7)
+        )
+        amp *= 0.72 + 0.28 * abs(math.sin(tau * 1.35 * t))
+        sample = max(-1.0, min(1.0, amp * carrier))
+        pcm.extend(struct.pack("<h", int(round(sample * 32767.0))))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(pcm))
+
+
+def create_fictional_clip(clips_root: Path, fixture: dict) -> None:
+    clip_dir = clips_root / fixture["id"]
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    write_synthetic_wav(clip_dir / "audio.wav", fixture["duration_ms"], fixture["pitch_hz"])
+    detail = {key: value for key, value in fixture.items() if key != "pitch_hz"}
+    (clip_dir / "segments.json").write_text(json.dumps(detail, indent=2), encoding="utf-8")
+    (clip_dir / "blindspots.md").write_text(
+        f"# Blind Spots — {fixture['title']}\n", encoding="utf-8"
+    )
+
+
+def write_mock_import_worker(dest_path: Path, sample_wav: Path) -> None:
+    script = f'''#!/usr/bin/env python3
+import argparse, json, os, shutil, sys, time, wave
+from pathlib import Path
+
+SAMPLE_WAV = Path({str(sample_wav)!r})
+
+def cmd_probe(url: str) -> None:
+    print(json.dumps({{
+        "video_id": "fictclip001",
+        "title": "Studio Session: Calm Teams and Clear Habits",
+        "channel": "Northlight Studio",
+        "duration_sec": 5561,
+        "default_start_sec": 0,
+        "default_end_sec": 174,
+        "suggested_clip_id": "yt-fictclip001-0000-0254",
+        "chapters": [
+            {{"title": "Opening: Calm teams as a working phrase", "start_sec": 0, "end_sec": 174}},
+            {{"title": "Panel: Why small teams ship faster", "start_sec": 2365, "end_sec": 2859}},
+            {{"title": "Questions from the studio audience", "start_sec": 5096, "end_sec": 5271}},
+        ],
+    }}))
+
+def cmd_import(args) -> None:
+    for stage, pct in [("downloading", 20), ("transcribing", 55), ("segmenting", 82), ("writing", 95)]:
+        sys.stderr.write("PROGRESS:" + json.dumps({{"stage": stage, "progress_pct": pct}}) + "\\n")
+        sys.stderr.flush()
+        time.sleep(0.25)
+
+    clips_dir = Path(args.clips_dir)
+    target = clips_dir / args.clip_id
+    target.mkdir(parents=True, exist_ok=True)
+    # Write a valid 6-second 16kHz mono wav sliced from synthesized fictional fixture audio
+    with wave.open(str(SAMPLE_WAV), "rb") as src:
+        params = src.getparams()
+        frames = src.readframes(min(src.getnframes(), params.framerate * 6))
+    with wave.open(str(target / "audio.wav"), "wb") as dst:
+        dst.setparams(params)
+        dst.writeframes(frames)
+
+    dur_ms = 6000
+    detail = {{
+        "id": args.clip_id,
+        "title": args.title,
+        "source": "YouTube · Northlight Studio (00:00–02:54)",
+        "kind": args.kind,
+        "duration_ms": dur_ms,
+        "proper_nouns": ["Northlight", "Calm", "Harbor"],
+        "segments": [
+            {{
+                "id": 1,
+                "original_start_ms": 200,
+                "original_end_ms": 2800,
+                "padded_start_ms": 100,
+                "padded_end_ms": 2950,
+                "text": "Calm teams usually share one clear goal before the workshop begins.",
+            }},
+            {{
+                "id": 2,
+                "original_start_ms": 3100,
+                "original_end_ms": 5700,
+                "padded_start_ms": 2950,
+                "padded_end_ms": 5850,
+                "text": "Good habits make difficult reviews feel much easier to handle.",
+            }},
+        ],
+    }}
+    (target / "segments.json").write_text(json.dumps(detail, indent=2), encoding="utf-8")
+    (target / "blindspots.md").write_text(f"# Blind Spots — {{args.title}}\\n", encoding="utf-8")
+    print(json.dumps({{
+        "id": args.clip_id,
+        "title": args.title,
+        "source": detail["source"],
+        "kind": args.kind,
+        "duration_ms": dur_ms,
+        "segment_count": 2,
+        "blindspot_count": 0,
+    }}))
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    pr = sub.add_parser("probe")
+    pr.add_argument("--url", required=True)
+    im = sub.add_parser("import")
+    im.add_argument("--url", required=True)
+    im.add_argument("--start", type=float, required=True)
+    im.add_argument("--end", type=float, required=True)
+    im.add_argument("--clip-id", required=True)
+    im.add_argument("--title", required=True)
+    im.add_argument("--clips-dir", required=True)
+    im.add_argument("--kind", default="podcast")
+    args = p.parse_args()
+    if args.cmd == "probe":
+        cmd_probe(args.url)
+    else:
+        cmd_import(args)
+
+if __name__ == "__main__":
+    main()
+'''
+    dest_path.write_text(script, encoding="utf-8")
+    os.chmod(dest_path, 0o755)
+
+
+def main() -> None:
+    if not HOST_BIN.exists():
+        raise FileNotFoundError(f"Release binary missing: {HOST_BIN}. Run `cargo build --workspace --release` first.")
+
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="english_study_e2e_"))
+    tmp_clips = tmp_dir / "clips"
+    # Synthesize two short fictional clips so the public package needs no data/ fixtures.
+    tmp_clips.mkdir(parents=True, exist_ok=True)
+    for fixture in CLIP_FIXTURES:
+        create_fictional_clip(tmp_clips, fixture)
+
+    interview_id = CLIP_FIXTURES[0]["id"]
+    mock_worker = tmp_dir / "mock_worker.py"
+    write_mock_import_worker(mock_worker, tmp_clips / interview_id / "audio.wav")
+
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            str(HOST_BIN),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--data-dir", str(tmp_clips),
+            "--ui-dir", str(UI_DIR),
+            "--worker-cmd", str(mock_worker),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    http_errors: list[str] = []
+    layout_report: dict[str, dict] = {}
+
+    try:
+        wait_health(base_url)
+
+        interview_meta = json.loads((tmp_clips / interview_id / "segments.json").read_text())
+        seg2 = interview_meta["segments"][1]
+
+        backend_check = verify_structured_backend(
+            base_url,
+            interview_id,
+            tmp_clips / interview_id / "audio.wav",
+            seg2["original_start_ms"],
+            seg2["original_end_ms"],
+            seg2["id"],
+        )
+
+        with sync_playwright() as p:
+            launch_kwargs = {"headless": True}
+            if CHROME_BIN:
+                launch_kwargs["executable_path"] = CHROME_BIN
+            browser = p.chromium.launch(**launch_kwargs)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+
+            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            page.on("pageerror", lambda e: page_errors.append(str(e)))
+            page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+            # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_selector('[data-testid="locale-toggle"]')
+            assert page.title().startswith("Mora"), f"Expected Mora title, got: {page.title()}"
+            brand_lockup = page.locator('[data-testid="brand-lockup"]')
+            assert brand_lockup.inner_text().strip() == "MORA", f"Expected MORA wordmark, got: {brand_lockup.inner_text()}"
+            # Verify local assets & fonts served with zero CDN and loaded by Chromium
+            for asset_path, expected_ct in [
+                ("/assets/favicon-32.png", "image/png"),
+                ("/assets/app-icon-512.svg", "image/svg+xml"),
+                ("/fonts/geist-latin.woff2", "font/woff2"),
+                ("/fonts/geist-mono-latin.woff2", "font/woff2"),
+            ]:
+                with urllib.request.urlopen(f"{base_url}{asset_path}", timeout=5.0) as ar:
+                    assert ar.status == 200, f"Asset {asset_path} returned {ar.status}"
+                    assert expected_ct in (ar.headers.get("Content-Type") or ""), (
+                        f"Asset {asset_path} unexpected CT: {ar.headers.get('Content-Type')}"
+                    )
+            mora_style = page.evaluate("""async () => {
+                await document.fonts.ready;
+                const loaded = Array.from(document.fonts)
+                    .filter((f) => f.status === 'loaded')
+                    .map((f) => f.family.replace(/^["']|["']$/g, ''));
+                const bodyBg = getComputedStyle(document.body).backgroundColor;
+                const clipListBg = getComputedStyle(document.querySelector('.clip-list')).backgroundColor;
+                const primaryBtn = document.querySelector('[data-testid="start-blind-btn"]');
+                const brandEl = document.querySelector('[data-testid="brand-lockup"]');
+                return {
+                    loadedFonts: [...new Set(loaded)],
+                    bodyBg,
+                    clipListBg,
+                    primaryBg: getComputedStyle(primaryBtn).backgroundColor,
+                    primaryFg: getComputedStyle(primaryBtn).color,
+                    brandColor: getComputedStyle(brandEl).color,
+                };
+            }""")
+            assert "Geist" in mora_style["loadedFonts"] and "Geist Mono" in mora_style["loadedFonts"], (
+                f"Expected local Geist + Geist Mono loaded: {mora_style}"
+            )
+            assert mora_style["bodyBg"] == "rgb(18, 19, 22)", f"Expected Obsidian #121316: {mora_style}"
+            assert mora_style["clipListBg"] == "rgb(234, 230, 222)", f"Expected Warm Bone #EAE6DE: {mora_style}"
+            assert mora_style["primaryBg"] == "rgb(43, 110, 140)" and mora_style["primaryFg"] == "rgb(255, 255, 255)", (
+                f"Expected Mineral Cobalt CTA: {mora_style}"
+            )
+            assert mora_style["brandColor"] == "rgb(236, 234, 228)", (
+                f"Expected pure monochrome #ECEAE4 brand mark: {mora_style}"
+            )
+            tab2_text = page.locator('[data-testid="stage-tab-2"]').inner_text()
+            assert "盲听" in tab2_text, f"Expected default ZH stage tab, got: {tab2_text}"
+            body_s1 = page.inner_text("body")
+            interview_title = CLIP_FIXTURES[0]["title"]
+            briefing_title = CLIP_FIXTURES[1]["title"]
+            assert interview_title in body_s1 and briefing_title in body_s1, (
+                "Both synthesized fictional clips must render"
+            )
+            non_empty_canvas = page.evaluate("""() => {
+                const c = document.querySelector('[data-testid="waveform-canvas"]');
+                const ctx = c.getContext('2d');
+                const data = ctx.getImageData(0, 0, c.width, c.height).data;
+                let lit = 0;
+                for (let i = 3; i < data.length; i += 4) if (data[i] > 0) lit++;
+                return lit > 200;
+            }""")
+            assert non_empty_canvas, "Waveform canvas must draw visible bars"
+            layout_report["1280_zh_pure_s1"] = check_layout_metrics(page, "1280_zh_pure_s1")
+            page.screenshot(path=str(SHOT_DIR / "01-zh-select-1280.png"))
+
+            # Jump to Stage 2 segment 2
+            page.locator(f"text={interview_title}").first.click()
+            page.wait_for_timeout(150)
+            page.keyboard.press("Control+2")
+            page.wait_for_selector('[data-testid="dictation-input"]')
+            page.keyboard.press("Alt+ArrowRight")
+            page.wait_for_timeout(200)
+
+            # 2. Zero-leakage Spoiler Guard + Live Hot-Switch (ZH -> EN -> ZH) preserving input & focus!
+            probe_words = [w.strip(".,?!'\"") for w in seg2["text"].split() if len(w.strip(".,?!'\"")) >= 7]
+            inp = page.locator('[data-testid="dictation-input"]')
+            inp.click()
+            draft = "partial blind draft text"
+            inp.fill(draft)
+            page.evaluate("() => { const el = document.querySelector('[data-testid=\"dictation-input\"]'); el.setSelectionRange(8, 13); }")
+
+            # Hot-switch ZH -> EN via topbar toggle
+            page.locator('[data-testid="locale-toggle"]').click()
+            page.wait_for_timeout(120)
+            assert "Blind" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "Hot-switch to EN failed"
+            assert inp.input_value() == draft, "Hot-switch ZH->EN cleared #dictation-input!"
+            sel = page.evaluate("""() => {
+                const el = document.querySelector('[data-testid="dictation-input"]');
+                return { focused: document.activeElement === el, start: el.selectionStart, end: el.selectionEnd };
+            }""")
+            assert sel["focused"] and sel["start"] == 8 and sel["end"] == 13, f"Hot-switch lost focus/selection: {sel}"
+            vp_en_html = page.locator("#stage-viewport").inner_html().lower()
+            for pw in probe_words:
+                assert pw.lower() not in vp_en_html, f"SPOILER LEAK after ZH->EN switch: '{pw}'"
+            layout_report["1280_en_s2"] = check_layout_metrics(page, "1280_en_s2")
+
+            # Verify persistence across reload in EN, then switch back to ZH
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector('[data-testid="locale-toggle"]')
+            assert "Blind" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "localStorage EN locale did not persist across reload"
+            page.locator('[data-testid="locale-toggle"]').click()
+            page.wait_for_timeout(120)
+            assert "盲听" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "Switch back to ZH failed"
+
+            # Return to Stage 2 seg 2 in ZH for blind dictation & diff checks
+            page.keyboard.press("Control+2")
+            page.wait_for_selector('[data-testid="dictation-input"]')
+            page.keyboard.press("Alt+ArrowRight")
+            page.wait_for_timeout(200)
+            vp_zh_html = page.locator("#stage-viewport").inner_html().lower()
+            for pw in probe_words:
+                assert pw.lower() not in vp_zh_html, f"SPOILER LEAK in ZH Stage 2: '{pw}'"
+            page.screenshot(path=str(SHOT_DIR / "02-zh-blind-1280.png"))
+
+            # Hold Alt peek -> release clears
+            page.keyboard.down("Alt")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"spoiler-peek-strip\"]')?.innerText || '').trim().length > 0",
+                timeout=3000,
+            )
+            page.keyboard.up("Alt")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"spoiler-peek-strip\"]')?.innerText || '').trim().length === 0",
+                timeout=2000,
+            )
+
+            # Tab focus-safety + 4-tier Diff including apostrophe word +Nora's
+            inp = page.locator('[data-testid="dictation-input"]')
+            inp.click()
+            words = seg2["text"].split()
+            flawed_hyp = " ".join(w for idx, w in enumerate(words) if idx not in (1, len(words) // 2))
+            inp.fill(flawed_hyp)
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(120)
+            assert page.evaluate("() => document.activeElement?.getAttribute('data-testid')") == "dictation-input"
+            page.keyboard.press("Enter")
+            page.wait_for_selector('[data-testid="diff-verdict"]', timeout=4000)
+            diff_text = page.locator('[data-testid="diff-output"]').inner_text()
+            assert "+something" in diff_text and "+Nora's" in diff_text, f"Inline diff missed +something/+Nora's: {diff_text}"
+            page.screenshot(path=str(SHOT_DIR / "03-zh-diff-1280.png"))
+
+            # Soft-gate unlock resets on Alt+ArrowRight
+            page.keyboard.press("Alt+u")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"spoiler-unlocked-text\"]')?.innerText || '').trim().length > 0",
+                timeout=2000,
+            )
+            page.keyboard.press("Alt+ArrowRight")
+            page.wait_for_timeout(200)
+            assert (page.locator('[data-testid="spoiler-unlocked-text"]').inner_text() or "").strip() == ""
+
+            # 3. Stage 3 Deep Understanding in ZH (verify Chinese Coach explanations + zero duplicate weak forms)
+            page.keyboard.press("Alt+ArrowLeft")
+            page.wait_for_timeout(150)
+            page.keyboard.press("Control+3")
+            page.wait_for_selector('[data-testid="stage-view-3"]', timeout=3000)
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('习语') || (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('语速')",
+                timeout=3000,
+            )
+            wf_cards = page.locator('[data-testid="coach-weak-forms"] .weak-form-phrase').all_inner_texts()
+            wf_lower = [x.strip().lower() for x in wf_cards]
+            assert len(wf_lower) == len(set(wf_lower)), f"Duplicate weak-form cards: {wf_cards}"
+            coach_wf_text = page.locator('[data-testid="coach-weak-forms"]').inner_text()
+            assert "缩读" in coach_wf_text or "弱读" in coach_wf_text, f"Expected ZH weak-form explanations: {coach_wf_text}"
+            page.locator('[data-testid="blindspot-phrase-input"]').fill("keep it together")
+            page.locator('[data-testid="blindspot-note-input"]').fill("保持镇定，注意连读弱读")
+            page.locator('[data-testid="blindspot-submit-btn"]').click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"blindspot-list\"]')?.innerText || '').includes('保持镇定')",
+                timeout=3000,
+            )
+            page.evaluate("() => { const v = document.getElementById('stage-viewport'); if (v) v.scrollTop = 0; }")
+            page.screenshot(path=str(SHOT_DIR / "04-zh-deep-1280.png"))
+
+            # 4. Stage 4 Extreme Recitation in ZH (L1 zero-leak + Chorusing)
+            page.keyboard.press("Control+4")
+            page.wait_for_selector('[data-testid="stage-view-4"]', timeout=3000)
+            cue_l0 = page.locator('[data-testid="cue-display"]').inner_text()
+            page.keyboard.press("Alt+1")
+            page.wait_for_timeout(120)
+            cue_l1 = page.locator('[data-testid="cue-display"]').inner_text()
+            assert cue_l0 != cue_l1
+            assert "there's" not in cue_l1.lower() and "\nthat" not in cue_l1.lower(), f"L1 leaked glue words: {cue_l1}"
+            page.keyboard.press("Alt+c")
+            page.wait_for_timeout(120)
+            page.screenshot(path=str(SHOT_DIR / "05-zh-recite-1280.png"))
+            page.keyboard.press("Alt+c")
+
+            # 5. Bilingual Ctrl+K search in ZH mode (both "speed" and "语速" match!)
+            page.keyboard.press("Control+k")
+            page.wait_for_selector('[data-testid="cmd-palette-input"]', timeout=2000)
+            pal_inp = page.locator('[data-testid="cmd-palette-input"]')
+            pal_inp.fill("speed")
+            page.wait_for_timeout(120)
+            pal_en_q = page.locator('[data-testid="cmd-palette-list"]').inner_text()
+            assert "0.8x" in pal_en_q and "1.0x" in pal_en_q, f"Bilingual search 'speed' failed in ZH mode: {pal_en_q}"
+            pal_inp.fill("语速")
+            page.wait_for_timeout(120)
+            pal_zh_q = page.locator('[data-testid="cmd-palette-list"]').inner_text()
+            assert "0.8x" in pal_zh_q and "1.0x" in pal_zh_q, f"Bilingual search '语速' failed in ZH mode: {pal_zh_q}"
+            page.screenshot(path=str(SHOT_DIR / "06-zh-palette-1280.png"))
+            page.keyboard.press("Escape")
+
+            # 6. Narrow 1024x700 viewport layout experiment: pure ZH vs ?labelStyle=bilingual vs EN
+            page.set_viewport_size({"width": 1024, "height": 700})
+            page.keyboard.press("Control+2")
+            page.wait_for_timeout(180)
+            layout_report["1024_zh_pure_s2"] = check_layout_metrics(page, "1024_zh_pure_s2")
+            page.screenshot(path=str(SHOT_DIR / "07-compare-pure-1024.png"))
+
+            page.locator('[data-testid="locale-toggle"]').click()
+            page.wait_for_timeout(150)
+            layout_report["1024_en_s2"] = check_layout_metrics(page, "1024_en_s2")
+            page.locator('[data-testid="locale-toggle"]').click()
+            page.wait_for_timeout(120)
+
+            # Optional bilingual labelStyle probe if supported
+            page.goto(f"{base_url}/?labelStyle=bilingual", wait_until="networkidle")
+            page.wait_for_selector('[data-testid="stage-tab-2"]')
+            page.keyboard.press("Control+2")
+            page.wait_for_timeout(180)
+            layout_report["1024_zh_bilingual_s2"] = check_layout_metrics(page, "1024_zh_bilingual_s2")
+            page.screenshot(path=str(SHOT_DIR / "08-compare-bilingual-1024.png"))
+
+            # 7. Stage 1 YouTube Import flow (real study-host + mock isolated worker)
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.goto(base_url, wait_until="networkidle")
+            page.wait_for_selector('[data-testid="toggle-import-btn"]')
+            # Open via Ctrl+K bilingual search
+            page.keyboard.press("Control+k")
+            page.wait_for_selector('[data-testid="cmd-palette-input"]')
+            page.locator('[data-testid="cmd-palette-input"]').fill("youtube")
+            page.wait_for_timeout(100)
+            page.keyboard.press("Enter")
+            page.wait_for_selector('[data-testid="yt-url-input"]', timeout=2000)
+
+            page.locator('[data-testid="yt-url-input"]').fill("https://www.youtube.com/watch?v=fictclip001")
+            page.locator('[data-testid="yt-probe-btn"]').click()
+            page.wait_for_selector('[data-testid="yt-chapters-list"]', timeout=4000)
+            chapters_text = page.locator('[data-testid="yt-chapters-list"]').inner_text()
+            assert "Calm teams" in chapters_text and "small teams" in chapters_text, f"Missing chapters: {chapters_text}"
+
+            # Clicking a >3min chapter clamps end to +3:00 (180s)
+            page.locator('[data-testid="yt-chapters-list"] button').nth(1).click()
+            page.wait_for_timeout(120)
+            assert page.locator('[data-testid="yt-start-input"]').input_value() == "39:25"
+            assert page.locator('[data-testid="yt-end-input"]').input_value() == "42:25"
+
+            # Click Chapter 1 (00:00 - 02:54)
+            page.locator('[data-testid="yt-chapters-list"] button').nth(0).click()
+            page.wait_for_timeout(120)
+            layout_report["1280_zh_yt_import"] = check_layout_metrics(page, "1280_zh_yt_import")
+            page.screenshot(path=str(SHOT_DIR / "09-zh-yt-import-1280.png"))
+
+            # Check 1024px EN layout with panel open
+            page.set_viewport_size({"width": 1024, "height": 700})
+            page.locator('[data-testid="locale-toggle"]').click()
+            page.wait_for_timeout(120)
+            layout_report["1024_en_yt_import"] = check_layout_metrics(page, "1024_en_yt_import")
+            page.screenshot(path=str(SHOT_DIR / "10-en-yt-import-1024.png"))
+
+            # Submit import & toggle locale mid-import; verify clip appears and opens cleanly in Stage 2
+            page.locator('[data-testid="yt-import-submit-btn"]').click()
+            page.wait_for_selector('[data-testid="yt-import-progress"]', timeout=3000)
+            page.locator('[data-testid="locale-toggle"]').click()
+            page.wait_for_selector('[data-testid="clip-item-yt-fictclip001-0000-0254"]', timeout=8000)
+            assert page.locator('[data-testid="clip-item-yt-fictclip001-0000-0254"]').evaluate("el => el.classList.contains('is-selected')")
+            page.keyboard.press("Control+2")
+            page.wait_for_selector('[data-testid="dictation-input"]', timeout=3000)
+            vp_imported_html = page.locator("#stage-viewport").inner_html().lower()
+            assert "workshop" not in vp_imported_html, "SPOILER LEAK on freshly imported YouTube clip!"
+
+            browser.close()
+
+        rss_kb = read_proc_rss_kb(proc.pid)
+        assert not console_errors, f"Console errors: {console_errors}"
+        assert not page_errors, f"Page errors: {page_errors}"
+        assert not http_errors, f"HTTP errors: {http_errors}"
+
+        summary = {
+            "status": "PASS",
+            "host_rss_mb": round(rss_kb / 1024.0, 2),
+            "console_errors": len(console_errors),
+            "page_errors": len(page_errors),
+            "http_errors": len(http_errors),
+            "backend_structured_check": backend_check,
+            "layout_metrics": layout_report,
+            "screenshots": sorted(str(p) for p in SHOT_DIR.glob("*.png")),
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
