@@ -1,6 +1,6 @@
 //! CLI configuration parsing at the `study-host` boundary.
 
-use crate::importer::DEFAULT_WORKER_SCRIPT;
+use study_host::importer::DEFAULT_WORKER_SCRIPT;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

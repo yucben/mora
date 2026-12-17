@@ -9,8 +9,10 @@ Run:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -763,6 +765,511 @@ class TestAtomicClipWriteAndCli(unittest.TestCase):
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "segments.json").is_file())
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "audio.wav").is_file())
             self.assertTrue((clips_dir / "yt-8-demovid42-0000-0015" / "blindspots.md").is_file())
+
+
+class TestPinnedBaseEnModelPreparation(unittest.TestCase):
+    def _fake_specs(self):
+        contents = {
+            "config.json": b"config",
+            "model.bin": b"model-weights",
+            "tokenizer.json": b"tokenizer-json",
+            "vocabulary.txt": b"vocab-txt",
+        }
+        specs = tuple(
+            iw.ModelFileSpec(name, len(data), hashlib.sha256(data).hexdigest())
+            for name, data in contents.items()
+        )
+        return specs, contents
+
+    def _response(self, data: bytes):
+        class _Resp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+                self._pos = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                if self._pos >= len(self._payload):
+                    return b""
+                if size is None or size < 0:
+                    size = len(self._payload) - self._pos
+                chunk = self._payload[self._pos : self._pos + max(1, min(size, 3))]
+                self._pos += len(chunk)
+                return chunk
+
+        return _Resp(data)
+
+    def test_real_pinned_constants_match_fixed_source_and_hashes(self) -> None:
+        self.assertEqual(
+            iw.BASE_EN_REVISION,
+            "3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+        )
+        self.assertEqual(
+            iw.BASE_EN_RESOLVE_BASE,
+            "https://huggingface.co/Systran/faster-whisper-base.en/resolve/"
+            "3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+        )
+        names = {spec.name: spec for spec in iw.BASE_EN_FILES}
+        self.assertEqual(
+            set(names),
+            {"config.json", "model.bin", "tokenizer.json", "vocabulary.txt"},
+        )
+        self.assertEqual(names["model.bin"].size, 145216508)
+        self.assertEqual(
+            names["model.bin"].sha256,
+            "2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef",
+        )
+        for spec in iw.BASE_EN_FILES:
+            self.assertEqual(len(spec.sha256), 64)
+            self.assertTrue(all(c in "0123456789abcdef" for c in spec.sha256))
+
+    def test_downloads_pinned_urls_emits_model_progress_and_reuses_cache_offline(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "model-cache"
+            requested: list[str] = []
+
+            def fake_open(req, timeout=30.0):
+                self.assertEqual(timeout, 30.0)
+                url = req.full_url
+                requested.append(url)
+                name = url.rsplit("/", 1)[-1]
+                return self._response(contents[name])
+
+            progress: list[int] = []
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                model_dir = iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    progress=progress.append,
+                    retries=0,
+                    retry_delay=0.0,
+                    opener=fake_open,
+                    sleep=lambda _: None,
+                )
+
+            self.assertEqual(Path(model_dir), cache_root / "base.en")
+            expected_urls = {
+                f"{iw.BASE_EN_RESOLVE_BASE}/{spec.name}" for spec in specs
+            }
+            self.assertEqual(set(requested), expected_urls)
+            self.assertEqual(len(requested), len(specs))
+            for spec in specs:
+                self.assertEqual(
+                    (cache_root / "base.en" / spec.name).read_bytes(),
+                    contents[spec.name],
+                )
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                self.assertTrue(iw.is_model_cache_complete(cache_root / "base.en"))
+
+            self.assertEqual(progress[0], 36)
+            self.assertEqual(progress[-1], 49)
+            self.assertTrue(all(36 <= pct <= 49 for pct in progress))
+            self.assertEqual(progress, sorted(progress))
+
+            # Second call must reuse the complete cache with zero network access.
+            def fail_open(*_args, **_kwargs):
+                raise AssertionError("offline cache reuse must not touch the network")
+
+            reuse_progress: list[int] = []
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                reused = iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    progress=reuse_progress.append,
+                    opener=fail_open,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(Path(reused), cache_root / "base.en")
+            self.assertEqual(reuse_progress, [])
+
+    def test_env_cache_dir_with_direct_base_en_files_is_reused_offline(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            for spec in specs:
+                (cache_root / spec.name).write_bytes(contents[spec.name])
+
+            progress: list[int] = []
+
+            def fail_open(*_args, **_kwargs):
+                raise AssertionError("complete cache must reuse offline")
+
+            with (
+                mock.patch.object(iw, "BASE_EN_FILES", specs),
+                mock.patch.dict(os.environ, {iw.MORA_MODEL_CACHE_ENV: str(cache_root)}),
+            ):
+                model_dir = iw.ensure_base_en_model(
+                    progress=progress.append,
+                    opener=fail_open,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(Path(model_dir), cache_root)
+            self.assertEqual(progress, [])
+
+    def test_corrupt_cached_file_is_redownloaded_only(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                initial_requests: list[str] = []
+                iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    opener=lambda req, timeout=30.0: (
+                        initial_requests.append(req.full_url) or self._response(contents[req.full_url.rsplit('/', 1)[-1]])
+                    ),
+                    retries=0,
+                    retry_delay=0.0,
+                    sleep=lambda _: None,
+                )
+                model_path = cache_root / "base.en" / "model.bin"
+                model_path.write_bytes(b"x" * specs[1].size)
+
+                redo_requests: list[str] = []
+                iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    opener=lambda req, timeout=30.0: (
+                        redo_requests.append(req.full_url) or self._response(contents[req.full_url.rsplit('/', 1)[-1]])
+                    ),
+                    retries=0,
+                    retry_delay=0.0,
+                    sleep=lambda _: None,
+                )
+            self.assertEqual(
+                redo_requests,
+                [f"{iw.BASE_EN_RESOLVE_BASE}/model.bin"],
+            )
+            self.assertEqual(model_path.read_bytes(), contents["model.bin"])
+            self.assertEqual(list((cache_root / "base.en").glob("*.part-*")), [])
+
+    def test_retries_after_timeout_and_cleans_partial_files(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[str] = []
+            sleeps: list[float] = []
+
+            def flaky_open(req, timeout=30.0):
+                calls.append(req.full_url)
+                if len(calls) == 1:
+                    raise TimeoutError("simulated read timeout")
+                name = req.full_url.rsplit("/", 1)[-1]
+                return self._response(contents[name])
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                model_dir = iw.ensure_base_en_model(
+                    cache_root=Path(tmp),
+                    opener=flaky_open,
+                    retries=2,
+                    retry_delay=0.25,
+                    sleep=sleeps.append,
+                )
+            self.assertEqual(Path(model_dir), Path(tmp) / "base.en")
+            self.assertEqual(len(calls), len(specs) + 1)
+            self.assertEqual(sleeps, [0.25])
+            self.assertEqual(list((Path(tmp) / "base.en").glob("*.part-*")), [])
+            for spec in specs:
+                self.assertEqual(
+                    (Path(tmp) / "base.en" / spec.name).read_bytes(),
+                    contents[spec.name],
+                )
+
+    def test_exhausted_retries_and_hash_mismatch_raise_media_error(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[str] = []
+
+            def always_timeout(req, timeout=30.0):
+                calls.append(req.full_url)
+                raise TimeoutError("network timeout")
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                with self.assertRaises(iw.MediaError):
+                    iw.ensure_base_en_model(
+                        cache_root=Path(tmp),
+                        opener=always_timeout,
+                        retries=1,
+                        retry_delay=0.0,
+                        sleep=lambda _: None,
+                    )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(list((Path(tmp)).glob("**/*.part-*")), [])
+
+        one_spec = (iw.ModelFileSpec("config.json", len(b"good"), hashlib.sha256(b"good").hexdigest()),)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(iw, "BASE_EN_FILES", one_spec):
+                with self.assertRaises(iw.MediaError) as ctx:
+                    iw.ensure_base_en_model(
+                        cache_root=Path(tmp),
+                        opener=lambda req, timeout=30.0: self._response(b"evil"),
+                        retries=0,
+                        retry_delay=0.0,
+                        sleep=lambda _: None,
+                    )
+            self.assertIn("sha256 mismatch", str(ctx.exception))
+            self.assertFalse((Path(tmp) / "base.en" / "config.json").exists())
+
+
+class TestPackagedModelFlowAndSelfTest(unittest.TestCase):
+    def _fake_info(self) -> dict:
+        return {
+            "id": "8_DemoVid42",
+            "title": "Software Factories",
+            "channel": "AI Engineering",
+            "duration": 5561,
+            "formats": [
+                {
+                    "format_id": "234-20",
+                    "ext": "mp4",
+                    "vcodec": "none",
+                    "acodec": None,
+                    "protocol": "m3u8_native",
+                    "language": "en-US",
+                    "format_note": "English (US) original (default), high",
+                    "url": "https://manifest.googlevideo.com/fake.m3u8",
+                }
+            ],
+        }
+
+    def _fake_words(self):
+        return [
+            iw.WordTok("Welcome", 0.2, 0.7),
+            iw.WordTok("to", 0.75, 0.9),
+            iw.WordTok("Nora", 0.95, 1.4),
+            iw.WordTok("Reed's", 1.45, 1.9),
+            iw.WordTok("software", 2.0, 2.5),
+            iw.WordTok("factory.", 2.55, 3.2),
+        ]
+
+    def test_packaged_import_prepares_model_before_transcribing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            model_dir = Path(tmp) / "model-cache" / "base.en"
+            seen_model_paths: list[str] = []
+
+            def fake_hls(chosen, start_sec, end_sec, tmp_dir: Path, wav_path: Path) -> None:
+                iw.emit_progress("downloading", 35)
+                _write_test_wav(wav_path, duration_sec=end_sec - start_sec)
+
+            def fake_ensure(**kwargs):
+                cb = kwargs.get("progress")
+                for pct in (36, 43, 49):
+                    if cb is not None:
+                        cb(pct)
+                return str(model_dir)
+
+            def fake_transcribe(audio, model_path: str):
+                seen_model_paths.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "is_packaged_app", return_value=True),
+                mock.patch.object(iw, "ensure_base_en_model", side_effect=fake_ensure),
+                mock.patch.object(iw, "_extract_youtube_info", return_value=self._fake_info()),
+                mock.patch.object(iw, "_download_hls_to_wav", side_effect=fake_hls),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main([
+                    "import",
+                    "--url", "https://www.youtube.com/watch?v=8_DemoVid42",
+                    "--start", "0",
+                    "--end", "15",
+                    "--clip-id", "yt-8-demovid42-0000-0015",
+                    "--title", "Software Factory Intro",
+                    "--clips-dir", str(clips_dir),
+                ])
+
+            self.assertEqual(rc, 0, err.getvalue())
+            progress_lines = [ln for ln in err.getvalue().splitlines() if ln.startswith("PROGRESS:")]
+            self.assertEqual(progress_lines, [
+                'PROGRESS:{"stage":"downloading","progress_pct":15}',
+                'PROGRESS:{"stage":"downloading","progress_pct":35}',
+                'PROGRESS:{"stage":"model","progress_pct":36}',
+                'PROGRESS:{"stage":"model","progress_pct":43}',
+                'PROGRESS:{"stage":"model","progress_pct":49}',
+                'PROGRESS:{"stage":"transcribing","progress_pct":50}',
+                'PROGRESS:{"stage":"segmenting","progress_pct":82}',
+                'PROGRESS:{"stage":"writing","progress_pct":95}',
+            ])
+            self.assertEqual(seen_model_paths, [str(model_dir)])
+            self.assertEqual(json.loads(out.getvalue())["segment_count"], 1)
+
+    def test_packaged_import_with_explicit_model_skips_base_en_preparation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clips_dir = Path(tmp) / "clips"
+            seen_model_paths: list[str] = []
+
+            def fake_hls(chosen, start_sec, end_sec, tmp_dir: Path, wav_path: Path) -> None:
+                iw.emit_progress("downloading", 35)
+                _write_test_wav(wav_path, duration_sec=end_sec - start_sec)
+
+            def fake_transcribe(audio, model_path: str):
+                seen_model_paths.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "is_packaged_app", return_value=True),
+                mock.patch.object(iw, "ensure_base_en_model", side_effect=AssertionError("must not prepare base.en")),
+                mock.patch.object(iw, "_extract_youtube_info", return_value=self._fake_info()),
+                mock.patch.object(iw, "_download_hls_to_wav", side_effect=fake_hls),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main([
+                    "import",
+                    "--url", "https://www.youtube.com/watch?v=8_DemoVid42",
+                    "--start", "0",
+                    "--end", "15",
+                    "--clip-id", "yt-8-demovid42-0000-0015",
+                    "--title", "Software Factory Intro",
+                    "--clips-dir", str(clips_dir),
+                    "--whisper-model", "/custom/model",
+                ])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(seen_model_paths, ["/custom/model"])
+            self.assertNotIn('"stage":"model"', err.getvalue())
+
+    def test_self_test_outputs_json_text_and_measurements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "controlled.wav"
+            _write_test_wav(wav, duration_sec=1.5)
+            seen_model_paths: list[str] = []
+
+            def fake_transcribe(audio, model_path: str):
+                seen_model_paths.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main(["self-test", "--wav", str(wav)])
+
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(len(out.getvalue().strip().splitlines()), 1)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["text"], "Welcome to Nora Reed's software factory.")
+            self.assertEqual(result["word_count"], 6)
+            self.assertEqual(result["wav_duration_ms"], 1500)
+            self.assertEqual(result["sample_rate"], 16000)
+            self.assertEqual(result["model"], "base.en")
+            self.assertEqual(seen_model_paths, ["base.en"])
+            for key in (
+                "wav_load_ms",
+                "model_prepare_ms",
+                "transcribe_ms",
+                "total_ms",
+                "real_time_factor",
+            ):
+                self.assertIn(key, result)
+                self.assertIn(key, result["measurements"])
+                self.assertIsInstance(result[key], (int, float))
+            self.assertEqual(result["measurements"]["word_count"], 6)
+            self.assertEqual(result["first_word_start_sec"], 0.2)
+            self.assertEqual(result["last_word_end_sec"], 3.2)
+            self.assertEqual(len(result["words"]), 6)
+
+    def test_self_test_packaged_prepares_model_with_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "controlled.wav"
+            _write_test_wav(wav, duration_sec=1.0)
+            model_dir = Path(tmp) / "models" / "base.en"
+            seen: list[str] = []
+
+            def fake_ensure(**kwargs):
+                cb = kwargs.get("progress")
+                if cb is not None:
+                    cb(36)
+                    cb(49)
+                return str(model_dir)
+
+            def fake_transcribe(audio, model_path: str):
+                seen.append(model_path)
+                return self._fake_words()
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(iw, "is_packaged_app", return_value=True),
+                mock.patch.object(iw, "ensure_base_en_model", side_effect=fake_ensure),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=fake_transcribe),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = iw.main(["self-test", "--wav", str(wav)])
+
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(seen, [str(model_dir)])
+            progress_lines = [ln for ln in err.getvalue().splitlines() if ln.startswith("PROGRESS:")]
+            self.assertEqual(progress_lines, [
+                'PROGRESS:{"stage":"model","progress_pct":36}',
+                'PROGRESS:{"stage":"model","progress_pct":49}',
+            ])
+            self.assertEqual(json.loads(out.getvalue())["text"], "Welcome to Nora Reed's software factory.")
+
+    def test_self_test_rejects_missing_or_invalid_wav_with_clean_stdout(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = iw.main(["self-test", "--wav", "/tmp/definitely-missing-mora.wav"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("ERROR:", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.wav"
+            bad.write_bytes(b"not a wav")
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = iw.main(["self-test", "--wav", str(bad)])
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("ERROR:", err.getvalue())
+
+
+class TestBundledTools(unittest.TestCase):
+    def test_build_ytdl_options_use_bundled_deno_and_disable_remote_components(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            deno = bundle / "deno.exe"
+            deno.write_bytes(b"fake deno")
+            ffmpeg = bundle / "ffmpeg.exe"
+            ffmpeg.write_bytes(b"fake ffmpeg")
+            with (
+                mock.patch.object(iw.sys, "frozen", True, create=True),
+                mock.patch.object(iw.sys, "_MEIPASS", str(bundle), create=True),
+            ):
+                opts = iw.build_ytdl_base_options()
+                self.assertTrue(opts["quiet"])
+                self.assertTrue(opts["no_warnings"])
+                self.assertEqual(opts["remote_components"], [])
+                self.assertEqual(
+                    opts["js_runtimes"],
+                    {"deno": {"path": str(deno)}},
+                )
+                self.assertEqual(iw.resolve_ffmpeg_exe(), str(ffmpeg))
+
+    def test_bundle_dirs_are_empty_when_not_frozen(self) -> None:
+        self.assertEqual(iw.is_packaged_app(), False)
+        self.assertEqual(iw.bundle_dirs(), [])
+        opts = iw.build_ytdl_base_options()
+        self.assertEqual(opts["remote_components"], [])
+        self.assertNotIn("js_runtimes", opts)
 
 
 if __name__ == "__main__":

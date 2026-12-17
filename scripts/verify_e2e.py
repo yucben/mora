@@ -298,9 +298,23 @@ def cmd_probe(url: str) -> None:
     }}))
 
 def cmd_import(args) -> None:
-    for stage, pct in [("downloading", 20), ("transcribing", 55), ("segmenting", 82), ("writing", 95)]:
+    stages = [
+        ("downloading", 20), ("model", 36), ("model", 49),
+        ("transcribing", 55), ("segmenting", 82), ("writing", 95),
+    ]
+    for stage, pct in stages:
         sys.stderr.write("PROGRESS:" + json.dumps({{"stage": stage, "progress_pct": pct}}) + "\\n")
         sys.stderr.flush()
+        # Hold the first attempt for the UI checks, then let the retry finish.
+        gate = Path(__file__).with_name(f"model-{{pct}}.continue")
+        if stage == "model" and not gate.exists():
+            deadline = time.monotonic() + 15
+            while not gate.exists():
+                if time.monotonic() > deadline:
+                    sys.exit("Timed out waiting for browser")
+                time.sleep(0.05)
+            if pct == 49:
+                sys.exit("Connection timed out")
         time.sleep(0.25)
 
     clips_dir = Path(args.clips_dir)
@@ -377,6 +391,70 @@ if __name__ == "__main__":
 '''
     dest_path.write_text(script, encoding="utf-8")
     os.chmod(dest_path, 0o755)
+
+
+def verify_model_download(page, tmp_dir: Path) -> None:
+    submit = page.get_by_test_id("yt-import-submit-btn")
+    progress = page.get_by_test_id("yt-import-progress")
+    stage = page.locator("#yt-import-stage-label")
+    pct = page.locator("#yt-import-pct-label")
+    error = page.get_by_test_id("yt-import-error")
+    toggle = page.get_by_test_id("locale-toggle")
+
+    def check_progress(percent: int, screenshot: str) -> None:
+        expect(pct).to_have_text(f"{percent}%")
+        expect(submit).to_be_disabled()
+        expect(progress).to_be_in_viewport(ratio=1)
+        # Wait for the width transition and verify the rendered bar, including after a locale switch.
+        page.wait_for_function("""percent => {
+            const fill = document.getElementById('yt-import-progress-fill');
+            return Math.abs(fill.offsetWidth - fill.parentElement.clientWidth * percent / 100) <= 1;
+        }""", arg=percent, timeout=2000)
+        page.screenshot(path=SHOT_DIR / screenshot)
+        (tmp_dir / f"model-{percent}.continue").touch()
+
+    page.get_by_test_id("yt-title-input").fill("A quiet conversation")
+    page.get_by_test_id("yt-kind-select").select_option("interview")
+    fields = ["yt-url-input", "yt-start-input", "yt-end-input", "yt-title-input", "yt-kind-select"]
+    values = {name: page.get_by_test_id(name).input_value() for name in fields}
+
+    with page.expect_request("**/api/import/clip") as first:
+        submit.click()
+    expect(stage).to_contain_text("First import")
+    expect(stage).to_contain_text("caching the speech model locally")
+    check_progress(36, "11-en-model-36-1024.png")
+
+    expect(pct).to_have_text("49%")
+    expect(stage).to_contain_text("speech model")
+    page.set_viewport_size({"width": 1280, "height": 800})
+    toggle.click()
+    expect(stage).to_contain_text("首次导入")
+    expect(stage).to_contain_text("语音模型并缓存到本机")
+    check_progress(49, "12-zh-model-49-1280.png")
+
+    expect(error).to_contain_text("Connection timed out")
+    expect(error).to_contain_text("已保留本次输入")
+    expect(error).to_be_in_viewport(ratio=1)
+    expect(progress).to_have_count(0)
+    expect(page.get_by_test_id("status-message")).not_to_contain_text("Connection timed out")
+    expect(submit).to_have_text("重试导入")
+    expect(submit).to_be_enabled()
+    expect(submit).to_be_in_viewport(ratio=1)
+    page.screenshot(path=SHOT_DIR / "13-zh-retry-1280.png")
+    page.set_viewport_size({"width": 1024, "height": 700})
+    toggle.click()
+    expect(error).to_contain_text("Your clip settings are unchanged")
+    expect(error).to_be_in_viewport(ratio=1)
+    expect(submit).to_have_text("Retry Import")
+    expect(submit).to_be_in_viewport(ratio=1)
+    for name, value in values.items():
+        expect(page.get_by_test_id(name)).to_have_value(value)
+    page.screenshot(path=SHOT_DIR / "14-en-retry-1024.png")
+
+    with page.expect_request("**/api/import/clip") as retry:
+        submit.click()
+    assert retry.value.post_data_json == first.value.post_data_json
+    expect(error).to_have_count(0)
 
 
 def main() -> None:
@@ -738,8 +816,8 @@ def main() -> None:
             layout_report["1024_en_yt_import"] = check_layout_metrics(page, "1024_en_yt_import")
             page.screenshot(path=str(SHOT_DIR / "10-en-yt-import-1024.png"))
 
-            # Submit import & toggle locale mid-import; verify clip appears and opens cleanly in Stage 2
-            page.locator('[data-testid="yt-import-submit-btn"]').click()
+            # Fail during model download, retry, and switch locale before opening Stage 2.
+            verify_model_download(page, tmp_dir)
             page.wait_for_selector('[data-testid="yt-import-progress"]', timeout=3000)
             page.locator('[data-testid="locale-toggle"]').click()
             page.wait_for_selector('[data-testid="clip-item-yt-fictclip001-0000-0254"]', timeout=8000)

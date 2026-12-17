@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Mora",
+  "version": "0.1.0",
+  "identifier": "com.yucben.mora",
+  "build": { "frontendDist": "../ui" },
+  "app": { "windows": [] },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "resources": { "worker/": "worker/", "../ui/fonts/OFL.txt": "Geist-OFL.txt", "../LICENSE": "LICENSE.txt" },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": true
+      }
+    }
+  }
+}

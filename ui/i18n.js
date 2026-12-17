@@ -165,6 +165,7 @@ const MESSAGES = {
     'stage1.ytTitleLabel': '片段标题',
     'stage1.ytTitlePlaceholder': '输入精学片段标题...',
     'stage1.ytImportSubmitBtn': '导入为本地片段',
+    'stage1.ytImportRetryBtn': '重试导入',
     'stage1.ytImportingBtn': '正在导入...',
     'stage1.ytWindowInvalid': '时间格式无效',
     'stage1.ytWindowOrder': '结束须大于起始',
@@ -173,6 +174,7 @@ const MESSAGES = {
     'stage1.ytWindowExceeds': '超出总时长',
     'stage1.ytStage.starting': '正在启动导入任务...',
     'stage1.ytStage.downloading': '正在下载音频切片...',
+    'stage1.ytStage.model': '首次导入 · 正在下载语音模型并缓存到本机…',
     'stage1.ytStage.transcribing': '正在本地语音转写...',
     'stage1.ytStage.segmenting': '正在智能切分句段...',
     'stage1.ytStage.writing': '正在写入本地片段...',
@@ -182,8 +184,7 @@ const MESSAGES = {
     'stage1.ytErrInvalidUrl': '链接格式无效：请输入有效的 YouTube 链接（youtube.com / youtu.be）',
     'stage1.ytErrProbeFailed': '视频解析失败：{error}',
     'stage1.ytErrWindowInvalid': '请设置有效的时间窗口（10 秒至 6 分钟，且结束时间晚于开始时间）',
-    'stage1.ytErrImportFailed': '导入失败：{error}',
-    'stage1.ytErrImportGeneric': '导入任务执行失败，请检查时间范围后重试',
+    'stage1.ytErrImportFailed': '导入失败，已保留本次输入。{error}',
 
     // Stage 2: Blind Dictation
     'stage2.badgeBlind': '盲听',
@@ -437,6 +438,7 @@ const MESSAGES = {
     'stage1.ytTitleLabel': 'Clip Title',
     'stage1.ytTitlePlaceholder': 'Enter clip title...',
     'stage1.ytImportSubmitBtn': 'Import Local Clip',
+    'stage1.ytImportRetryBtn': 'Retry Import',
     'stage1.ytImportingBtn': 'Importing...',
     'stage1.ytWindowInvalid': 'Invalid time',
     'stage1.ytWindowOrder': 'End > Start',
@@ -445,6 +447,7 @@ const MESSAGES = {
     'stage1.ytWindowExceeds': 'Exceeds length',
     'stage1.ytStage.starting': 'Starting import job...',
     'stage1.ytStage.downloading': 'Downloading audio slice...',
+    'stage1.ytStage.model': 'First import · Downloading and caching the speech model locally…',
     'stage1.ytStage.transcribing': 'Transcribing audio locally...',
     'stage1.ytStage.segmenting': 'Segmenting transcript...',
     'stage1.ytStage.writing': 'Writing local clip files...',
@@ -454,8 +457,7 @@ const MESSAGES = {
     'stage1.ytErrInvalidUrl': 'Invalid URL: enter a valid YouTube link (youtube.com / youtu.be)',
     'stage1.ytErrProbeFailed': 'Failed to probe video: {error}',
     'stage1.ytErrWindowInvalid': 'Set a valid time window (10s to 6:00, with end after start)',
-    'stage1.ytErrImportFailed': 'Import failed: {error}',
-    'stage1.ytErrImportGeneric': 'Import job failed — check the time window and retry',
+    'stage1.ytErrImportFailed': 'Import failed. Your clip settings are unchanged. {error}',
 
     // Stage 2: Blind Dictation
     'stage2.badgeBlind': 'BLIND',

@@ -1,0 +1,58 @@
+name: Windows desktop
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, feat/windows-desktop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Test Rust and check the UI
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          node --check ui/app.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --check ui/i18n.js
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+      - name: Freeze the CPU worker
+        run: ./packaging/worker/build.ps1
+      - name: Test the import code with the bundled dependencies
+        run: ./packaging/worker/.venv/Scripts/python.exe -m unittest scripts/test_ingest_worker.py
+      - name: Build current-user installer
+        run: |
+          cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 > $null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis --ci -- --locked
+      - name: Install and exercise WebView2 on a clean runner
+        run: |
+          python -m pip install playwright==1.56.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/verify_windows.py
+      - name: Upload tested installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Mora-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/*.sha256
+          if-no-files-found: error
+          compression-level: 0

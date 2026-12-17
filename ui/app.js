@@ -2583,12 +2583,15 @@ function buildYoutubeImportPanel() {
       },
     });
 
+    const submitKey = yt.error?.key === 'stage1.ytErrImportFailed'
+      ? 'stage1.ytImportRetryBtn'
+      : 'stage1.ytImportSubmitBtn';
     const submitBtn = el('button', {
       type: 'submit',
       className: 'btn btn-primary',
       dataset: { testid: 'yt-import-submit-btn' },
       disabled: !win.valid || busy,
-      text: yt.submitting || running ? t('stage1.ytImportingBtn') : t('stage1.ytImportSubmitBtn'),
+      text: yt.submitting || running ? t('stage1.ytImportingBtn') : t(submitKey),
     });
 
     const importForm = el(
@@ -2878,20 +2881,19 @@ function finalizeYoutubeImportError(job, fallbackErr = null) {
   yt.open = true;
 
   const detail = String(job?.error || fallbackErr || '').trim();
-  yt.error = detail
-    ? { key: 'stage1.ytErrImportFailed', params: { error: detail } }
-    : { key: 'stage1.ytErrImportGeneric' };
-
-  setStatus(
-    t('status.ytImportFailed', { error: detail || t('stage1.ytStage.failed') }),
-    'error',
-    4800
-  );
+  yt.error = { key: 'stage1.ytErrImportFailed', params: { error: detail } };
 
   if (state.stage === 1) {
     const saved = captureEditableFocus();
     renderStageContent();
     restoreEditableFocus(saved);
+    dom.stageViewport.querySelector('.import-error')?.scrollIntoView({ block: 'nearest' });
+  } else {
+    setStatus(
+      detail ? t('status.ytImportFailed', { error: detail }) : t('stage1.ytStage.failed'),
+      'error',
+      4800
+    );
   }
 }
 
@@ -2989,6 +2991,7 @@ async function handleYoutubeImportSubmit() {
 
     if (state.stage === 1) {
       renderStageContent();
+      dom.stageViewport.querySelector('.import-progress')?.scrollIntoView({ block: 'nearest' });
     }
     if (job.job_id) {
       scheduleYoutubeImportPoll(job.job_id);

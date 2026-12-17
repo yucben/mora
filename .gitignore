@@ -8,3 +8,6 @@
 .env.*
 .venv/
 *.wav
+/src-tauri/target/
+/src-tauri/gen/
+/src-tauri/worker/

@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "mora"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+study-host = { path = "../crates/study-host" }
+tauri = "2"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -46,6 +46,78 @@ const ALLOWED_KINDS: &[&str] = &[
     "lecture",
     "dialogue",
 ];
+
+struct WorkerProcess {
+    child: Child,
+    tree: ProcessTree,
+}
+
+impl WorkerProcess {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        let (child, tree) = ProcessTree::spawn(cmd)?;
+        Ok(Self { child, tree })
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn close_tree(&mut self) {
+        self.tree.close();
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait()
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        self.tree.close();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+mod process_tree {
+    use std::io;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    const SIGKILL: i32 = 9;
+
+    pub struct ProcessTree {
+        pgid: Option<i32>,
+    }
+
+    impl ProcessTree {
+        pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Self)> {
+            cmd.process_group(0);
+            let child = cmd.spawn()?;
+            let pgid = child.id() as i32;
+            Ok((child, Self { pgid: Some(pgid) }))
+        }
+
+        pub fn close(&mut self) {
+            if let Some(pgid) = self.pgid.take() {
+                // SAFETY: kill has no memory-safety preconditions; ESRCH is harmless.
+                unsafe {
+                    kill(-pgid, SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[path = "windows_job.rs"]
+mod process_tree;
+
+use process_tree::ProcessTree;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportConfig {
@@ -195,21 +267,22 @@ impl ImportManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
+        let mut worker = WorkerProcess::spawn(&mut cmd)
             .map_err(|e| ImportError::WorkerFailed(format!("failed to spawn probe worker: {e}")))?;
 
-        let stdout_handle = spawn_bounded_reader(child.stdout.take(), MAX_PIPE_BYTES);
-        let stderr_handle = spawn_bounded_reader(child.stderr.take(), MAX_PIPE_BYTES);
+        let stdout_handle = spawn_bounded_reader(worker.child.stdout.take(), MAX_PIPE_BYTES);
+        let stderr_handle = spawn_bounded_reader(worker.child.stderr.take(), MAX_PIPE_BYTES);
 
         let deadline = Instant::now() + self.config.probe_timeout;
         let exit_status = loop {
-            match child.try_wait() {
+            match worker.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        worker.close_tree();
+                        let _ = worker.wait();
+                        let _ = join_reader(stdout_handle);
+                        let _ = join_reader(stderr_handle);
                         return Err(ImportError::Timeout(format!(
                             "probe timed out after {}s",
                             self.config.probe_timeout.as_secs()
@@ -218,14 +291,17 @@ impl ImportManager {
                     thread::sleep(POLL_INTERVAL);
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    worker.close_tree();
+                    let _ = worker.wait();
+                    let _ = join_reader(stdout_handle);
+                    let _ = join_reader(stderr_handle);
                     return Err(ImportError::WorkerFailed(format!(
                         "failed while waiting for probe worker: {e}"
                     )));
                 }
             }
         };
+        worker.close_tree();
 
         let stdout_bytes = join_reader(stdout_handle);
         let stderr_bytes = join_reader(stderr_handle);
@@ -329,8 +405,8 @@ fn run_import_job(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let mut worker = match WorkerProcess::spawn(&mut cmd) {
+        Ok(worker) => worker,
         Err(e) => {
             mark_job_error(
                 &jobs,
@@ -341,21 +417,23 @@ fn run_import_job(
         }
     };
 
-    let stdout_handle = spawn_bounded_reader(child.stdout.take(), MAX_PIPE_BYTES);
+    let stdout_handle = spawn_bounded_reader(worker.child.stdout.take(), MAX_PIPE_BYTES);
     let stderr_handle = spawn_progress_stderr_reader(
-        child.stderr.take(),
+        worker.child.stderr.take(),
         Arc::clone(&jobs),
         job_id.clone(),
     );
 
     let deadline = Instant::now() + config.import_timeout;
     let exit_status = loop {
-        match child.try_wait() {
+        match worker.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    worker.close_tree();
+                    let _ = worker.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     mark_job_error(
                         &jobs,
                         &job_id,
@@ -369,8 +447,10 @@ fn run_import_job(
                 thread::sleep(POLL_INTERVAL);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                worker.close_tree();
+                let _ = worker.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 mark_job_error(
                     &jobs,
                     &job_id,
@@ -380,6 +460,7 @@ fn run_import_job(
             }
         }
     };
+    worker.close_tree();
 
     let stderr_tail = stderr_handle.join().unwrap_or_default();
     let stdout_bytes = join_reader(stdout_handle);

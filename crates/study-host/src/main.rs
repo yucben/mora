@@ -1,12 +1,10 @@
 //! Thin local HTTP host binary serving `study-core` JSON/WAV APIs and static UI assets.
 
 mod config;
-mod importer;
-mod router;
 
 use crate::config::{parse_cli_args, CliOutcome};
-use crate::importer::ImportConfig;
-use crate::router::{dispatch, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
+use study_host::importer::ImportConfig;
+use study_host::router::{dispatch, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
 use std::io::Read;
 use std::process::ExitCode;
 use std::sync::Arc;
