@@ -38,45 +38,24 @@
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
-/* =========================================================================
-   Mora — Scheme B Whole-UI 6:3:1 Token Contract (Obsidian Shell × Warm Bone Deck)
-   Design contract: docs/adr/0004-mora-brand-identity-and-ui-token-constraints.md
-   ========================================================================= */
+/* Light reading surface. Keep learning feedback separate from the controls. */
 :root {
-  /* 60% Primary: Obsidian outer chassis, topbar, waveform bay, telemetry footer */
-  --mora-shell-canvas: #121316;
-  --mora-shell-topbar: #1A1C21;
-  --mora-shell-waveform: #16181D;
-  --mora-shell-border: #2B2F38;
-  --mora-shell-border-strong: #393F4C;
-  --mora-shell-text: #ECEAE4;
-  --mora-shell-muted: #969BA6;
-  --mora-shell-rail: #101215;
-  --mora-shell-chip: #111318;
-  --mora-shell-active: #2A2E38;
-  --mora-shell-dim: #6D7380;
+  color-scheme: light;
+  --canvas: #f8f9f6;
+  --paper: #fff;
+  --ink: #19241f;
+  --secondary: #536159;
+  --line: #dce2dc;
+  --control-line: #a1aca5;
+  --hover: #edf0ec;
+  --player: #e7f2ec;
+  --accent: #12634d;
+  --accent-hover: #0b513e;
+  --accent-soft: #e0f1e8;
+  --accent-border: #81ad9d;
+  --mora-font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --mora-font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* 30% Secondary: Warm bone-paper reading, dictation, and weak-form deck */
-  --mora-deck-surface: #EAE6DE;
-  --mora-deck-input: #F5F2EC;
-  --mora-deck-hover: #E0DBD1;
-  --mora-deck-border: #D1CCC1;
-  --mora-deck-border-strong: #B8B2A5;
-  --mora-deck-text: #181A1E;
-  --mora-deck-muted: #575A61;
-  --mora-deck-placeholder: #7D8087;
-
-  /* 10% Accent: Mineral Cobalt (100% clear of 4-tier semantic Diff hues) */
-  --mora-accent: #2B6E8C;
-  --mora-accent-hover: #235C76;
-  --mora-accent-on-dark: #56A3C8;
-  --mora-accent-on-dark-soft: rgba(86, 163, 200, 0.14);
-  --mora-accent-on-dark-border: rgba(86, 163, 200, 0.45);
-  --mora-on-accent: #FFFFFF;
-  --mora-accent-soft: rgba(43, 110, 140, 0.14);
-  --mora-accent-border: rgba(43, 110, 140, 0.45);
-
-  /* Semantic 4-tier speech Diff tokens tuned for WCAG AA on #EAE6DE bone paper */
   --mora-diff-pass-fg: #166534;
   --mora-diff-pass-bg: rgba(21, 128, 61, 0.12);
   --mora-diff-pass-bd: rgba(21, 128, 61, 0.35);
@@ -93,63 +72,45 @@
   --mora-diff-miss-bg: rgba(185, 28, 28, 0.12);
   --mora-diff-miss-bd: rgba(185, 28, 28, 0.38);
 
-  /* Dark-shell status feedback tokens (WCAG AA on #1A1C21 footer) */
-  --mora-shell-ok: #6EE7A0;
-  --mora-shell-error: #FCA5A5;
-
-  /* Fast-loading local OFL Latin variable fonts + zero-bundle native CJK stack */
-  --mora-font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif;
-  --mora-font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-
-  --topbar-h: 40px;
-  --waveform-h: 56px;
-  --footer-h: 28px;
-  --content-max: 840px;
-  --radius-card: 8px;
-  --radius: 6px;
-  --radius-sm: 4px;
+  --reading: 1rem;
+  --sentence: 1.8125rem;
+  --typing: 1.4375rem;
+  --content-max: 65rem;
+  --gutter: clamp(1rem, 4vw, 4rem);
+  --radius-card: 1.125rem;
+  --radius: 0.75rem;
+  --radius-sm: 0.5rem;
+  --shadow: 0 1px 2px #19241f09, 0 3px 10px #19241f04;
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+:root[data-reading="small"] {
+  --reading: 0.9375rem;
+  --sentence: 1.5rem;
+  --typing: 1.25rem;
 }
 
-html {
-  color-scheme: dark;
+:root[data-reading="large"] {
+  --reading: 1.125rem;
+  --sentence: 2.125rem;
+  --typing: 1.625rem;
 }
 
-html,
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
-  padding: 0;
-  height: 100%;
-  background: var(--mora-shell-canvas);
-  color: var(--mora-shell-text);
-  font-family: var(--mora-font-sans);
-  font-size: 14px;
-  line-height: 1.5;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 1rem/1.5 var(--mora-font-sans);
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-  overflow: hidden;
+  accent-color: var(--accent);
 }
 
-[hidden] {
-  display: none !important;
-}
-
-.mono {
-  font-family: var(--mora-font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-button,
-input,
-select,
-textarea {
+button, input, select, textarea {
   font: inherit;
   color: inherit;
+  min-width: 0;
 }
 
 button {
@@ -157,560 +118,241 @@ button {
   border: none;
   padding: 0;
   cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms, color 140ms, transform 140ms ease-out;
 }
 
-/* Default kbd: Obsidian dark shell (topbar, footer, command palette) */
+button:active:not(:disabled) {
+  transform: scale(.975);
+  transition-duration: 65ms;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mono, kbd {
+  font-family: var(--mora-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 kbd {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  padding: 1px 5px;
-  border-radius: var(--radius-sm);
-  background: var(--mora-shell-chip);
-  border: 1px solid var(--mora-shell-border);
-  color: var(--mora-shell-muted);
-  font-family: var(--mora-font-mono);
-  font-size: 11px;
+  padding: 2px 6px;
+  background: var(--paper);
+  color: var(--secondary);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: .8125rem;
   line-height: 1.3;
   white-space: nowrap;
 }
 
-/* =========================================================================
-   App Shell (60% Obsidian Chassis)
-   ========================================================================= */
 .app-shell {
   display: grid;
-  grid-template-rows: var(--topbar-h) var(--waveform-h) 1fr var(--footer-h);
+  grid-template: auto auto minmax(0, 1fr) auto / minmax(0, 1fr);
   height: 100vh;
-  width: 100vw;
-  background: var(--mora-shell-canvas);
+  height: 100dvh;
 }
 
-/* =========================================================================
-   40px Top Bar
-   ========================================================================= */
 .topbar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  gap: 10px;
-  height: var(--topbar-h);
-  padding: 0 14px;
-  background: var(--mora-shell-topbar);
-  border-bottom: 1px solid var(--mora-shell-border);
-  color: var(--mora-shell-text);
+  gap: 12px;
+  min-height: 4rem;
+  padding: .5rem var(--gutter);
   user-select: none;
-  white-space: nowrap;
-  overflow: hidden;
+  background: var(--paper);
+  box-shadow: 0 1px 0 #19241f10;
 }
 
-.topbar-left {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  overflow: hidden;
-}
-
-/* Strict pure monochrome brand lockup — zero accent tint on mark or wordmark */
 .brand-lockup {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  color: var(--mora-shell-text);
-  padding-right: 10px;
-  margin-right: 2px;
-  border-right: 1px solid var(--mora-shell-border);
-  flex-shrink: 0;
+  gap: .42rem;
+  vertical-align: middle;
+  color: #191b1a;
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: .075em;
   line-height: 1;
 }
 
-.brand-symbol {
-  display: block;
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-  color: var(--mora-shell-text);
+.brand-symbol { width: 1.65rem; height: 1.65rem; }
+
+.stage-rail, .cue-ladder {
+  display: inline-flex;
+  gap: 2px;
+  padding: 4px;
+  background: #ebeeeb;
+  border-radius: 999px;
 }
 
-.brand-wordmark {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.09em;
-  color: var(--mora-shell-text);
-}
-
-.clip-badge {
+.stage-tab, .cue-tab {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1 1 auto;
-  max-width: fit-content;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-  color: var(--mora-shell-text);
-  transition: background 120ms ease, border-color 120ms ease;
+  justify-content: center;
+  gap: .5rem;
+  padding: .4rem 1.1rem;
+  min-height: 2.25rem;
+  color: var(--secondary);
+  font-size: .9375rem;
+  font-weight: 530;
+  border-radius: inherit;
+  white-space: nowrap;
 }
 
-.clip-badge:hover {
-  background: var(--mora-shell-active);
-  border-color: var(--mora-shell-border);
+.stage-tab svg { width: 1.15rem; height: 1.15rem; }
+.stage-label-sub { font-size: .8125rem; margin-left: .375rem; }
+.is-bilingual .stage-tab { padding-inline: .75rem; }
+.stage-tab:hover, .cue-tab:hover { color: var(--ink); }
+.stage-tab.is-active, .cue-tab.is-active {
+  background: var(--paper);
+  box-shadow: 0 1px 4px #182c2026, 0 0 0 1px #182c2006;
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.topbar-right, .speed-control, .seg-nav-group, .track-heading,
+.section-head, .section-head-actions {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+
+.topbar-right { justify-content: flex-end; }
+.locale-toggle, .cmd-trigger, .reading-control, .icon-mini, .speed-pill {
+  position: relative;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: .25rem;
+  min-height: 2.25rem;
+  min-width: 2.25rem;
+  padding: 0 .375rem;
+  font-size: .875rem;
+  color: var(--secondary);
+  border-radius: var(--radius);
+  white-space: nowrap;
+}
+
+.reading-control { font-size: 1.0625rem; font-weight: 550; color: var(--ink); }
+.reading-control select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.reading-control:focus-within { outline: 3px solid var(--accent); }
+.locale-opt.is-active { color: var(--accent); font-weight: 650; }
+.locale-toggle:hover, .icon-mini:hover, .cmd-trigger:hover, .reading-control:hover, .speed-pill:hover {
+  background: #162d2210;
+  color: var(--ink);
+}
+
+.waveform-strip, .stage-container {
+  width: min(var(--content-max), 100% - 2 * var(--gutter));
+  min-width: 0;
+  margin-inline: auto;
+}
+
+.waveform-strip { padding-block: 1.125rem .5rem; }
+.track-heading { justify-content: space-between; margin-bottom: .75rem; }
+.clip-badge {
+  display: flex;
+  align-items: center;
+  gap: .875rem;
+  min-width: 0;
+  border-radius: var(--radius-sm);
 }
 
 .clip-badge-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 1.4375rem;
+  font-weight: 630;
+  letter-spacing: -.028em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 240px;
 }
 
-.clip-badge-seg {
-  font-size: 11px;
-  color: var(--mora-shell-muted);
-  padding-left: 6px;
-  border-left: 1px solid var(--mora-shell-border);
-  flex-shrink: 0;
-}
-
-.stage-rail {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 28px;
-  padding: 2px;
-  background: var(--mora-shell-rail);
-  border: 1px solid var(--mora-shell-border);
-  border-radius: var(--radius);
-  flex-shrink: 0;
-}
-
-.stage-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
-  color: var(--mora-shell-muted);
-  white-space: nowrap;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.stage-rail.is-bilingual .stage-tab {
-  padding: 0 8px;
-  gap: 4px;
-}
-
-.stage-label {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-}
-
-.stage-label-sub {
-  font-family: var(--mora-font-mono);
-  font-size: 10.5px;
-  color: var(--mora-shell-dim);
-  letter-spacing: 0.01em;
-}
-
-.stage-tab.is-active .stage-label-sub {
-  color: var(--mora-shell-muted);
-}
-
-.stage-tab:hover {
-  color: var(--mora-shell-text);
-  background: rgba(255, 255, 255, 0.04);
-}
-
-.stage-tab.is-active {
-  background: var(--mora-shell-active);
-  color: #FFFFFF;
-  box-shadow: inset 0 -2px 0 var(--mora-accent-on-dark);
-}
-
-.stage-num {
-  font-size: 10px;
-  color: var(--mora-shell-dim);
-}
-
-.stage-tab.is-active .stage-num {
-  color: var(--mora-accent-on-dark);
-}
-
-.topbar-right {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  min-width: 0;
-  white-space: nowrap;
-}
-
-.speed-control {
-  display: inline-flex;
-  align-items: center;
-  height: 26px;
-  background: var(--mora-shell-chip);
-  border: 1px solid var(--mora-shell-border);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.speed-pill {
-  height: 100%;
-  padding: 0 7px;
-  font-size: 11px;
-  color: var(--mora-shell-text);
-}
-
-.speed-pill:hover {
-  color: var(--mora-accent-on-dark);
-}
-
-.locale-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  height: 26px;
-  padding: 0 7px;
-  background: var(--mora-shell-chip);
-  border: 1px solid var(--mora-shell-border);
-  border-radius: var(--radius-sm);
-  font-size: 11px;
-  line-height: 1;
-  flex-shrink: 0;
-  transition: border-color 120ms ease, background 120ms ease;
-}
-
-.locale-toggle:hover {
-  border-color: var(--mora-accent-on-dark-border);
-  background: var(--mora-shell-active);
-}
-
-.locale-opt {
-  color: var(--mora-shell-dim);
-  transition: color 120ms ease;
-}
-
-.locale-opt.is-active {
-  color: var(--mora-accent-on-dark);
-  font-weight: 600;
-}
-
-.locale-sep {
-  color: var(--mora-shell-border-strong);
-}
-
-.icon-mini {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 24px;
-  font-size: 12px;
-  color: var(--mora-shell-muted);
-  border-radius: 3px;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.icon-mini:hover {
-  background: var(--mora-shell-active);
-  color: var(--mora-shell-text);
-}
-
-.cmd-trigger {
-  display: inline-flex;
-  align-items: center;
-  height: 26px;
-  padding: 0 4px;
-  border-radius: var(--radius-sm);
-  transition: opacity 120ms ease;
-}
-
-.cmd-trigger:hover kbd {
-  border-color: var(--mora-accent-on-dark-border);
-  color: var(--mora-shell-text);
-}
-
-/* =========================================================================
-   56px Minimalist Waveform Strip
-   ========================================================================= */
-.waveform-strip {
-  height: var(--waveform-h);
-  background: var(--mora-shell-waveform);
-  border-bottom: 1px solid var(--mora-shell-border);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 16px;
-}
+.clip-badge:hover .clip-badge-title { color: var(--accent); }
+.clip-badge-seg { flex-shrink: 0; font-size: .9375rem; color: var(--secondary); }
+.seg-nav-group { gap: .125rem; flex-shrink: 0; }
+.seg-nav-group svg { width: 1.25rem; height: 1.25rem; }
 
 .waveform-inner {
-  width: 100%;
-  max-width: var(--content-max);
-  height: 100%;
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 1.25rem;
   align-items: center;
-  gap: 14px;
-}
-
-.waveform-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  padding: .8125rem 1.25rem;
+  background: var(--player);
+  border-radius: var(--radius-card);
 }
 
 .transport-btn {
-  height: 26px;
-  min-width: 56px;
-  padding: 0 9px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--mora-shell-border);
-  background: var(--mora-shell-topbar);
-  color: var(--mora-shell-text);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+  width: 2.875rem;
+  height: 2.875rem;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: white;
 }
 
-.transport-btn:hover {
-  border-color: var(--mora-shell-border-strong);
-  background: var(--mora-shell-active);
-}
+.transport-btn:hover { background: var(--accent-hover); }
+.transport-btn svg { width: 1.5rem; height: 1.5rem; }
+.transport-btn.is-playing .play-icon, .transport-btn:not(.is-playing) .pause-icon { display: none; }
+.waveform-canvas-wrap { height: 2.875rem; cursor: pointer; }
+#waveform-canvas { display: block; width: 100%; height: 100%; }
+.waveform-meta { font-size: .8125rem; white-space: nowrap; color: #344f43; }
+.speed-control { gap: 0; border-radius: 999px; background: #ffffffa8; }
+.speed-control .icon-mini { color: var(--accent); font-size: 1.125rem; }
+.speed-pill { color: var(--ink); font-weight: 550; }
 
-.transport-btn.is-playing {
-  border-color: var(--mora-accent-on-dark-border);
-  color: var(--mora-accent-on-dark);
-  background: var(--mora-accent-on-dark-soft);
-}
-
-.seg-nav-group {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--mora-shell-border);
-  border-radius: var(--radius-sm);
-  background: var(--mora-shell-topbar);
-}
-
-.seg-nav-group .icon-mini + .icon-mini {
-  border-left: 1px solid var(--mora-shell-border);
-}
-
-.waveform-canvas-wrap {
-  position: relative;
-  height: 44px;
-  width: 100%;
-  cursor: pointer;
-}
-
-#waveform-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.waveform-meta {
-  font-size: 11px;
-  color: var(--mora-shell-muted);
-  white-space: nowrap;
-  min-width: 112px;
-  text-align: right;
-}
-
-/* =========================================================================
-   Primary Stage Viewport
-   ========================================================================= */
 .stage-viewport {
-  overflow-y: auto;
-  padding: 24px 20px 30px;
-  background: var(--mora-shell-canvas);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
+  overflow: auto;
+  scroll-padding-block: 1.5rem;
+  padding-block: 1rem 2.5rem;
 }
 
 .stage-container {
-  width: 100%;
-  max-width: var(--content-max);
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 1.25rem;
+  overflow-wrap: anywhere;
 }
 
-/* Stage 2 primary card itself is a Warm Bone Deck */
-.stage-container.stage-blind {
-  margin: auto 0;
-  background: var(--mora-deck-surface);
-  border: 1px solid var(--mora-deck-border);
-  border-radius: var(--radius-card);
-  padding: 22px 24px;
-  color: var(--mora-deck-text);
-  gap: 18px;
-}
-
-/* =========================================================================
-   Reusable Controls — Context-Aware (Dark Shell vs Warm Bone Deck)
-   ========================================================================= */
-.section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.section-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-/* Default on dark shell (#121316) */
+.section-head { justify-content: space-between; }
+.section-head, .section-head-actions { flex-wrap: wrap; }
 .section-title {
   margin: 0;
-  font-size: 11px;
-  font-family: var(--mora-font-mono);
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--mora-shell-muted);
+  font-size: 1.125rem;
+  line-height: 1.35;
+  font-weight: 630;
+  letter-spacing: -.015em;
 }
 
-.muted-note {
-  font-size: 12px;
-  color: var(--mora-shell-muted);
-}
+.muted-note { font-size: .875rem; color: var(--secondary); }
 
-/* Secondary button on dark shell (Stage 1 top bar, Stage 4 toolbar) */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 5px;
-  border: 1px solid var(--mora-shell-border);
-  background: var(--mora-shell-topbar);
-  color: var(--mora-shell-text);
-  font-size: 12px;
-  font-weight: 500;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  gap: .375rem;
+  min-height: 2.375rem;
+  padding: .375rem 1rem;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--accent);
+  font-size: .9375rem;
+  font-weight: 550;
 }
 
-.btn:hover:not(:disabled) {
-  background: var(--mora-shell-active);
-  border-color: var(--mora-shell-border-strong);
-}
+.btn:hover:not(:disabled), .btn.is-active { background: var(--accent-soft); }
+.btn:disabled { opacity: .52; cursor: not-allowed; }
+.btn-ghost { background: transparent; }
+.btn.btn-primary { color: white; background: var(--accent); }
+.btn.btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 
-.btn.is-active {
-  border-color: var(--mora-accent-on-dark-border);
-  background: var(--mora-shell-active);
-  color: var(--mora-accent-on-dark);
-}
-
-.btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.btn-ghost {
-  background: transparent;
-  border-color: transparent;
-  color: var(--mora-shell-muted);
-}
-
-.btn-ghost:hover:not(:disabled) {
-  background: var(--mora-shell-topbar);
-  border-color: var(--mora-shell-border);
-  color: var(--mora-shell-text);
-}
-
-/* Warm Bone Deck surface scoping (:where keeps specificity clean for variants below) */
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) {
-  color: var(--mora-deck-text);
-  color-scheme: light;
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .section-title {
-  color: var(--mora-deck-muted);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .muted-note {
-  color: var(--mora-deck-muted);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) kbd {
-  background: var(--mora-deck-input);
-  border-color: var(--mora-deck-border-strong);
-  color: var(--mora-deck-muted);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .btn {
-  background: var(--mora-deck-input);
-  border-color: var(--mora-deck-border-strong);
-  color: var(--mora-deck-text);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .btn:hover:not(:disabled) {
-  background: #FFFFFF;
-  border-color: var(--mora-accent-border);
-  color: var(--mora-deck-text);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .btn.is-active {
-  background: var(--mora-accent-soft);
-  border-color: var(--mora-accent-border);
-  color: var(--mora-accent);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .btn.btn-ghost {
-  background: transparent;
-  border-color: transparent;
-  color: var(--mora-deck-muted);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .btn.btn-ghost:hover:not(:disabled) {
-  background: var(--mora-deck-input);
-  border-color: var(--mora-deck-border);
-  color: var(--mora-deck-text);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .icon-mini {
-  color: var(--mora-deck-muted);
-}
-
-:where(.panel, .clip-list, .stage-blind, .deep-context-card, .cue-stage-box, .recite-capture-panel) .icon-mini:hover {
-  background: var(--mora-deck-input);
-  color: var(--mora-deck-text);
-}
-
-/* 10% Mineral Cobalt Primary CTA — identical crisp solid treatment everywhere */
-.btn.btn-primary {
-  background: var(--mora-accent);
-  border-color: var(--mora-accent);
-  color: var(--mora-on-accent);
-  font-weight: 600;
-}
-
-.btn.btn-primary:hover:not(:disabled) {
-  background: var(--mora-accent-hover);
-  border-color: var(--mora-accent-hover);
-  color: var(--mora-on-accent);
-}
-
-/* Active recording danger state (WCAG AA on Warm Bone Deck) */
 .btn.btn-danger-active {
   background: var(--mora-diff-miss-bg);
   border-color: var(--mora-diff-miss-bd);
@@ -724,33 +366,39 @@ kbd {
   color: var(--mora-diff-miss-fg);
 }
 
-/* Pills (calibrated for Warm Bone Deck surfaces + 4-Tier WCAG AA Diff semantics) */
+/* Pills */
 .pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
+  min-height: 1.625rem;
   padding: 0 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--mora-deck-border);
-  background: var(--mora-deck-input);
-  font-family: var(--mora-font-mono);
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  font-family: var(--mora-font-sans);
+  font-size: .875rem;
+  color: var(--secondary);
   white-space: nowrap;
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
+button.pill {
+  min-height: 2.125rem;
+  padding: .25rem .75rem;
+  font-weight: 520;
+}
+
 button.pill:hover:not(:disabled) {
-  border-color: var(--mora-deck-border-strong);
+  border-color: var(--control-line);
   background: #FFFFFF;
-  color: var(--mora-deck-text);
+  color: var(--ink);
 }
 
 .pill.is-accent {
-  border-color: var(--mora-accent-border);
-  background: var(--mora-accent-soft);
-  color: var(--mora-accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -783,44 +431,47 @@ button.pill:hover:not(:disabled) {
 }
 
 /* =========================================================================
-   Stage 1: Select Clip (Warm Bone Cards on Obsidian Canvas)
+   Stage 1: Select Clip
    ========================================================================= */
 .clip-list {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--mora-deck-border);
+  border: 1px solid var(--line);
   border-radius: var(--radius-card);
-  background: var(--mora-deck-surface);
+  background: var(--paper);
   overflow: hidden;
+  box-shadow: var(--shadow);
 }
 
 .clip-list .palette-empty {
-  color: var(--mora-deck-muted);
+  color: var(--secondary);
 }
 
 .clip-row {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 16px;
-  padding: 12px 14px;
+  padding: 1rem 1.25rem;
   text-align: left;
-  border-bottom: 1px solid var(--mora-deck-border);
-  color: var(--mora-deck-text);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
   transition: background 100ms ease;
 }
+
+.clip-row:focus-visible, .seg-preview-item:focus-visible { outline-offset: -3px; }
 
 .clip-row:last-child {
   border-bottom: none;
 }
 
 .clip-row:hover {
-  background: var(--mora-deck-hover);
+  background: var(--hover);
 }
 
 .clip-row.is-selected {
-  background: var(--mora-deck-input);
-  box-shadow: inset 3px 0 0 var(--mora-accent);
+  background: var(--player);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .clip-row-main {
@@ -831,42 +482,43 @@ button.pill:hover:not(:disabled) {
 }
 
 .clip-row-title {
-  font-size: 14px;
+  font-size: max(1.125rem, var(--reading));
   font-weight: 600;
-  color: var(--mora-deck-text);
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .clip-row-source {
-  font-size: 12px;
-  color: var(--mora-deck-muted);
+  font-size: .9375rem;
+  color: var(--secondary);
 }
 
 .clip-row-stats {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  font-size: .875rem;
+  color: var(--secondary);
 }
 
 .clip-kind-tag {
   padding: 1px 6px;
-  border: 1px solid var(--mora-deck-border-strong);
+  border: 1px solid var(--control-line);
   border-radius: 3px;
-  background: var(--mora-deck-input);
-  font-size: 10px;
+  background: var(--paper);
+  font-size: .8125rem;
   text-transform: uppercase;
-  color: var(--mora-deck-muted);
+  color: var(--secondary);
 }
 
 .stage1-detail {
   display: grid;
-  grid-template-columns: 1fr 308px;
+  grid-template-columns: minmax(0, 1.55fr) minmax(20rem, 1fr);
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
 }
 
 @media (max-width: 720px) {
@@ -876,14 +528,16 @@ button.pill:hover:not(:disabled) {
 }
 
 .panel {
-  border: 1px solid var(--mora-deck-border);
+  border: 1px solid var(--line);
   border-radius: var(--radius-card);
-  background: var(--mora-deck-surface);
-  color: var(--mora-deck-text);
-  padding: 16px;
+  background: var(--paper);
+  color: var(--ink);
+  padding: 1.25rem;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  box-shadow: var(--shadow);
 }
 
 .seg-preview-list {
@@ -891,49 +545,51 @@ button.pill:hover:not(:disabled) {
   flex-direction: column;
   max-height: 260px;
   overflow-y: auto;
-  border: 1px solid var(--mora-deck-border);
+  border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
+  background: var(--paper);
 }
 
 .seg-preview-item {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   padding: 7px 10px;
-  border-bottom: 1px solid var(--mora-deck-border);
-  font-size: 12px;
-  color: var(--mora-deck-muted);
+  border-bottom: 1px solid var(--line);
+  font-size: .9375rem;
+  color: var(--secondary);
   text-align: left;
   transition: background 100ms ease, color 100ms ease;
+  min-height: 2.875rem;
 }
 
 .seg-preview-item:last-child {
   border-bottom: none;
 }
 
-.seg-preview-item:hover {
-  background: var(--mora-deck-surface);
-  color: var(--mora-deck-text);
+.seg-preview-item.in-slice {
+  background: var(--canvas);
+  color: var(--ink);
 }
 
-.seg-preview-item.in-slice {
-  background: rgba(43, 110, 140, 0.09);
-  color: var(--mora-deck-text);
+.seg-preview-item:hover:not(.is-active) {
+  background: var(--hover);
+  color: var(--ink);
 }
 
 .seg-preview-item.in-slice .seg-preview-snippet,
 .seg-preview-item:hover .seg-preview-snippet {
-  color: var(--mora-deck-text);
+  color: var(--ink);
 }
 
 .seg-preview-item.is-active {
-  box-shadow: inset 3px 0 0 var(--mora-accent);
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: var(--player);
 }
 
 .seg-preview-id {
-  color: var(--mora-accent);
+  color: var(--accent);
   font-weight: 600;
   flex-shrink: 0;
 }
@@ -944,7 +600,7 @@ button.pill:hover:not(:disabled) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--mora-deck-muted);
+  color: var(--secondary);
 }
 
 .slice-form {
@@ -963,33 +619,34 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 11px;
-  font-family: var(--mora-font-mono);
-  color: var(--mora-deck-muted);
+  font-size: .875rem;
+  min-width: 0;
+  color: var(--secondary);
 }
 
 .field-input,
 .field-select {
-  height: 30px;
+  min-height: 2.375rem;
   padding: 0 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--mora-deck-border);
-  background: var(--mora-deck-input);
-  color: var(--mora-deck-text);
-  font-size: 12px;
+  border: 1px solid var(--control-line);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: .9375rem;
   outline: none;
   color-scheme: light;
   transition: border-color 120ms ease, box-shadow 120ms ease;
+  width: 100%;
 }
 
 .field-input::placeholder {
-  color: var(--mora-deck-placeholder);
+  color: var(--secondary);
 }
 
 .field-input:focus,
 .field-select:focus {
-  border-color: var(--mora-accent);
-  box-shadow: 0 0 0 2px rgba(43, 110, 140, 0.14);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .stage1-actions {
@@ -1001,7 +658,7 @@ button.pill:hover:not(:disabled) {
 
 /* Stage 1: Collapsible YouTube Clip Import Panel */
 .import-panel {
-  border-color: var(--mora-deck-border-strong);
+  border-color: var(--control-line);
   gap: 12px;
   min-width: 0;
 }
@@ -1024,7 +681,7 @@ button.pill:hover:not(:disabled) {
 .import-close-btn {
   width: 24px;
   height: 24px;
-  font-size: 14px;
+  font-size: 1.125rem;
   line-height: 1;
 }
 
@@ -1046,7 +703,7 @@ button.pill:hover:not(:disabled) {
   background: var(--mora-diff-miss-bg);
   border: 1px solid var(--mora-diff-miss-bd);
   color: var(--mora-diff-miss-fg);
-  font-size: 12px;
+  font-size: .9375rem;
   line-height: 1.45;
   word-break: break-word;
 }
@@ -1056,7 +713,7 @@ button.pill:hover:not(:disabled) {
   flex-direction: column;
   gap: 12px;
   padding-top: 10px;
-  border-top: 1px solid var(--mora-deck-border);
+  border-top: 1px solid var(--line);
   min-width: 0;
 }
 
@@ -1071,9 +728,9 @@ button.pill:hover:not(:disabled) {
 .import-video-title {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--reading);
   font-weight: 600;
-  color: var(--mora-deck-text);
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1083,8 +740,8 @@ button.pill:hover:not(:disabled) {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  font-size: .875rem;
+  color: var(--secondary);
   flex-shrink: 0;
   max-width: 45%;
   min-width: 0;
@@ -1108,8 +765,8 @@ button.pill:hover:not(:disabled) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  font-size: .875rem;
+  color: var(--secondary);
   min-width: 0;
 }
 
@@ -1126,9 +783,9 @@ button.pill:hover:not(:disabled) {
   max-height: 152px;
   overflow-y: auto;
   padding: 6px;
-  border: 1px solid var(--mora-deck-border);
+  border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
+  background: var(--paper);
 }
 
 @media (max-width: 720px) {
@@ -1147,29 +804,29 @@ button.pill:hover:not(:disabled) {
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--mora-deck-muted);
-  font-size: 12px;
+  color: var(--secondary);
+  font-size: .9375rem;
   text-align: left;
   transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
 }
 
 .import-chapter-btn:hover {
-  background: var(--mora-deck-surface);
-  border-color: var(--mora-deck-border);
-  color: var(--mora-deck-text);
+  background: var(--paper);
+  border-color: var(--line);
+  color: var(--ink);
 }
 
 .import-chapter-btn.is-active {
-  background: var(--mora-accent-soft);
-  border-color: var(--mora-accent-border);
-  color: var(--mora-deck-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--ink);
 }
 
 .import-chapter-time {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: .875rem;
   font-weight: 600;
-  color: var(--mora-accent);
+  color: var(--accent);
 }
 
 .import-chapter-title {
@@ -1182,8 +839,8 @@ button.pill:hover:not(:disabled) {
 
 .import-chapter-dur {
   flex-shrink: 0;
-  font-size: 10.5px;
-  color: var(--mora-deck-muted);
+  font-size: .8125rem;
+  color: var(--secondary);
 }
 
 .import-meta-form {
@@ -1216,7 +873,7 @@ button.pill:hover:not(:disabled) {
 .import-duration-pill-wrap {
   display: flex;
   align-items: center;
-  height: 30px;
+  min-height: 2.375rem;
   min-width: 0;
 }
 
@@ -1245,8 +902,8 @@ button.pill:hover:not(:disabled) {
   gap: 6px;
   padding: 10px 12px;
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-accent-border);
+  background: var(--paper);
+  border: 1px solid var(--accent-border);
 }
 
 .import-progress-head {
@@ -1254,34 +911,52 @@ button.pill:hover:not(:disabled) {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  font-size: 11px;
+  font-size: .875rem;
   font-weight: 500;
-  color: var(--mora-accent);
+  color: var(--accent);
 }
 
 .import-progress-track {
   height: 3px;
   width: 100%;
-  background: var(--mora-deck-border);
+  background: var(--line);
   border-radius: 2px;
   overflow: hidden;
 }
 
 .import-progress-fill {
   height: 100%;
-  background: var(--mora-accent);
+  background: var(--accent);
   width: 0%;
   transition: width 180ms ease;
 }
 
 /* =========================================================================
-   Stage 2: Blind Dictation (Warm Bone Paper Deck on Obsidian Canvas)
+   Stage 2: Blind Dictation
    ========================================================================= */
+.stage-blind {
+  padding-top: clamp(.5rem, 3vh, 2.5rem);
+  gap: .875rem;
+}
+
+#spoiler-status-badge {
+  background: none;
+  padding: 0;
+  border: 0;
+  font-size: 1.25rem;
+  font-weight: 620;
+  color: var(--ink);
+}
+
+#spoiler-status-badge.is-accent { color: var(--accent); }
+#spoiler-status-badge.is-amber { color: var(--mora-diff-morph-fg); }
+
 .blind-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
 }
 
 .blind-status-group {
@@ -1294,35 +969,27 @@ button.pill:hover:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
+.spoiler-zone:not(:has(> :not(:empty))) { display: none; }
+
 .spoiler-zone {
-  min-height: 44px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 8px;
+  display: grid;
+  gap: .5rem;
 }
 
 .blind-empty-marker {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 11px 14px;
-  background: var(--mora-deck-input);
-  border: 1px dashed var(--mora-deck-border-strong);
-  border-radius: var(--radius);
-  font-size: 12px;
-  color: var(--mora-deck-muted);
-  user-select: none;
+  font-size: .875rem;
+  color: var(--secondary);
 }
 
 .spoiler-peek-strip {
   padding: 12px 14px;
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
-  border-left: 3px solid var(--mora-accent);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1336,8 +1003,10 @@ button.pill:hover:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  flex-wrap: wrap;
+  gap: .375rem;
+  font-size: .875rem;
+  color: var(--secondary);
 }
 
 .peek-pips {
@@ -1348,23 +1017,26 @@ button.pill:hover:not(:disabled) {
 .peek-pip {
   padding: 0 5px;
   border-radius: 3px;
-  border: 1px solid var(--mora-deck-border);
-  color: var(--mora-deck-muted);
-  font-size: 10px;
+  border: 1px solid var(--line);
+  color: var(--secondary);
+  font-size: .8125rem;
 }
 
 .peek-pip.is-active {
-  border-color: var(--mora-accent-border);
-  background: var(--mora-accent-soft);
-  color: var(--mora-accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-weight: 600;
 }
 
-.peek-text {
+.peek-text, .cloze-scaffold {
   font-family: var(--mora-font-mono);
-  font-size: 15px;
+  font-size: calc(var(--typing) - .1875rem);
+}
+
+.peek-text {
   line-height: 1.6;
-  color: var(--mora-deck-text);
+  color: var(--ink);
   letter-spacing: 0.02em;
   word-break: break-word;
 }
@@ -1372,12 +1044,12 @@ button.pill:hover:not(:disabled) {
 .spoiler-unlocked-box {
   padding: 12px 14px;
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
+  background: var(--paper);
   border: 1px solid var(--mora-diff-morph-bd);
   border-left: 3px solid var(--mora-diff-morph-fg);
-  font-size: 16px;
+  font-size: var(--typing);
   line-height: 1.6;
-  color: var(--mora-deck-text);
+  color: var(--ink);
 }
 
 .spoiler-unlocked-box:empty {
@@ -1387,12 +1059,10 @@ button.pill:hover:not(:disabled) {
 .cloze-scaffold {
   padding: 10px 14px;
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
-  font-family: var(--mora-font-mono);
-  font-size: 13px;
+  background: var(--paper);
+  border: 1px solid var(--line);
   line-height: 1.65;
-  color: var(--mora-deck-muted);
+  color: var(--secondary);
   letter-spacing: 0.03em;
 }
 
@@ -1403,19 +1073,20 @@ button.pill:hover:not(:disabled) {
 .dictation-editor-wrap {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 1rem;
 }
 
 #dictation-input {
   width: 100%;
-  min-height: 76px;
-  padding: 14px 16px;
-  background: var(--mora-deck-input);
-  border: 1.5px solid var(--mora-deck-border);
-  border-radius: var(--radius);
-  color: var(--mora-deck-text);
+  field-sizing: content;
+  min-height: clamp(8rem, 20vh, 17rem);
+  padding: 1.25rem 1.5rem;
+  background: var(--paper);
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-card);
+  color: var(--ink);
   font-family: var(--mora-font-sans);
-  font-size: 18px;
+  font-size: var(--typing);
   line-height: 1.55;
   resize: none;
   outline: none;
@@ -1423,12 +1094,12 @@ button.pill:hover:not(:disabled) {
 }
 
 #dictation-input::placeholder {
-  color: var(--mora-deck-placeholder);
+  color: var(--secondary);
 }
 
 #dictation-input:focus {
-  border-color: var(--mora-accent);
-  box-shadow: 0 0 0 2px rgba(43, 110, 140, 0.14);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px #12634d26;
 }
 
 .dictation-bar {
@@ -1436,8 +1107,14 @@ button.pill:hover:not(:disabled) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  font-size: .875rem;
+  color: var(--secondary);
+  flex-wrap: wrap;
+}
+
+.dictation-bar .btn-primary {
+  padding: .625rem 1.5rem;
+  font-size: 1rem;
 }
 
 .dictation-bar-hints {
@@ -1451,17 +1128,18 @@ button.pill:hover:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-left: auto;
 }
 
-/* 4-Tier Semantic Diff Output (WCAG AA Bone-Calibrated) */
+/* 4-Tier Semantic Diff Output */
 .diff-output {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 14px 16px;
-  border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
+  padding: 1rem 1.5rem;
+  border-radius: var(--radius-card);
+  background: var(--paper);
+  border: 1px solid var(--line);
 }
 
 .diff-output:empty {
@@ -1480,8 +1158,8 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px 5px;
-  font-size: 15px;
+  gap: .2em .28em;
+  font-size: calc(var(--reading) + .125rem);
   line-height: 1.7;
 }
 
@@ -1489,39 +1167,45 @@ button.pill:hover:not(:disabled) {
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 1px .28em;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   font-weight: 500;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .diff-tok.tier-green {
-  background: var(--mora-diff-pass-bg);
+  padding-inline: 0;
+  border: none;
   color: var(--mora-diff-pass-fg);
-  border-color: var(--mora-diff-pass-bd);
 }
 
 .diff-tok.tier-amber {
   background: var(--mora-diff-morph-bg);
   color: var(--mora-diff-morph-fg);
   border-color: var(--mora-diff-morph-bd);
+  text-decoration: underline double;
+  text-underline-offset: .2em;
 }
 
 .diff-tok.tier-orange {
   background: var(--mora-diff-weak-bg);
   color: var(--mora-diff-weak-fg);
   border-color: var(--mora-diff-weak-bd);
+  border-bottom: 2px dotted;
 }
 
 .diff-tok.tier-red {
   background: var(--mora-diff-miss-bg);
   color: var(--mora-diff-miss-fg);
   border-color: var(--mora-diff-miss-bd);
+  text-decoration: underline wavy;
+  text-underline-offset: .2em;
 }
 
 .diff-strike {
   text-decoration: line-through;
-  opacity: 0.7;
   font-size: 0.9em;
 }
 
@@ -1530,17 +1214,18 @@ button.pill:hover:not(:disabled) {
   flex-wrap: wrap;
   gap: 6px;
   padding-top: 10px;
-  border-top: 1px solid var(--mora-deck-border);
+  border-top: 1px solid var(--line);
 }
 
 .diff-issue-chip {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
   gap: 6px;
   padding: 2px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
-  font-size: 12px;
+  font-size: .9375rem;
   font-family: var(--mora-font-mono);
   font-weight: 500;
 }
@@ -1564,8 +1249,8 @@ button.pill:hover:not(:disabled) {
 }
 
 .diff-issue-tag {
-  font-size: 10px;
-  opacity: 0.85;
+  flex: none;
+  font-size: .8125rem;
   text-transform: uppercase;
 }
 
@@ -1576,35 +1261,40 @@ button.pill:hover:not(:disabled) {
 }
 
 /* =========================================================================
-   Stage 3: Deep Understanding (Warm Bone Study Cards)
+   Stage 3: Deep Understanding
    ========================================================================= */
 .deep-context-card {
-  border: 1px solid var(--mora-deck-border);
-  border-radius: var(--radius-card);
-  background: var(--mora-deck-surface);
-  color: var(--mora-deck-text);
-  padding: 18px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  gap: .625rem;
+  padding-bottom: 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.deep-context-card .section-title {
+  font-size: .875rem;
+  font-weight: 500;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .context-neighbor {
-  font-size: 13px;
-  color: var(--mora-deck-muted);
+  font-size: calc(var(--reading) + .0625rem);
+  color: var(--secondary);
   line-height: 1.5;
 }
 
 .deep-active-text {
-  font-size: 19px;
-  line-height: 1.65;
-  color: var(--mora-deck-text);
-  font-weight: 450;
+  font-size: var(--sentence);
+  letter-spacing: -.018em;
+  line-height: 1.48;
+  font-weight: 500;
+  max-width: 55ch;
+  text-wrap: balance;
 }
 
 .weak-inline {
-  padding: 1px 4px;
-  border-radius: 3px;
+  padding: 0 .08em;
+  border-radius: 5px;
   background: var(--mora-diff-weak-bg);
   color: var(--mora-diff-weak-fg);
   border-bottom: 1.5px solid var(--mora-diff-weak-bd);
@@ -1613,15 +1303,18 @@ button.pill:hover:not(:disabled) {
 
 .deep-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 4%;
 }
 
-@media (max-width: 720px) {
-  .deep-grid {
-    grid-template-columns: 1fr;
-  }
+.deep-grid .panel {
+  border: 0;
+  padding: 0;
+  background: none;
+  box-shadow: none;
 }
+
+.deep-grid .panel > .section-title { line-height: 1.625rem; }
 
 .chip-list {
   display: flex;
@@ -1629,73 +1322,73 @@ button.pill:hover:not(:disabled) {
   gap: 6px;
 }
 
-[data-testid="coach-weak-forms"] {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 6px;
-}
+.deep-grid .chip-list { gap: 0; }
 
 .weak-form-item {
-  padding: 7px 10px;
-  border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
-  border-left: 3px solid var(--mora-diff-weak-fg);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: minmax(7.5rem, 25%) 1fr;
+  align-items: baseline;
+  gap: .875rem;
+  padding: .5rem 0;
+  border-top: 1px solid var(--line);
 }
 
 .weak-form-head {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .weak-form-phrase {
-  font-family: var(--mora-font-mono);
-  font-size: 12px;
-  color: var(--mora-diff-weak-fg);
+  font-size: calc(var(--reading) + .0625rem);
   font-weight: 600;
 }
 
 .weak-form-ipa {
-  font-family: var(--mora-font-mono);
-  font-size: 11px;
-  color: var(--mora-accent);
-  font-weight: 500;
+  font-size: .875rem;
+  color: var(--secondary);
 }
 
 .weak-form-note {
-  font-size: 12.5px;
-  color: var(--mora-deck-muted);
+  font-size: var(--reading);
+  color: var(--secondary);
   line-height: 1.5;
+  text-wrap: pretty;
 }
 
 .coach-note-list {
+  list-style: none;
   margin: 0;
-  padding-left: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  color: var(--mora-deck-muted);
-  font-size: 13px;
-  line-height: 1.55;
+  padding: 0;
+  display: grid;
+  gap: .875rem;
+  color: var(--secondary);
+  font-size: var(--reading);
+  line-height: 1.7;
+  text-wrap: pretty;
 }
 
+.coach-note-list:first-child {
+  border-top: 1px solid var(--line);
+  padding-top: .5rem;
+}
+
+.coach-summary + .coach-note-list { margin-top: .875rem; }
+
 .coach-summary {
-  font-size: 13px;
-  color: var(--mora-deck-text);
+  font-size: var(--reading);
+  color: var(--ink);
   line-height: 1.6;
   padding: 9px 11px;
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
+  background: var(--paper);
+  border: 1px solid var(--line);
   border-radius: var(--radius);
 }
 
 .blindspot-form {
   display: grid;
-  grid-template-columns: 168px 160px 1fr auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr) auto;
   gap: 8px;
   align-items: center;
 }
@@ -1719,8 +1412,8 @@ button.pill:hover:not(:disabled) {
   gap: 10px;
   padding: 9px 11px;
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
+  background: var(--paper);
+  border: 1px solid var(--line);
 }
 
 .blindspot-body {
@@ -1731,20 +1424,20 @@ button.pill:hover:not(:disabled) {
 }
 
 .blindspot-phrase {
-  font-size: 13px;
+  font-size: var(--reading);
   font-weight: 600;
-  color: var(--mora-deck-text);
+  color: var(--ink);
 }
 
 .blindspot-note {
-  font-size: 12.5px;
-  color: var(--mora-deck-muted);
+  font-size: var(--reading);
+  color: var(--secondary);
   line-height: 1.5;
 }
 
 .blindspot-del {
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  font-size: .875rem;
+  color: var(--secondary);
   padding: 2px 6px;
   border-radius: 3px;
   transition: background 120ms ease, color 120ms ease;
@@ -1758,20 +1451,22 @@ button.pill:hover:not(:disabled) {
 .markdown-drawer {
   padding: 12px 14px;
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
+  background: var(--paper);
+  border: 1px solid var(--line);
   font-family: var(--mora-font-mono);
-  font-size: 12px;
+  font-size: .9375rem;
   line-height: 1.6;
-  color: var(--mora-deck-muted);
+  color: var(--secondary);
   white-space: pre-wrap;
   max-height: 220px;
   overflow-y: auto;
 }
 
 /* =========================================================================
-   Stage 4: Extreme Recitation (Dark Shell Toolbar + Warm Bone Cards)
+   Stage 4: Extreme Recitation
    ========================================================================= */
+.stage-recite { gap: .875rem; }
+
 .recite-toolbar {
   display: flex;
   align-items: center;
@@ -1780,66 +1475,39 @@ button.pill:hover:not(:disabled) {
   gap: 10px;
 }
 
-.cue-ladder {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  background: var(--mora-shell-topbar);
-  border: 1px solid var(--mora-shell-border);
-  border-radius: var(--radius);
-}
-
-.cue-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
-  color: var(--mora-shell-muted);
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.cue-tab:hover {
-  color: var(--mora-shell-text);
-}
-
-.cue-tab.is-active {
-  background: var(--mora-shell-active);
-  color: var(--mora-accent-on-dark);
-}
-
 .cue-stage-box {
   min-height: 104px;
-  padding: 20px 22px;
+  padding: 1rem 1.375rem;
   border-radius: var(--radius-card);
-  background: var(--mora-deck-surface);
-  border: 1px solid var(--mora-deck-border);
-  color: var(--mora-deck-text);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  color: var(--ink);
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 10px;
+  box-shadow: var(--shadow);
 }
 
 .cue-text {
-  font-size: 19px;
-  line-height: 1.65;
-  color: var(--mora-deck-text);
+  font-size: var(--sentence);
+  line-height: 1.5;
+  color: var(--ink);
+  text-wrap: balance;
+  letter-spacing: -.018em;
+  font-weight: 500;
 }
 
 .cue-text.is-mono {
   font-family: var(--mora-font-mono);
-  font-size: 16px;
+  font-size: var(--typing);
   letter-spacing: 0.02em;
 }
 
 .cue-text.is-blind {
   font-family: var(--mora-font-mono);
-  font-size: 14px;
-  color: var(--mora-deck-muted);
+  font-size: 1.125rem;
+  color: var(--secondary);
   text-align: center;
 }
 
@@ -1847,40 +1515,39 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 14px;
-  border-radius: var(--radius);
-  background: var(--mora-shell-topbar);
-  border: 1px solid var(--mora-accent-on-dark-border);
+  padding-inline: .25rem;
 }
 
 .chorusing-bar-head {
   display: flex;
+  flex-wrap: wrap;
+  gap: .25rem .75rem;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
-  color: var(--mora-accent-on-dark);
+  font-size: .875rem;
+  color: var(--accent);
 }
 
 .chorusing-track {
   height: 3px;
   width: 100%;
-  background: var(--mora-shell-active);
+  background: var(--line);
   border-radius: 2px;
   overflow: hidden;
 }
 
 .chorusing-fill {
   height: 100%;
-  background: var(--mora-accent-on-dark);
+  background: var(--accent);
   width: 0%;
   transition: width 60ms linear;
 }
 
 .recite-capture-panel {
-  border: 1px solid var(--mora-deck-border);
+  border: 1px solid var(--line);
   border-radius: var(--radius-card);
-  background: var(--mora-deck-surface);
-  color: var(--mora-deck-text);
+  background: var(--paper);
+  color: var(--ink);
   padding: 16px 18px;
   display: flex;
   flex-direction: column;
@@ -1899,6 +1566,7 @@ button.pill:hover:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .envelope-grid {
@@ -1909,23 +1577,23 @@ button.pill:hover:not(:disabled) {
 
 .envelope-row {
   display: grid;
-  grid-template-columns: 64px 1fr;
+  grid-template-columns: 6rem minmax(0, 1fr);
   align-items: center;
   gap: 10px;
 }
 
 .envelope-label {
-  font-size: 11px;
-  color: var(--mora-deck-muted);
+  font-size: .875rem;
+  color: var(--secondary);
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
 
 .envelope-canvas-box {
-  height: 40px;
+  height: 3.25rem;
   border-radius: var(--radius);
-  background: var(--mora-deck-input);
-  border: 1px solid var(--mora-deck-border);
+  background: var(--canvas);
+  border: 1px solid var(--line);
   overflow: hidden;
 }
 
@@ -1940,7 +1608,7 @@ button.pill:hover:not(:disabled) {
   flex-direction: column;
   gap: 10px;
   padding-top: 12px;
-  border-top: 1px solid var(--mora-deck-border);
+  border-top: 1px solid var(--line);
 }
 
 .fluency-head {
@@ -1955,12 +1623,12 @@ button.pill:hover:not(:disabled) {
   display: flex;
   flex-wrap: wrap;
   gap: 14px;
-  font-size: 12px;
-  color: var(--mora-deck-muted);
+  font-size: .9375rem;
+  color: var(--secondary);
 }
 
 .fluency-metric strong {
-  color: var(--mora-deck-text);
+  color: var(--ink);
   font-weight: 600;
 }
 
@@ -1970,33 +1638,39 @@ button.pill:hover:not(:disabled) {
   gap: 6px;
 }
 
+.fluency-flags .pill, .accepted-notes .pill, .fluency-head .pill {
+  max-width: 100%;
+  white-space: normal;
+  border-radius: var(--radius);
+}
+
 /* =========================================================================
-   28px Footer Telemetry Bar (Obsidian Dark Shell)
+   Footer Telemetry Bar
    ========================================================================= */
 .telemetry-bar {
-  height: var(--footer-h);
-  padding: 0 14px;
-  background: var(--mora-shell-topbar);
-  border-top: 1px solid var(--mora-shell-border);
+  min-height: 2.5rem;
+  padding: 0 var(--gutter);
+  background: var(--paper);
+  border-top: 1px solid var(--line);
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(8rem, 1fr) minmax(0, max-content);
   align-items: center;
   gap: 12px;
-  font-size: 11px;
-  color: var(--mora-shell-dim);
+  font-size: .875rem;
+  color: var(--secondary);
   user-select: none;
   white-space: nowrap;
   overflow: hidden;
 }
 
 .telemetry-left {
-  color: var(--mora-shell-muted);
+  color: var(--secondary);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .telemetry-status {
-  color: var(--mora-accent-on-dark);
+  color: var(--accent);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2005,11 +1679,11 @@ button.pill:hover:not(:disabled) {
 }
 
 .telemetry-status.is-error {
-  color: var(--mora-shell-error);
+  color: var(--mora-diff-miss-fg);
 }
 
 .telemetry-status.is-ok {
-  color: var(--mora-shell-ok);
+  color: var(--accent);
 }
 
 .telemetry-hints {
@@ -2028,17 +1702,18 @@ button.pill:hover:not(:disabled) {
 }
 
 /* =========================================================================
-   Command Palette (Ctrl+K — Obsidian Dark Shell)
+   Command Palette
    ========================================================================= */
 .palette-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(8, 9, 12, 0.72);
+  background: rgba(24, 35, 30, 0.26);
   display: flex;
   align-items: flex-start;
   justify-content: center;
   padding-top: 12vh;
   z-index: 100;
+  backdrop-filter: blur(8px);
 }
 
 .palette-backdrop[hidden] {
@@ -2046,13 +1721,13 @@ button.pill:hover:not(:disabled) {
 }
 
 .palette-dialog {
-  width: min(560px, calc(100vw - 32px));
-  background: var(--mora-shell-topbar);
-  border: 1px solid var(--mora-shell-border-strong);
+  width: min(40rem, calc(100vw - 32px));
+  background: var(--paper);
+  border: 1px solid var(--control-line);
   border-radius: var(--radius-card);
-  color: var(--mora-shell-text);
+  color: var(--ink);
   overflow: hidden;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 18px 54px #182c2033;
 }
 
 .palette-header {
@@ -2060,12 +1735,12 @@ button.pill:hover:not(:disabled) {
   align-items: center;
   gap: 8px;
   padding: 10px 12px;
-  border-bottom: 1px solid var(--mora-shell-border);
+  border-bottom: 1px solid var(--line);
 }
 
 .palette-prefix {
-  color: var(--mora-accent-on-dark);
-  font-size: 13px;
+  color: var(--accent);
+  font-size: var(--reading);
 }
 
 .palette-input {
@@ -2073,16 +1748,16 @@ button.pill:hover:not(:disabled) {
   background: transparent;
   border: none;
   outline: none;
-  font-size: 14px;
-  color: var(--mora-shell-text);
+  font-size: 1.125rem;
+  color: var(--ink);
 }
 
 .palette-input::placeholder {
-  color: var(--mora-shell-dim);
+  color: var(--secondary);
 }
 
 .palette-list {
-  max-height: 340px;
+  max-height: min(55vh, 25rem);
   overflow-y: auto;
   padding: 6px;
   display: flex;
@@ -2099,14 +1774,14 @@ button.pill:hover:not(:disabled) {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   text-align: left;
-  color: var(--mora-shell-muted);
-  font-size: 13px;
+  color: var(--secondary);
+  font-size: var(--reading);
 }
 
 .palette-item:hover,
 .palette-item.is-active {
-  background: var(--mora-shell-active);
-  color: var(--mora-shell-text);
+  background: var(--accent-soft);
+  color: var(--ink);
 }
 
 .palette-item-left {
@@ -2117,9 +1792,9 @@ button.pill:hover:not(:disabled) {
 }
 
 .palette-item-group {
-  font-size: 10px;
+  font-size: .8125rem;
   text-transform: uppercase;
-  color: var(--mora-shell-dim);
+  color: var(--secondary);
   min-width: 48px;
   white-space: nowrap;
 }
@@ -2133,6 +1808,91 @@ button.pill:hover:not(:disabled) {
 .palette-empty {
   padding: 18px;
   text-align: center;
-  font-size: 12px;
-  color: var(--mora-shell-dim);
+  font-size: .9375rem;
+  color: var(--secondary);
+}
+
+/* Adapt the controls before narrowing the reading area. */
+@media (max-width: 70rem) {
+  .topbar { padding-inline: 1.5rem; }
+  .topbar-right { gap: 2px; }
+  .is-bilingual .stage-tab svg { display: none; }
+  .telemetry-bar { padding-inline: 1rem; }
+}
+
+@media (max-width: 60rem) {
+  .stage-tab { padding-inline: .75rem; }
+  .stage-tab svg { display: none; }
+  .is-bilingual .stage-tab { padding-inline: .5rem; }
+  .deep-grid { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  .blindspot-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .telemetry-bar { grid-template-columns: auto minmax(0, 1fr); }
+  .telemetry-hints { display: none; }
+  .telemetry-status { text-align: right; }
+}
+
+@media (max-width: 48rem) {
+  .topbar { grid-template-columns: auto 1fr; gap: .5rem; padding: .5rem var(--gutter); }
+  .stage-rail { grid-row: 2; grid-column: 1 / -1; justify-self: center; }
+  .stage1-detail, .import-window-grid { grid-template-columns: minmax(0, 1fr); }
+  .clip-row { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+  .clip-row-stats, .import-panel-head-left, .recite-toolbar { flex-wrap: wrap; }
+  .waveform-inner { grid-template-columns: auto minmax(0, 1fr) auto; gap: .75rem; padding: .625rem .875rem; }
+  .waveform-meta { grid-row: 2; grid-column: 1 / 3; text-align: left; }
+  .speed-control { grid-row: 2; grid-column: 3; }
+  .waveform-canvas-wrap { grid-column: 2 / -1; }
+  .track-heading { margin-bottom: .375rem; }
+  .waveform-strip { padding-top: .625rem; }
+  .clip-badge-title { font-size: 1.125rem; }
+  .cue-ladder {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    border-radius: var(--radius-card);
+  }
+  .cue-tab { padding-inline: .65rem; }
+  .blindspot-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .blindspot-body { grid-row: 2; grid-column: 1 / -1; }
+}
+
+@media (max-width: 35rem) {
+  .topbar { padding-inline: .75rem; }
+  .brand-lockup { font-size: 1rem; }
+  .stage-tab, .is-bilingual .stage-tab { padding-inline: .5rem; }
+  .stage-label-sub { display: none; }
+  .weak-form-item, .blindspot-form, .field-row { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+  .telemetry-left { display: none; }
+  .telemetry-bar { display: flex; justify-content: center; }
+  .envelope-row { grid-template-columns: minmax(0, 1fr); }
+  .cue-tab { padding-inline: .25rem; white-space: normal; }
+  .diff-output, .cue-stage-box, #dictation-input { padding: 1rem; }
+}
+
+@media (min-width: 48.01rem) and (max-height: 46rem) {
+  .waveform-strip { padding-block: .5rem .25rem; }
+  .track-heading { margin-bottom: .375rem; }
+  .waveform-inner { padding-block: .5rem; }
+  .stage-blind { padding-top: .5rem; }
+  .recite-capture-panel { gap: .625rem; padding-block: .75rem; }
+  .envelope-canvas-box { height: 2.75rem; }
+}
+
+@media (max-height: 36rem) {
+  .app-shell { height: auto; min-height: 100dvh; grid-template-rows: auto auto 1fr auto; }
+  .stage-viewport { overflow: visible; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+  button:active:not(:disabled) { transform: none; }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .palette-backdrop { backdrop-filter: none; background: #c6cec9; }
+  .speed-control { background: var(--paper); }
+}
+
+@media (prefers-contrast: more) {
+  :root { --secondary: #26382e; --line: #73847c; --control-line: #54685e; }
+  .stage-tab.is-active, .cue-tab.is-active { outline: 2px solid var(--accent); }
 }

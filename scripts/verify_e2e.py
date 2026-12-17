@@ -27,7 +27,7 @@ import time
 import urllib.request
 import wave
 from pathlib import Path
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 HOST_BIN = ROOT / "target" / "release" / "study-host"
@@ -212,12 +212,14 @@ def check_layout_metrics(page, label: str) -> dict:
         const topbar = document.querySelector('.topbar');
         const footer = document.querySelector('.telemetry-bar');
         const rail = document.querySelector('.stage-rail');
-        const clipBadge = document.querySelector('.clip-badge');
+        const waveform = document.querySelector('.waveform-strip');
+        const clipBadge = waveform.querySelector('.clip-badge');
         return {
             vw: window.innerWidth,
             docOverflow: doc.scrollWidth - doc.clientWidth,
             topbarHeight: Math.round(topbar.getBoundingClientRect().height),
             topbarOverflow: topbar.scrollWidth - topbar.clientWidth,
+            waveformOverflow: waveform.scrollWidth - waveform.clientWidth,
             footerHeight: Math.round(footer.getBoundingClientRect().height),
             footerOverflow: footer.scrollWidth - footer.clientWidth,
             railWidth: Math.round(rail.getBoundingClientRect().width),
@@ -226,9 +228,10 @@ def check_layout_metrics(page, label: str) -> dict:
     }""")
     assert m["docOverflow"] <= 0, f"[{label}] Horizontal doc overflow: {m}"
     assert m["topbarOverflow"] <= 0, f"[{label}] Topbar overflow: {m}"
+    assert m["waveformOverflow"] <= 0, f"[{label}] Waveform strip overflow: {m}"
     assert m["footerOverflow"] <= 0, f"[{label}] Footer overflow: {m}"
-    assert m["topbarHeight"] <= 44, f"[{label}] Topbar wrapped taller than single row: {m}"
-    assert m["footerHeight"] <= 34, f"[{label}] Footer wrapped taller than single row: {m}"
+    assert m["topbarHeight"] == 64, f"[{label}] Expected 64px topbar: {m}"
+    assert m["footerHeight"] == 40, f"[{label}] Expected 40px footer: {m}"
     return m
 
 
@@ -479,14 +482,12 @@ def main() -> None:
             assert "Geist" in mora_style["loadedFonts"] and "Geist Mono" in mora_style["loadedFonts"], (
                 f"Expected local Geist + Geist Mono loaded: {mora_style}"
             )
-            assert mora_style["bodyBg"] == "rgb(18, 19, 22)", f"Expected Obsidian #121316: {mora_style}"
-            assert mora_style["clipListBg"] == "rgb(234, 230, 222)", f"Expected Warm Bone #EAE6DE: {mora_style}"
-            assert mora_style["primaryBg"] == "rgb(43, 110, 140)" and mora_style["primaryFg"] == "rgb(255, 255, 255)", (
-                f"Expected Mineral Cobalt CTA: {mora_style}"
+            assert mora_style["bodyBg"] == "rgb(248, 249, 246)", f"Expected #f8f9f6 body: {mora_style}"
+            assert mora_style["clipListBg"] == "rgb(255, 255, 255)", f"Expected white clip list: {mora_style}"
+            assert mora_style["primaryBg"] == "rgb(18, 99, 77)" and mora_style["primaryFg"] == "rgb(255, 255, 255)", (
+                f"Expected white text on #12634d primary button: {mora_style}"
             )
-            assert mora_style["brandColor"] == "rgb(236, 234, 228)", (
-                f"Expected pure monochrome #ECEAE4 brand mark: {mora_style}"
-            )
+            assert mora_style["brandColor"] == "rgb(25, 27, 26)", f"Expected #191b1a wordmark: {mora_style}"
             tab2_text = page.locator('[data-testid="stage-tab-2"]').inner_text()
             assert "盲听" in tab2_text, f"Expected default ZH stage tab, got: {tab2_text}"
             body_s1 = page.inner_text("body")
@@ -521,7 +522,21 @@ def main() -> None:
             inp.click()
             draft = "partial blind draft text"
             inp.fill(draft)
-            page.evaluate("() => { const el = document.querySelector('[data-testid=\"dictation-input\"]'); el.setSelectionRange(8, 13); }")
+            reading_size = page.locator(".topbar select#reading-size")
+            assert reading_size.locator("option").evaluate_all("opts => opts.map(o => o.value)") == [
+                "small", "default", "large"
+            ]
+            expect(reading_size).to_have_value("default")
+            expect(inp).to_have_css("font-size", "23px")
+            inp.evaluate("el => el.setSelectionRange(8, 13)")
+            for size, font_size in [("small", "20px"), ("large", "26px")]:
+                # Playwright select_option alone does not model the focus transfer from a click.
+                reading_size.focus()
+                reading_size.select_option(size)
+                expect(inp).to_be_focused()
+                assert inp.evaluate("el => [el.selectionStart, el.selectionEnd]") == [8, 13]
+                expect(inp).to_have_css("font-size", font_size)
+                expect(inp).to_have_value(draft)
 
             # Hot-switch ZH -> EN via topbar toggle
             page.locator('[data-testid="locale-toggle"]').click()
@@ -538,10 +553,14 @@ def main() -> None:
                 assert pw.lower() not in vp_en_html, f"SPOILER LEAK after ZH->EN switch: '{pw}'"
             layout_report["1280_en_s2"] = check_layout_metrics(page, "1280_en_s2")
 
-            # Verify persistence across reload in EN, then switch back to ZH
+            # Locale and reading size survive a reload. Return to default for screenshots.
             page.reload(wait_until="networkidle")
             page.wait_for_selector('[data-testid="locale-toggle"]')
             assert "Blind" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "localStorage EN locale did not persist across reload"
+            expect(reading_size).to_have_value("large")
+            reading_size.focus()
+            reading_size.select_option("default")
+            expect(reading_size).not_to_be_focused()
             page.locator('[data-testid="locale-toggle"]').click()
             page.wait_for_timeout(120)
             assert "盲听" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "Switch back to ZH failed"
@@ -556,17 +575,24 @@ def main() -> None:
                 assert pw.lower() not in vp_zh_html, f"SPOILER LEAK in ZH Stage 2: '{pw}'"
             page.screenshot(path=str(SHOT_DIR / "02-zh-blind-1280.png"))
 
-            # Hold Alt peek -> release clears
+            # Hold Alt peek -> release clears. The badge differentiates hidden/peek/unlocked.
+            badge = page.locator("#spoiler-status-badge")
+            reading_size.select_option("large")
+            expect(badge).to_have_css("color", "rgb(25, 36, 31)")
             page.keyboard.down("Alt")
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"spoiler-peek-strip\"]')?.innerText || '').trim().length > 0",
                 timeout=3000,
             )
+            expect(page.locator(".peek-text")).to_have_css("font-size", "23px")
+            expect(badge).to_have_css("color", "rgb(18, 99, 77)")
             page.keyboard.up("Alt")
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"spoiler-peek-strip\"]')?.innerText || '').trim().length === 0",
                 timeout=2000,
             )
+
+            reading_size.select_option("default")
 
             # Tab focus-safety + 4-tier Diff including apostrophe word +Nora's
             inp = page.locator('[data-testid="dictation-input"]')
@@ -589,6 +615,12 @@ def main() -> None:
                 "() => (document.querySelector('[data-testid=\"spoiler-unlocked-text\"]')?.innerText || '').trim().length > 0",
                 timeout=2000,
             )
+            expect(badge).to_have_css("color", "rgb(146, 64, 14)")
+            unlocked = page.locator("#spoiler-unlocked-text")
+            default_size = unlocked.evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
+            reading_size.select_option("large")
+            assert unlocked.evaluate("el => parseFloat(getComputedStyle(el).fontSize)") > default_size
+            reading_size.select_option("default")
             page.keyboard.press("Alt+ArrowRight")
             page.wait_for_timeout(200)
             assert (page.locator('[data-testid="spoiler-unlocked-text"]').inner_text() or "").strip() == ""
@@ -602,6 +634,8 @@ def main() -> None:
                 "() => (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('习语') || (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('语速')",
                 timeout=3000,
             )
+            expect(page.locator(".deep-active-text")).to_have_css("font-size", "29px")
+            expect(page.locator(".weak-form-note").first).to_have_css("font-size", "16px")
             wf_cards = page.locator('[data-testid="coach-weak-forms"] .weak-form-phrase').all_inner_texts()
             wf_lower = [x.strip().lower() for x in wf_cards]
             assert len(wf_lower) == len(set(wf_lower)), f"Duplicate weak-form cards: {wf_cards}"
