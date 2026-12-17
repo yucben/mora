@@ -58,5 +58,11 @@ uv run --with playwright python3 scripts/verify_e2e.py
 - [study-core](crates/study-core/) handles playback, dictation scoring, hints, fluency analysis and local storage.
 - [study-host](crates/study-host/) serves the interface and API and runs one import at a time.
 - [ingest_worker.py](scripts/ingest_worker.py) fetches the selected audio, transcribes it and splits it into segments.
-- [ui](ui/) contains the bilingual interface. Geist and Geist Mono ship under the [SIL Open Font License 1.1](ui/fonts/OFL.txt).
+- [ui](ui/) contains the bilingual interface.
 - The [glossary](GLOSSARY.md) and [architecture decisions](docs/adr/) describe the study workflow and design constraints.
+
+## License
+
+Mora is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+
+Geist and Geist Mono are distributed under the [SIL Open Font License 1.1](ui/fonts/OFL.txt).

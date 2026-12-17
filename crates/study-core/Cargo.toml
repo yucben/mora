@@ -2,6 +2,7 @@
 name = "study-core"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "UI-agnostic pure Rust core engine for local-first intensive English study."
 
 [dependencies]
