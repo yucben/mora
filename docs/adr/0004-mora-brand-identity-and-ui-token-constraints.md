@@ -1,5 +1,7 @@
 # 0004 — Mora Brand Identity, Monochrome Mark, 6:3:1 UI Tokens, and Local Variable Fonts
 
+[ADR 0005](0005-light-reading-layout.md) supersedes the palette and layout. The brand and font decisions still apply.
+
 The product is formally named **Mora** (all-caps wordmark `MORA`, with no invented Chinese translation), represented by a strictly monochrome double-arch tape-head gantry and center-dot mark, styled with a 6:3:1 Obsidian Shell (`#121316`/`#1A1C21`) and Warm Bone Deck (`#EAE6DE`/`#F5F2EC`) color system accented by Mineral Cobalt (`#2B6E8C`, dark telemetry `#56A3C8`), and typeset with locally bundled OFL-1.1 Latin variable fonts (`Geist` and `Geist Mono`) paired with the host OS native CJK sans-serif stack.
 
 ## Considered Options
