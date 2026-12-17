@@ -528,12 +528,15 @@ def main() -> None:
             ]
             expect(reading_size).to_have_value("default")
             expect(inp).to_have_css("font-size", "23px")
-            for size, font_size in [("large", "26px"), ("default", "23px")]:
+            inp.evaluate("el => el.setSelectionRange(8, 13)")
+            for size, font_size in [("small", "20px"), ("large", "26px")]:
+                # Playwright select_option alone does not model the focus transfer from a click.
+                reading_size.focus()
                 reading_size.select_option(size)
+                expect(inp).to_be_focused()
+                assert inp.evaluate("el => [el.selectionStart, el.selectionEnd]") == [8, 13]
                 expect(inp).to_have_css("font-size", font_size)
                 expect(inp).to_have_value(draft)
-            inp.focus()
-            page.evaluate("() => { const el = document.querySelector('[data-testid=\"dictation-input\"]'); el.setSelectionRange(8, 13); }")
 
             # Hot-switch ZH -> EN via topbar toggle
             page.locator('[data-testid="locale-toggle"]').click()
@@ -550,10 +553,14 @@ def main() -> None:
                 assert pw.lower() not in vp_en_html, f"SPOILER LEAK after ZH->EN switch: '{pw}'"
             layout_report["1280_en_s2"] = check_layout_metrics(page, "1280_en_s2")
 
-            # Verify persistence across reload in EN, then switch back to ZH
+            # Locale and reading size survive a reload. Return to default for screenshots.
             page.reload(wait_until="networkidle")
             page.wait_for_selector('[data-testid="locale-toggle"]')
             assert "Blind" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "localStorage EN locale did not persist across reload"
+            expect(reading_size).to_have_value("large")
+            reading_size.focus()
+            reading_size.select_option("default")
+            expect(reading_size).not_to_be_focused()
             page.locator('[data-testid="locale-toggle"]').click()
             page.wait_for_timeout(120)
             assert "盲听" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "Switch back to ZH failed"
@@ -568,17 +575,24 @@ def main() -> None:
                 assert pw.lower() not in vp_zh_html, f"SPOILER LEAK in ZH Stage 2: '{pw}'"
             page.screenshot(path=str(SHOT_DIR / "02-zh-blind-1280.png"))
 
-            # Hold Alt peek -> release clears
+            # Hold Alt peek -> release clears. The badge differentiates hidden/peek/unlocked.
+            badge = page.locator("#spoiler-status-badge")
+            reading_size.select_option("large")
+            expect(badge).to_have_css("color", "rgb(25, 36, 31)")
             page.keyboard.down("Alt")
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"spoiler-peek-strip\"]')?.innerText || '').trim().length > 0",
                 timeout=3000,
             )
+            expect(page.locator(".peek-text")).to_have_css("font-size", "23px")
+            expect(badge).to_have_css("color", "rgb(18, 99, 77)")
             page.keyboard.up("Alt")
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"spoiler-peek-strip\"]')?.innerText || '').trim().length === 0",
                 timeout=2000,
             )
+
+            reading_size.select_option("default")
 
             # Tab focus-safety + 4-tier Diff including apostrophe word +Nora's
             inp = page.locator('[data-testid="dictation-input"]')
@@ -601,6 +615,12 @@ def main() -> None:
                 "() => (document.querySelector('[data-testid=\"spoiler-unlocked-text\"]')?.innerText || '').trim().length > 0",
                 timeout=2000,
             )
+            expect(badge).to_have_css("color", "rgb(146, 64, 14)")
+            unlocked = page.locator("#spoiler-unlocked-text")
+            default_size = unlocked.evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
+            reading_size.select_option("large")
+            assert unlocked.evaluate("el => parseFloat(getComputedStyle(el).fontSize)") > default_size
+            reading_size.select_option("default")
             page.keyboard.press("Alt+ArrowRight")
             page.wait_for_timeout(200)
             assert (page.locator('[data-testid="spoiler-unlocked-text"]').inner_text() or "").strip() == ""

@@ -4570,6 +4570,15 @@ function bindShellEvents() {
     try {
       localStorage.setItem('mora.readingSize', dom.readingSize.value);
     } catch { /* Keep the selection for this window. */ }
+    if (document.activeElement !== dom.readingSize) return;
+    if (state.stage === 2) {
+      // The textarea retains its draft and selection while the menu is open.
+      focusDictationInput();
+    } else if (state.stage === 1) {
+      const clip = dom.stageViewport.querySelector('.clip-row.is-selected');
+      if (clip) clip.focus();
+      else dom.readingSize.blur();
+    }
   });
 
   dom.clipBadge.addEventListener('click', () => setStage(1));
@@ -4684,6 +4693,11 @@ function bindGlobalKeyboard() {
         closePalette();
       }
       return;
+    }
+
+    // Let the native size menu handle Tab and Alt+Arrow without replaying or peeking.
+    if (e.target === dom.readingSize) {
+      if (e.key === 'Tab' || (e.altKey && ['Alt', 'ArrowDown', 'ArrowUp'].includes(e.key))) return;
     }
 
     // Escape: cancel peek, close raw markdown drawer, or close idle import panel

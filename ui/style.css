@@ -948,6 +948,9 @@ button.pill:hover:not(:disabled) {
   color: var(--ink);
 }
 
+#spoiler-status-badge.is-accent { color: var(--accent); }
+#spoiler-status-badge.is-amber { color: var(--mora-diff-morph-fg); }
+
 .blind-header {
   display: flex;
   align-items: center;
@@ -1000,6 +1003,8 @@ button.pill:hover:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .375rem;
   font-size: .875rem;
   color: var(--secondary);
 }
@@ -1024,9 +1029,12 @@ button.pill:hover:not(:disabled) {
   font-weight: 600;
 }
 
-.peek-text {
+.peek-text, .cloze-scaffold {
   font-family: var(--mora-font-mono);
-  font-size: 1.125rem;
+  font-size: calc(var(--typing) - .1875rem);
+}
+
+.peek-text {
   line-height: 1.6;
   color: var(--ink);
   letter-spacing: 0.02em;
@@ -1039,7 +1047,7 @@ button.pill:hover:not(:disabled) {
   background: var(--paper);
   border: 1px solid var(--mora-diff-morph-bd);
   border-left: 3px solid var(--mora-diff-morph-fg);
-  font-size: 1.25rem;
+  font-size: var(--typing);
   line-height: 1.6;
   color: var(--ink);
 }
@@ -1053,8 +1061,6 @@ button.pill:hover:not(:disabled) {
   border-radius: var(--radius);
   background: var(--paper);
   border: 1px solid var(--line);
-  font-family: var(--mora-font-mono);
-  font-size: var(--reading);
   line-height: 1.65;
   color: var(--secondary);
   letter-spacing: 0.03em;
