@@ -1,0 +1,4865 @@
+// Mora — Minimalist Geek Single-Window UI
+// Vanilla ES2022, zero external dependencies, 100% offline local.
+
+import {
+  getLocale,
+  setLocale,
+  toggleLocale,
+  getLabelStyle,
+  t,
+  getStageTabParts,
+  getStageShortMode,
+  getBlindspotKindOptions,
+  translateBlindspotKind,
+  translateDiffTier,
+  translateClipKind,
+  translateImportStage,
+  translateCoachProvider,
+  translateAcceptedNote,
+  translateAutoBlindspotNote,
+  translateCoachNote,
+  translateWeakFormFallback,
+  translateCadenceItems,
+  translateFluencyFlags,
+} from './i18n.js';
+
+const SPEEDS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3];
+const TARGET_REC_SR = 16000;
+const AUDIO_CACHE_LIMIT = 20;
+const YT_CLIP_KINDS = ['podcast', 'interview', 'speech', 'lecture', 'news', 'dialogue'];
+const YT_MIN_WINDOW_SEC = 10;
+const YT_MAX_WINDOW_SEC = 360;
+const YT_DEFAULT_CHAPTER_CAP_SEC = 180;
+const YT_POLL_INTERVAL_MS = 750;
+
+// ============================================================================
+// Domain State (Single Source of Truth)
+// ============================================================================
+const state = {
+  clips: [],
+  clipLoadState: 'loading', // 'loading' | 'ready' | 'empty' | 'offline'
+  activeClipId: null,
+  clip: null,
+  clipWaveformPeaks: [],
+  segmentIdx: 0,
+  segmentWaveform: null, // { clipId, segId, peaks, start_ms, end_ms, duration_ms }
+  stage: 1,
+  speed: 1.0,
+
+  // Stage 1: Clip slicing & preview
+  sliceStartId: null,
+  sliceEndId: null,
+  sliceTitle: '',
+  stage1RevealText: false,
+
+  // Stage 1: YouTube Clip Import
+  ytImport: {
+    open: false,
+    url: '',
+    probedUrl: '',
+    probing: false,
+    probeSeq: 0,
+    probe: null,
+    startText: '00:00',
+    endText: '03:00',
+    title: '',
+    kind: 'podcast',
+    clipId: '',
+    submitting: false,
+    error: null, // { key, params } | null
+    job: null, // { job_id, clip_id, status, stage, progress_pct, clip, error }
+    pollTimer: null,
+    pollErrorCount: 0,
+  },
+
+  // Stage 2: Blind Dictation & Zero-Leakage Spoiler Guard
+  spoiler: { mode: 'hidden' }, // 'hidden' | { mode: 'peeking', level, text, loading } | { mode: 'unlocked', text }
+  altHeld: false,
+  peekSeq: 0,
+  dictationMode: 'full', // 'full' | 'cloze'
+  clozeHint: null, // { key, text }
+  drafts: new Map(), // `${clipId}:${segId}` -> string
+  lastGrade: null, // { key, hypothesis, report }
+  passedSegments: new Set(),
+  hintCache: new Map(), // `${clipId}:${segId}:${level}` -> { level, hint_text, word_count }
+
+  // Stage 3: Deep Understanding & Blind Spots
+  coach: { key: null, data: null, loading: false, error: null },
+  blindspots: [],
+  blindspotsMarkdown: '',
+  showRawMarkdown: false,
+  blindspotFilter: 'segment', // 'segment' | 'clip'
+
+  // Stage 4: Extreme Recitation
+  cues: { key: null, data: null, loading: false, error: null },
+  cueLevel: 0, // 0..3
+  chorusing: {
+    enabled: false,
+    phase: 'idle', // 'idle' | 'playing' | 'gap'
+    gapStartTs: 0,
+    gapTotalMs: 0,
+    timerId: null,
+  },
+  recording: {
+    status: 'idle', // 'idle' | 'recording' | 'analyzing'
+    key: null,
+    pcm16k: null,
+    buffer: null,
+    peaks: [],
+    fluency: null,
+    playingSelf: false,
+    selfStartCtxTime: 0,
+    selfDurationSec: 0,
+  },
+
+  // Command Palette
+  palette: {
+    open: false,
+    query: '',
+    activeIndex: 0,
+    previousFocus: null,
+  },
+
+  // Status Telemetry
+  statusTimer: null,
+  mountedStage: null,
+  hoverWaveformRatio: null,
+};
+
+// ============================================================================
+// DOM References (Static Shell)
+// ============================================================================
+const dom = {
+  clipBadge: document.querySelector('[data-testid="active-clip-badge"]'),
+  topbarClipTitle: document.getElementById('topbar-clip-title'),
+  topbarSegCounter: document.getElementById('topbar-seg-counter'),
+  stageRail: document.getElementById('stage-rail'),
+  stageTabs: Array.from(document.querySelectorAll('.stage-tab')),
+  speedDownBtn: document.getElementById('speed-down-btn'),
+  speedPill: document.getElementById('speed-pill'),
+  speedUpBtn: document.getElementById('speed-up-btn'),
+  localeToggle: document.getElementById('locale-toggle'),
+  cmdTrigger: document.getElementById('cmd-palette-trigger'),
+  waveformStrip: document.getElementById('waveform-strip'),
+  playToggleBtn: document.getElementById('play-toggle-btn'),
+  prevSegBtn: document.getElementById('prev-seg-btn'),
+  nextSegBtn: document.getElementById('next-seg-btn'),
+  waveformWrap: document.getElementById('waveform-canvas-wrap'),
+  waveformCanvas: document.getElementById('waveform-canvas'),
+  waveformTime: document.getElementById('waveform-time'),
+  stageViewport: document.getElementById('stage-viewport'),
+  telemetryLeft: document.getElementById('telemetry-left'),
+  statusMessage: document.getElementById('status-message'),
+  telemetryHints: document.getElementById('telemetry-hints'),
+  paletteBackdrop: document.getElementById('palette-backdrop'),
+  paletteDialog: document.getElementById('cmd-palette-dialog'),
+  paletteInput: document.getElementById('cmd-palette-input'),
+  paletteList: document.getElementById('cmd-palette-list'),
+};
+
+// ============================================================================
+// Utilities & Formatting
+// ============================================================================
+function enc(v) {
+  return encodeURIComponent(String(v));
+}
+
+function currentSegment() {
+  if (!state.clip || !Array.isArray(state.clip.segments) || state.clip.segments.length === 0) {
+    return null;
+  }
+  const idx = Math.max(0, Math.min(state.segmentIdx, state.clip.segments.length - 1));
+  return state.clip.segments[idx] || null;
+}
+
+function segKey(clipId = state.activeClipId, seg = currentSegment()) {
+  if (!clipId || !seg) return '';
+  return `${clipId}:${seg.id}`;
+}
+
+function formatMs(ms) {
+  const safe = Math.max(0, Number(ms) || 0);
+  const totalTenths = Math.floor(safe / 100);
+  const tenths = totalTenths % 10;
+  const totalSec = Math.floor(totalTenths / 10);
+  const secs = totalSec % 60;
+  const mins = Math.floor(totalSec / 60);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+}
+
+function formatSec(sec) {
+  return formatMs((Number(sec) || 0) * 1000);
+}
+
+function formatDurationShort(ms) {
+  const totalSec = Math.round(Math.max(0, Number(ms) || 0) / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function parseTimecodeToSec(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number.parseInt(s, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  const parts = s.split(':');
+  if (parts.length === 2) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1])) return null;
+    const mins = Number.parseInt(parts[0], 10);
+    const secs = Number.parseInt(parts[1], 10);
+    if (secs >= 60) return null;
+    return mins * 60 + secs;
+  }
+  if (parts.length === 3) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1]) || !/^\d{1,2}$/.test(parts[2])) {
+      return null;
+    }
+    const hrs = Number.parseInt(parts[0], 10);
+    const mins = Number.parseInt(parts[1], 10);
+    const secs = Number.parseInt(parts[2], 10);
+    if (mins >= 60 || secs >= 60) return null;
+    return hrs * 3600 + mins * 60 + secs;
+  }
+  return null;
+}
+
+function formatSecTimecode(sec) {
+  const safe = Math.max(0, Math.round(Number(sec) || 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatSecMmSsSlug(sec) {
+  const safe = Math.max(0, Math.round(Number(sec) || 0));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}${String(secs).padStart(2, '0')}`;
+}
+
+function computeYtClipId(videoId, startSec, endSec) {
+  const slug =
+    String(videoId || 'video')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'video';
+  return `yt-${slug}-${formatSecMmSsSlug(startSec)}-${formatSecMmSsSlug(endSec)}`;
+}
+
+function normalizeYoutubeUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return { ok: false, errorKey: 'stage1.ytErrEmptyUrl' };
+  }
+  const candidate = /^(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)\//i.test(trimmed)
+    ? `https://${trimmed}`
+    : trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { ok: false, errorKey: 'stage1.ytErrInvalidUrl' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isYtHost =
+      host === 'youtu.be' ||
+      host === 'youtube.com' ||
+      host === 'www.youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'music.youtube.com';
+    if (!isYtHost) {
+      return { ok: false, errorKey: 'stage1.ytErrInvalidUrl' };
+    }
+    if (parsed.protocol === 'http:') {
+      parsed.protocol = 'https:';
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, errorKey: 'stage1.ytErrInvalidUrl' };
+  }
+}
+
+function evaluateYtWindow(startText, endText, durationSec = null) {
+  const startSec = parseTimecodeToSec(startText);
+  const endSec = parseTimecodeToSec(endText);
+  if (startSec === null || endSec === null) {
+    return { valid: false, reason: 'format', startSec, endSec, deltaSec: null };
+  }
+  if (endSec <= startSec) {
+    return { valid: false, reason: 'order', startSec, endSec, deltaSec: endSec - startSec };
+  }
+  const deltaSec = endSec - startSec;
+  if (deltaSec < YT_MIN_WINDOW_SEC) {
+    return { valid: false, reason: 'too_short', startSec, endSec, deltaSec };
+  }
+  if (deltaSec > YT_MAX_WINDOW_SEC) {
+    return { valid: false, reason: 'too_long', startSec, endSec, deltaSec };
+  }
+  if (typeof durationSec === 'number' && durationSec > 0 && endSec > durationSec) {
+    return { valid: false, reason: 'exceeds_duration', startSec, endSec, deltaSec };
+  }
+  return { valid: true, reason: 'ok', startSec, endSec, deltaSec };
+}
+
+function describeYtWindowPill(win) {
+  if (win.valid) {
+    return { tone: 'is-green', text: formatDurationShort(win.deltaSec * 1000) };
+  }
+  if (win.reason === 'format') {
+    return { tone: 'is-red', text: t('stage1.ytWindowInvalid') };
+  }
+  if (win.reason === 'order') {
+    return { tone: 'is-red', text: t('stage1.ytWindowOrder') };
+  }
+  if (win.reason === 'too_short') {
+    return {
+      tone: 'is-amber',
+      text: t('stage1.ytWindowTooShort', { dur: formatDurationShort(win.deltaSec * 1000) }),
+    };
+  }
+  if (win.reason === 'too_long') {
+    return {
+      tone: 'is-red',
+      text: t('stage1.ytWindowTooLong', { dur: formatDurationShort(win.deltaSec * 1000) }),
+    };
+  }
+  return { tone: 'is-red', text: t('stage1.ytWindowExceeds') };
+}
+
+function buildYtChapterTitle(probe, chapter) {
+  const chTitle = String(chapter?.title || '').trim();
+  const channel = String(probe?.channel || '').trim();
+  const combined =
+    channel && chTitle ? `${channel} · ${chTitle}` : chTitle || String(probe?.title || '').trim();
+  return combined.length > 120 ? `${combined.slice(0, 117).trimEnd()}...` : combined;
+}
+
+function findActiveYtChapterIndex(chapters, startSec, endSec) {
+  if (!Array.isArray(chapters) || startSec === null || endSec === null) return -1;
+  for (let i = 0; i < chapters.length; i++) {
+    const chStart = Math.max(0, Math.round(Number(chapters[i]?.start_sec) || 0));
+    const chEnd = Math.round(Number(chapters[i]?.end_sec) || 0);
+    const clampedEnd = chEnd > chStart ? Math.min(chEnd, chStart + YT_DEFAULT_CHAPTER_CAP_SEC) : chEnd;
+    if (startSec === chStart && endSec === clampedEnd) return i;
+  }
+  for (let i = 0; i < chapters.length; i++) {
+    const chStart = Math.max(0, Math.round(Number(chapters[i]?.start_sec) || 0));
+    const chEnd = Math.round(Number(chapters[i]?.end_sec) || 0);
+    if (startSec === chStart && endSec > chStart && (chEnd <= chStart || endSec <= chEnd)) return i;
+  }
+  return -1;
+}
+
+function extractErrorDetail(err) {
+  const msg = String(err?.message || err || '').trim();
+  const jsonIdx = msg.indexOf('{');
+  if (jsonIdx !== -1) {
+    try {
+      const parsed = JSON.parse(msg.slice(jsonIdx));
+      if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+      if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {
+      // fall back to raw message
+    }
+  }
+  return msg;
+}
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'className') node.className = v;
+    else if (k === 'text') node.textContent = String(v);
+    else if (k === 'dataset' && typeof v === 'object') {
+      for (const [dk, dv] of Object.entries(v)) {
+        if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
+      }
+    } else if (k.startsWith('on') && typeof v === 'function') {
+      node.addEventListener(k.slice(2).toLowerCase(), v);
+    } else if (k === 'value') {
+      node.value = String(v);
+    } else if (v === true) {
+      node.setAttribute(k, '');
+    } else {
+      node.setAttribute(k, String(v));
+    }
+  }
+  const items = Array.isArray(children) ? children : [children];
+  for (const child of items) {
+    if (child === null || child === undefined || child === false) continue;
+    if (typeof child === 'string' || typeof child === 'number') {
+      node.appendChild(document.createTextNode(String(child)));
+    } else {
+      node.appendChild(child);
+    }
+  }
+  return node;
+}
+
+function setStatus(msg, tone = 'info', durationMs = 3600) {
+  if (state.statusTimer) {
+    clearTimeout(state.statusTimer);
+    state.statusTimer = null;
+  }
+  dom.statusMessage.textContent = msg || '';
+  dom.statusMessage.classList.remove('is-error', 'is-ok');
+  if (tone === 'error') dom.statusMessage.classList.add('is-error');
+  if (tone === 'ok') dom.statusMessage.classList.add('is-ok');
+  if (msg && durationMs > 0) {
+    state.statusTimer = setTimeout(() => {
+      dom.statusMessage.textContent = '';
+      dom.statusMessage.classList.remove('is-error', 'is-ok');
+    }, durationMs);
+  }
+}
+
+// ============================================================================
+// HTTP API Boundary (Thin Contract Adapter)
+// ============================================================================
+async function apiJson(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (options.body && typeof options.body === 'string' && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const resp = await fetch(url, { ...options, headers });
+  if (!resp.ok) {
+    let detail = '';
+    try {
+      const text = await resp.text();
+      detail = text.slice(0, 180);
+    } catch {
+      detail = resp.statusText;
+    }
+    throw new Error(`HTTP ${resp.status}: ${detail || resp.statusText}`);
+  }
+  return resp.json();
+}
+
+async function apiBuffer(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`Audio fetch failed (${resp.status})`);
+  }
+  return resp.arrayBuffer();
+}
+
+const api = {
+  listClips: () => apiJson('/api/clips'),
+  getClip: (id) => apiJson(`/api/clips/${enc(id)}`),
+  getSegmentWaveform: (clipId, segId, bars = 120) =>
+    apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/waveform?bars=${bars}`),
+  getSegmentAudio: (clipId, segId, speed) =>
+    apiBuffer(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/audio.wav?speed=${speed.toFixed(1)}`),
+  getSegmentHint: (clipId, segId, level) =>
+    apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/hint?level=${level}`),
+  gradeSegment: (clipId, segId, hypothesis) =>
+    apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/grade`, {
+      method: 'POST',
+      body: JSON.stringify({ hypothesis, auto_record_blindspots: true }),
+    }),
+  getSegmentCues: (clipId, segId) =>
+    apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/cues`),
+  getSegmentCoach: (clipId, segId) =>
+    apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/coach`),
+  getBlindspots: (clipId) => apiJson(`/api/clips/${enc(clipId)}/blindspots`),
+  addBlindspot: (clipId, payload) =>
+    apiJson(`/api/clips/${enc(clipId)}/blindspots`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteBlindspot: (clipId, bsId) =>
+    apiJson(`/api/clips/${enc(clipId)}/blindspots/${enc(bsId)}`, {
+      method: 'DELETE',
+    }),
+  analyzeFluency: (clipId, segId, pcm16k) => {
+    const clean =
+      pcm16k.byteOffset === 0 && pcm16k.byteLength === pcm16k.buffer.byteLength
+        ? pcm16k.buffer
+        : pcm16k.slice().buffer;
+    return apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/fluency`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Sample-Rate': String(TARGET_REC_SR),
+      },
+      body: clean,
+    });
+  },
+  sliceClip: (clipId, payload) =>
+    apiJson(`/api/clips/${enc(clipId)}/slice`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  probeYoutubeImport: (url) =>
+    apiJson('/api/import/probe', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  startYoutubeImport: (payload) =>
+    apiJson('/api/import/clip', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getYoutubeImportJob: (jobId) => apiJson(`/api/import/jobs/${enc(jobId)}`),
+};
+
+// ============================================================================
+// Web Audio Single-Clock Engine
+// ============================================================================
+class AudioEngine {
+  constructor() {
+    this.ctx = null;
+    this.cache = new Map();
+    this.activeBuffer = null;
+    this.activeKey = null;
+    this.source = null;
+    this.selfSource = null;
+    this.isPlaying = false;
+    this.startedAtCtxTime = 0;
+    this.startOffsetSec = 0;
+    this.pausedOffsetSec = 0;
+    this.loadSeq = 0;
+    this.onNaturalEnded = null;
+  }
+
+  ensureContext() {
+    if (!this.ctx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new Ctx();
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  cachePut(key, buffer) {
+    if (this.cache.has(key)) this.cache.delete(key);
+    this.cache.set(key, buffer);
+    if (this.cache.size > AUDIO_CACHE_LIMIT) {
+      const oldest = this.cache.keys().next().value;
+      this.cache.delete(oldest);
+    }
+  }
+
+  async ensureSegmentLoaded(clipId, segId, speed) {
+    const key = `${clipId}:${segId}:${speed.toFixed(1)}`;
+    if (this.activeKey === key && this.activeBuffer) {
+      return this.activeBuffer;
+    }
+    const seq = ++this.loadSeq;
+    const ctx = this.ensureContext();
+    let buffer = this.cache.get(key);
+    if (!buffer) {
+      const raw = await api.getSegmentAudio(clipId, segId, speed);
+      buffer = await ctx.decodeAudioData(raw.slice(0));
+      this.cachePut(key, buffer);
+    }
+    if (seq !== this.loadSeq) {
+      return null;
+    }
+    this.activeKey = key;
+    this.activeBuffer = buffer;
+    return buffer;
+  }
+
+  stopNative(resetOffset = false) {
+    if (this.source) {
+      const s = this.source;
+      this.source = null;
+      s.onended = null;
+      try {
+        s.stop();
+      } catch {
+        // already stopped
+      }
+      try {
+        s.disconnect();
+      } catch {
+        // noop
+      }
+    }
+    if (this.isPlaying) {
+      this.pausedOffsetSec = this.getCurrentTime();
+    }
+    this.isPlaying = false;
+    if (resetOffset) {
+      this.pausedOffsetSec = 0;
+      this.startOffsetSec = 0;
+    }
+    syncTransportUi();
+  }
+
+  stopSelf() {
+    if (this.selfSource) {
+      const s = this.selfSource;
+      this.selfSource = null;
+      s.onended = null;
+      try {
+        s.stop();
+      } catch {
+        // noop
+      }
+      try {
+        s.disconnect();
+      } catch {
+        // noop
+      }
+    }
+    state.recording.playingSelf = false;
+    updateStage4RecControls();
+  }
+
+  stopAll(resetOffset = false) {
+    this.stopNative(resetOffset);
+    this.stopSelf();
+  }
+
+  getDuration() {
+    if (this.activeBuffer) return this.activeBuffer.duration;
+    const seg = currentSegment();
+    if (!seg) return 0;
+    const baseMs =
+      (seg.padded_end_ms ?? seg.original_end_ms ?? 0) -
+      (seg.padded_start_ms ?? seg.original_start_ms ?? 0);
+    return Math.max(0, baseMs / 1000 / state.speed);
+  }
+
+  getCurrentTime() {
+    const dur = this.getDuration();
+    if (!this.isPlaying || !this.ctx) {
+      return Math.max(0, Math.min(dur, this.pausedOffsetSec));
+    }
+    const elapsed = this.ctx.currentTime - this.startedAtCtxTime;
+    return Math.max(0, Math.min(dur, this.startOffsetSec + elapsed));
+  }
+
+  async playFrom(offsetSec = 0, onEnded = null) {
+    const seg = currentSegment();
+    if (!state.activeClipId || !seg) return;
+    this.stopSelf();
+    this.stopNative(false);
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    let buffer;
+    try {
+      buffer = await this.ensureSegmentLoaded(state.activeClipId, seg.id, state.speed);
+    } catch (err) {
+      setStatus(t('status.audioError', { error: err.message }), 'error');
+      return;
+    }
+    if (!buffer) return;
+
+    const clamped = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.02), offsetSec));
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+
+    this.source = src;
+    this.startOffsetSec = clamped;
+    this.pausedOffsetSec = clamped;
+    this.startedAtCtxTime = ctx.currentTime;
+    this.isPlaying = true;
+    this.onNaturalEnded = onEnded;
+
+    src.onended = () => {
+      if (this.source !== src) return;
+      this.source = null;
+      this.isPlaying = false;
+      this.pausedOffsetSec = buffer.duration;
+      syncTransportUi();
+      const cb = this.onNaturalEnded;
+      this.onNaturalEnded = null;
+      if (typeof cb === 'function') cb();
+    };
+
+    src.start(0, clamped);
+    syncTransportUi();
+  }
+
+  pause() {
+    if (!this.isPlaying) return;
+    this.stopNative(false);
+  }
+
+  async togglePlayPause() {
+    if (this.isPlaying) {
+      cancelChorusingTimer();
+      this.pause();
+      return;
+    }
+    const dur = this.getDuration();
+    const resumeAt = this.pausedOffsetSec >= dur - 0.06 ? 0 : this.pausedOffsetSec;
+    await this.playFrom(resumeAt, state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null);
+  }
+
+  async replay() {
+    cancelChorusingTimer();
+    const onEnd = state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null;
+    if (state.stage === 4 && state.chorusing.enabled) {
+      state.chorusing.phase = 'playing';
+      updateChorusingUi();
+    }
+    await this.playFrom(0, onEnd);
+  }
+
+  async rewind(deltaSec = 1.5) {
+    const next = Math.max(0, this.getCurrentTime() - deltaSec);
+    await this.playFrom(next, state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null);
+  }
+
+  async seekRatio(ratio) {
+    const clampedRatio = Math.max(0, Math.min(1, ratio));
+    const dur = this.getDuration();
+    await this.playFrom(clampedRatio * dur, state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null);
+  }
+
+  async playSelf(buffer) {
+    if (!buffer) return;
+    cancelChorusingTimer();
+    this.stopNative(false);
+    this.stopSelf();
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    this.selfSource = src;
+    state.recording.playingSelf = true;
+    state.recording.selfStartCtxTime = ctx.currentTime;
+    state.recording.selfDurationSec = buffer.duration;
+    src.onended = () => {
+      if (this.selfSource !== src) return;
+      this.selfSource = null;
+      state.recording.playingSelf = false;
+      updateStage4RecControls();
+    };
+    src.start(0);
+    updateStage4RecControls();
+  }
+}
+
+const audio = new AudioEngine();
+
+// ============================================================================
+// Microphone Recorder + Clean 16kHz Mono Resampler
+// ============================================================================
+class MicRecorder {
+  constructor() {
+    this.stream = null;
+    this.sourceNode = null;
+    this.captureNode = null;
+    this.sinkGain = null;
+    this.chunks = [];
+    this.sampleRate = 48000;
+    this.active = false;
+    this.workletLoaded = false;
+  }
+
+  async start() {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      throw new Error(t('status.micApiUnavailable'));
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+    const ctx = audio.ensureContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+
+    this.stream = stream;
+    this.sampleRate = ctx.sampleRate || 48000;
+    this.chunks = [];
+    this.active = true;
+    this.sourceNode = ctx.createMediaStreamSource(stream);
+    this.sinkGain = ctx.createGain();
+    this.sinkGain.gain.value = 0;
+
+    let usedWorklet = false;
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        if (!this.workletLoaded) {
+          const code = `
+            class PcmCaptureProcessor extends AudioWorkletProcessor {
+              process(inputs) {
+                const input = inputs[0];
+                if (input && input[0] && input[0].length > 0) {
+                  this.port.postMessage(input[0].slice(0));
+                }
+                return true;
+              }
+            }
+            registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
+          `;
+          const blob = new Blob([code], { type: 'application/javascript' });
+          const url = URL.createObjectURL(blob);
+          try {
+            await ctx.audioWorklet.addModule(url);
+            this.workletLoaded = true;
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        }
+        const node = new AudioWorkletNode(ctx, 'pcm-capture-processor');
+        node.port.onmessage = (ev) => {
+          if (this.active && ev.data instanceof Float32Array) {
+            this.chunks.push(ev.data);
+          }
+        };
+        this.captureNode = node;
+        this.sourceNode.connect(node);
+        node.connect(this.sinkGain);
+        this.sinkGain.connect(ctx.destination);
+        usedWorklet = true;
+      } catch {
+        usedWorklet = false;
+      }
+    }
+
+    if (!usedWorklet) {
+      const sp = ctx.createScriptProcessor(2048, 1, 1);
+      sp.onaudioprocess = (ev) => {
+        if (!this.active) return;
+        const ch0 = ev.inputBuffer.getChannelData(0);
+        this.chunks.push(new Float32Array(ch0));
+      };
+      this.captureNode = sp;
+      this.sourceNode.connect(sp);
+      sp.connect(this.sinkGain);
+      this.sinkGain.connect(ctx.destination);
+    }
+  }
+
+  stop() {
+    this.active = false;
+    try {
+      if (this.sourceNode) this.sourceNode.disconnect();
+    } catch {
+      // noop
+    }
+    try {
+      if (this.captureNode) {
+        if (this.captureNode.port) this.captureNode.port.onmessage = null;
+        if ('onaudioprocess' in this.captureNode) this.captureNode.onaudioprocess = null;
+        this.captureNode.disconnect();
+      }
+    } catch {
+      // noop
+    }
+    try {
+      if (this.sinkGain) this.sinkGain.disconnect();
+    } catch {
+      // noop
+    }
+    // Always stop all media tracks immediately (tauri#6623 lesson)
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // noop
+        }
+      }
+    }
+    this.sourceNode = null;
+    this.captureNode = null;
+    this.sinkGain = null;
+    this.stream = null;
+
+    const merged = concatFloat32(this.chunks);
+    this.chunks = [];
+    return resampleTo16k(merged, this.sampleRate);
+  }
+}
+
+function concatFloat32(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+function resampleTo16k(samples, srcRate) {
+  if (!samples || samples.length === 0) return new Float32Array(0);
+  if (Math.abs(srcRate - TARGET_REC_SR) < 1) return samples;
+  const ratio = srcRate / TARGET_REC_SR;
+  const outLen = Math.max(1, Math.floor(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  if (ratio > 1) {
+    const winHalf = Math.max(1, Math.floor(ratio / 2));
+    for (let i = 0; i < outLen; i++) {
+      const center = i * ratio;
+      const start = Math.max(0, Math.floor(center - winHalf));
+      const end = Math.min(samples.length, Math.ceil(center + winHalf));
+      let sum = 0;
+      const count = Math.max(1, end - start);
+      for (let j = start; j < end; j++) sum += samples[j];
+      out[i] = sum / count;
+    }
+  } else {
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = samples[idx] || 0;
+      const b = samples[Math.min(samples.length - 1, idx + 1)] || a;
+      out[i] = a + (b - a) * frac;
+    }
+  }
+  return out;
+}
+
+function computeRmsPeaks(samples, bars = 120) {
+  if (!samples || samples.length === 0 || bars <= 0) return [];
+  const step = Math.max(1, Math.floor(samples.length / bars));
+  const raw = new Array(bars).fill(0);
+  let peakMax = 1e-6;
+  for (let b = 0; b < bars; b++) {
+    const start = b * step;
+    const end = Math.min(samples.length, start + step);
+    if (start >= samples.length) break;
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      sumSq += samples[i] * samples[i];
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, end - start));
+    raw[b] = rms;
+    if (rms > peakMax) peakMax = rms;
+  }
+  return raw.map((v) => Math.max(0, Math.min(1, v / peakMax)));
+}
+
+const mic = new MicRecorder();
+
+// ============================================================================
+// High-DPI Canvas Waveform Renderer
+// ============================================================================
+function drawWaveformCanvas(canvas, peaks, options = {}) {
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(1, Math.floor(rect.width));
+  const cssH = Math.max(1, Math.floor(rect.height));
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const targetW = Math.floor(cssW * dpr);
+  const targetH = Math.floor(cssH * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const midY = cssH / 2;
+  // Subtle baseline
+  ctx.fillStyle = options.baselineColor || '#252933';
+  ctx.fillRect(0, Math.floor(midY), cssW, 1);
+
+  if (!peaks || peaks.length === 0) return;
+
+  // Optional Stage 1 slice highlight band
+  if (options.sliceBand && options.sliceBand.end > options.sliceBand.start) {
+    const sx = options.sliceBand.start * cssW;
+    const ex = options.sliceBand.end * cssW;
+    ctx.fillStyle = options.sliceFillColor || 'rgba(86, 163, 200, 0.14)';
+    ctx.fillRect(sx, 0, Math.max(2, ex - sx), cssH);
+    ctx.fillStyle = options.sliceEdgeColor || 'rgba(86, 163, 200, 0.72)';
+    ctx.fillRect(Math.floor(sx), 0, 1, cssH);
+    ctx.fillRect(Math.floor(ex), 0, 1, cssH);
+  }
+
+  const progress = Math.max(0, Math.min(1, options.progress ?? 0));
+  const playedColor = options.playedColor || 'rgba(86, 163, 200, 0.90)';
+  const unplayedColor = options.unplayedColor || '#424854';
+  const hoverColor = options.hoverColor || 'rgba(86, 163, 200, 0.36)';
+  const hoverRatio = options.hoverRatio;
+
+  const count = peaks.length;
+  const stride = cssW / count;
+  const barW = Math.max(1, Math.min(3, stride * 0.62));
+  const maxBarH = Math.max(4, cssH - 8);
+
+  for (let i = 0; i < count; i++) {
+    const ratio = (i + 0.5) / count;
+    const amp = Math.max(0, Math.min(1, Number(peaks[i]) || 0));
+    const barH = Math.max(2, Math.pow(amp, 0.85) * maxBarH);
+    const x = Math.floor(i * stride + (stride - barW) / 2);
+    const y = Math.round(midY - barH / 2);
+
+    if (options.uniformColor) {
+      ctx.fillStyle = options.uniformColor;
+    } else if (ratio <= progress) {
+      ctx.fillStyle = playedColor;
+    } else if (hoverRatio !== null && hoverRatio !== undefined && ratio <= hoverRatio && ratio > progress) {
+      ctx.fillStyle = hoverColor;
+    } else {
+      ctx.fillStyle = unplayedColor;
+    }
+    ctx.fillRect(x, y, barW, barH);
+  }
+
+  // Crisp playhead cursor
+  if (options.showPlayhead !== false) {
+    const px = Math.max(1, Math.min(cssW - 2, Math.round(progress * cssW)));
+    ctx.fillStyle = options.cursorColor || '#ECEAE4';
+    ctx.fillRect(px, 2, 1.5, cssH - 4);
+  }
+}
+
+function getMainWaveformPeaks() {
+  if (state.stage === 1) {
+    return state.clipWaveformPeaks;
+  }
+  const seg = currentSegment();
+  if (state.segmentWaveform && seg && state.segmentWaveform.segId === seg.id && state.segmentWaveform.peaks.length) {
+    return state.segmentWaveform.peaks;
+  }
+  // Fallback slice of clip peaks so waveform never flashes blank while segment peaks load
+  if (seg && state.clip && state.clip.duration_ms > 0 && state.clipWaveformPeaks.length > 0) {
+    const total = state.clipWaveformPeaks.length;
+    const startIdx = Math.floor(((seg.padded_start_ms ?? seg.original_start_ms) / state.clip.duration_ms) * total);
+    const endIdx = Math.max(
+      startIdx + 1,
+      Math.ceil(((seg.padded_end_ms ?? seg.original_end_ms) / state.clip.duration_ms) * total)
+    );
+    return state.clipWaveformPeaks.slice(Math.max(0, startIdx), Math.min(total, endIdx));
+  }
+  return state.clipWaveformPeaks;
+}
+
+function computeStage1SliceBand() {
+  if (state.stage !== 1 || !state.clip || !state.clip.duration_ms) return null;
+  const segs = state.clip.segments || [];
+  const startSeg = segs.find((s) => s.id === state.sliceStartId);
+  const endSeg = segs.find((s) => s.id === state.sliceEndId);
+  if (!startSeg || !endSeg || startSeg.id > endSeg.id) return null;
+  return {
+    start: Math.max(0, Math.min(1, startSeg.original_start_ms / state.clip.duration_ms)),
+    end: Math.max(0, Math.min(1, endSeg.original_end_ms / state.clip.duration_ms)),
+  };
+}
+
+function renderFrameLoop() {
+  const seg = currentSegment();
+  const dur = audio.getDuration();
+  const cur = audio.getCurrentTime();
+
+  let progress = 0;
+  if (state.stage === 1 && state.clip && state.clip.duration_ms > 0) {
+    if (seg) {
+      const segStart = (seg.padded_start_ms ?? seg.original_start_ms ?? 0) / 1000;
+      progress = Math.max(0, Math.min(1, (segStart + cur * state.speed) / (state.clip.duration_ms / 1000)));
+    }
+    dom.waveformTime.textContent = `${formatMs(seg ? seg.original_start_ms : 0)} / ${formatMs(state.clip.duration_ms)}`;
+  } else {
+    progress = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+    dom.waveformTime.textContent = `${formatSec(cur)} / ${formatSec(dur)}`;
+  }
+
+  drawWaveformCanvas(dom.waveformCanvas, getMainWaveformPeaks(), {
+    progress,
+    hoverRatio: state.hoverWaveformRatio,
+    sliceBand: computeStage1SliceBand(),
+    showPlayhead: true,
+  });
+
+  // Stage 4 dual envelopes & chorusing live countdown
+  if (state.stage === 4) {
+    const nativeCanvas = document.querySelector('[data-testid="envelope-native-canvas"]');
+    const userCanvas = document.querySelector('[data-testid="envelope-user-canvas"]');
+    if (nativeCanvas) {
+      drawWaveformCanvas(nativeCanvas, getMainWaveformPeaks(), {
+        progress: audio.isPlaying && dur > 0 ? cur / dur : 0,
+        baselineColor: '#D1CCC1',
+        playedColor: 'rgba(43, 110, 140, 0.92)',
+        unplayedColor: 'rgba(43, 110, 140, 0.30)',
+        cursorColor: '#181A1E',
+        showPlayhead: audio.isPlaying,
+      });
+    }
+    if (userCanvas) {
+      const rec = state.recording;
+      let selfProg = 0;
+      if (rec.playingSelf && audio.ctx && rec.selfDurationSec > 0) {
+        selfProg = Math.max(0, Math.min(1, (audio.ctx.currentTime - rec.selfStartCtxTime) / rec.selfDurationSec));
+      }
+      const userTone = rec.fluency
+        ? rec.fluency.passed
+          ? 'rgba(22, 101, 52, 0.85)'
+          : 'rgba(146, 64, 14, 0.85)'
+        : 'rgba(87, 90, 97, 0.75)';
+      drawWaveformCanvas(userCanvas, rec.peaks, {
+        progress: rec.playingSelf ? selfProg : 1,
+        baselineColor: '#D1CCC1',
+        playedColor: userTone,
+        unplayedColor: 'rgba(87, 90, 97, 0.24)',
+        cursorColor: '#181A1E',
+        showPlayhead: rec.playingSelf,
+      });
+    }
+
+    if (state.chorusing.enabled && state.chorusing.phase === 'gap') {
+      const elapsed = performance.now() - state.chorusing.gapStartTs;
+      const remain = Math.max(0, state.chorusing.gapTotalMs - elapsed);
+      const fill = document.getElementById('chorusing-fill');
+      const label = document.getElementById('chorusing-label');
+      if (fill && state.chorusing.gapTotalMs > 0) {
+        fill.style.width = `${Math.min(100, (elapsed / state.chorusing.gapTotalMs) * 100).toFixed(1)}%`;
+      }
+      if (label) {
+        label.textContent = t('stage4.chorusingSpeakGap', {
+          remain: (remain / 1000).toFixed(1),
+          total: (state.chorusing.gapTotalMs / 1000).toFixed(1),
+        });
+      }
+    }
+  }
+
+  requestAnimationFrame(renderFrameLoop);
+}
+
+// ============================================================================
+// Data Loading & Segment Lifecycle
+// ============================================================================
+async function init() {
+  setLocale(getLocale());
+  applyStaticI18n();
+  bindShellEvents();
+  bindGlobalKeyboard();
+  requestAnimationFrame(renderFrameLoop);
+
+  try {
+    const data = await api.listClips();
+    state.clips = Array.isArray(data.clips) ? data.clips : [];
+    if (state.clips.length > 0) {
+      state.clipLoadState = 'ready';
+      await selectClip(state.clips[0].id, { autoStage: 1 });
+    } else {
+      state.clipLoadState = 'empty';
+      renderAll();
+    }
+  } catch (err) {
+    state.clipLoadState = 'offline';
+    setStatus(t('status.backendFailed', { error: err.message }), 'error', 0);
+    renderAll();
+  }
+}
+
+async function selectClip(clipId, opts = {}) {
+  stopChorusing();
+  audio.stopAll(true);
+  releasePeek(true);
+
+  try {
+    const data = await api.getClip(clipId);
+    state.activeClipId = clipId;
+    state.clip = data.clip;
+    state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
+    state.blindspots = Array.isArray(data.blindspots) ? data.blindspots : [];
+    state.blindspotsMarkdown = '';
+    state.segmentIdx = 0;
+    state.segmentWaveform = null;
+    state.lastGrade = null;
+    state.clozeHint = null;
+    state.spoiler = { mode: 'hidden' };
+    state.coach = { key: null, data: null, loading: false, error: null };
+    state.cues = { key: null, data: null, loading: false, error: null };
+    resetRecordingForSegment();
+
+    const segs = state.clip?.segments || [];
+    state.sliceStartId = segs[0]?.id ?? null;
+    state.sliceEndId = segs[Math.min(segs.length - 1, 5)]?.id ?? segs[segs.length - 1]?.id ?? null;
+    state.sliceTitle = '';
+
+    if (opts.autoStage) {
+      state.stage = opts.autoStage;
+    }
+
+    renderAll();
+    await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
+  } catch (err) {
+    setStatus(t('status.clipLoadFailed', { error: err.message }), 'error');
+  }
+}
+
+function resetRecordingForSegment() {
+  if (state.recording.status === 'recording') {
+    mic.stop();
+  }
+  audio.stopSelf();
+  state.recording = {
+    status: 'idle',
+    key: segKey(),
+    pcm16k: null,
+    buffer: null,
+    peaks: [],
+    fluency: null,
+    playingSelf: false,
+    selfStartCtxTime: 0,
+    selfDurationSec: 0,
+  };
+}
+
+async function setStage(nextStage) {
+  const s = Number(nextStage);
+  if (![1, 2, 3, 4].includes(s)) return;
+  if (state.stage === s) {
+    if (s === 2) focusDictationInput();
+    return;
+  }
+
+  // Leaving Stage 4 stops chorusing & active recording
+  if (state.stage === 4) {
+    stopChorusing();
+    if (state.recording.status === 'recording') {
+      mic.stop();
+      state.recording.status = 'idle';
+    }
+    audio.stopSelf();
+  }
+
+  // Always enforce clean Spoiler Guard reset on stage transition
+  releasePeek(true);
+  if (s === 2) {
+    state.spoiler = { mode: 'hidden' };
+  }
+
+  state.stage = s;
+  renderAll();
+  await loadStageResources();
+
+  if (s === 2) {
+    focusDictationInput();
+  }
+}
+
+async function goToSegment(nextIdx, opts = {}) {
+  const segs = state.clip?.segments || [];
+  if (segs.length === 0) return;
+  const clamped = Math.max(0, Math.min(segs.length - 1, nextIdx));
+  if (clamped === state.segmentIdx && !opts.force) return;
+
+  // Enforce zero-leakage Spoiler Guard reset BEFORE updating segment!
+  releasePeek(true);
+  state.spoiler = { mode: 'hidden' };
+  state.lastGrade = null;
+  state.clozeHint = null;
+  cancelChorusingTimer();
+  audio.stopAll(true);
+
+  state.segmentIdx = clamped;
+  resetRecordingForSegment();
+  updateShellHeaderAndTelemetry();
+
+  if (state.stage === 2) {
+    syncStage2OnSegmentChange();
+  } else {
+    renderStageContent();
+  }
+
+  await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
+}
+
+async function onActiveSegmentChanged(opts = {}) {
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+  const clipId = state.activeClipId;
+  const segId = seg.id;
+
+  // Load 120-bar segment waveform in background
+  api
+    .getSegmentWaveform(clipId, segId, 120)
+    .then((wf) => {
+      if (state.activeClipId === clipId && currentSegment()?.id === segId) {
+        state.segmentWaveform = {
+          clipId,
+          segId,
+          peaks: Array.isArray(wf.peaks) ? wf.peaks : [],
+          start_ms: wf.start_ms,
+          end_ms: wf.end_ms,
+          duration_ms: wf.duration_ms,
+        };
+      }
+    })
+    .catch(() => {});
+
+  await loadStageResources();
+
+  if (opts.autoPlay) {
+    await audio.replay();
+  }
+}
+
+async function loadStageResources() {
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+  const clipId = state.activeClipId;
+  const key = segKey(clipId, seg);
+
+  if (state.stage === 2 && state.dictationMode === 'cloze') {
+    await ensureClozeScaffold();
+  }
+
+  if (state.stage === 3) {
+    if (state.coach.key !== key) {
+      state.coach = { key, data: null, loading: true, error: null };
+      renderStage3Coach();
+      api
+        .getSegmentCoach(clipId, seg.id)
+        .then((data) => {
+          if (state.coach.key === key) {
+            state.coach = { key, data, loading: false, error: null };
+            if (state.stage === 3) {
+              renderStage3Context();
+              renderStage3Coach();
+            }
+          }
+        })
+        .catch((err) => {
+          if (state.coach.key === key) {
+            state.coach = { key, data: null, loading: false, error: err.message };
+            if (state.stage === 3) renderStage3Coach();
+          }
+        });
+    }
+    refreshBlindspots(clipId);
+  }
+
+  if (state.stage === 4) {
+    if (state.cues.key !== key) {
+      state.cues = { key, data: null, loading: true, error: null };
+      renderStage4CueBox();
+      api
+        .getSegmentCues(clipId, seg.id)
+        .then((data) => {
+          if (state.cues.key === key) {
+            state.cues = { key, data, loading: false, error: null };
+            if (state.stage === 4) renderStage4CueBox();
+          }
+        })
+        .catch((err) => {
+          if (state.cues.key === key) {
+            state.cues = { key, data: null, loading: false, error: err.message };
+            if (state.stage === 4) renderStage4CueBox();
+          }
+        });
+    }
+  }
+}
+
+async function refreshBlindspots(clipId = state.activeClipId) {
+  if (!clipId) return;
+  try {
+    const data = await api.getBlindspots(clipId);
+    if (state.activeClipId !== clipId) return;
+    state.blindspots = Array.isArray(data.blindspots) ? data.blindspots : [];
+    state.blindspotsMarkdown = typeof data.markdown === 'string' ? data.markdown : '';
+    updateClipBlindspotCount(clipId, state.blindspots.length);
+    if (state.stage === 3) {
+      renderStage3Blindspots();
+    }
+  } catch (err) {
+    setStatus(t('status.blindspotsSyncFailed', { error: err.message }), 'error');
+  }
+}
+
+function updateClipBlindspotCount(clipId, count) {
+  const item = state.clips.find((c) => c.id === clipId);
+  if (item) item.blindspot_count = count;
+}
+
+async function setSpeed(nextSpeed) {
+  const snapped = SPEEDS.reduce((best, cur) =>
+    Math.abs(cur - nextSpeed) < Math.abs(best - nextSpeed) ? cur : best
+  );
+  if (Math.abs(snapped - state.speed) < 0.001) return;
+
+  const wasPlaying = audio.isPlaying;
+  const oldDur = audio.getDuration();
+  const ratio = oldDur > 0 ? audio.getCurrentTime() / oldDur : 0;
+
+  state.speed = snapped;
+  audio.activeKey = null;
+  audio.activeBuffer = null;
+  updateShellHeaderAndTelemetry();
+  setStatus(t('status.speedSet', { speed: state.speed.toFixed(1) }), 'info', 1400);
+
+  if (wasPlaying) {
+    await audio.playFrom(0);
+    const newDur = audio.getDuration();
+    if (ratio > 0.02 && ratio < 0.96 && newDur > 0) {
+      await audio.playFrom(ratio * newDur);
+    }
+  }
+}
+
+function stepSpeed(delta) {
+  const idx = SPEEDS.findIndex((s) => Math.abs(s - state.speed) < 0.01);
+  const nextIdx = Math.max(0, Math.min(SPEEDS.length - 1, (idx === -1 ? 3 : idx) + delta));
+  setSpeed(SPEEDS[nextIdx]);
+}
+
+// ============================================================================
+// Stage 2: True Zero-Leakage Spoiler Guard & Grading
+// ============================================================================
+async function requestPeek(level) {
+  if (state.stage !== 2) return;
+  if (state.spoiler.mode === 'unlocked') return;
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+
+  const clamped = Math.max(1, Math.min(4, level));
+  const seq = ++state.peekSeq;
+  const cacheKey = `${state.activeClipId}:${seg.id}:${clamped}`;
+
+  const cached = state.hintCache.get(cacheKey);
+  if (cached) {
+    if (!state.altHeld || state.stage !== 2) return;
+    state.spoiler = { mode: 'peeking', level: clamped, text: cached.hint_text, loading: false };
+    updateStage2SpoilerDom();
+    return;
+  }
+
+  state.spoiler = { mode: 'peeking', level: clamped, text: null, loading: true };
+  updateStage2SpoilerDom();
+
+  try {
+    const data = await api.getSegmentHint(state.activeClipId, seg.id, clamped);
+    state.hintCache.set(cacheKey, data);
+    // Strict async race guard: NEVER write into DOM if Alt was already released or segment changed!
+    if (seq !== state.peekSeq || !state.altHeld || state.stage !== 2 || state.spoiler.mode !== 'peeking') {
+      return;
+    }
+    state.spoiler = { mode: 'peeking', level: clamped, text: data.hint_text || '', loading: false };
+    updateStage2SpoilerDom();
+  } catch (err) {
+    if (seq === state.peekSeq && state.spoiler.mode === 'peeking') {
+      releasePeek(true);
+      setStatus(t('status.hintUnavailable', { error: err.message }), 'error');
+    }
+  }
+}
+
+function releasePeek(silent = false) {
+  state.altHeld = false;
+  state.peekSeq++;
+  if (state.spoiler.mode === 'peeking') {
+    state.spoiler = { mode: 'hidden' };
+  }
+  // Unconditionally wipe peek DOM strip immediately!
+  const strip = document.querySelector('[data-testid="spoiler-peek-strip"]');
+  if (strip) strip.replaceChildren();
+  if (!silent && state.stage === 2) {
+    updateStage2SpoilerDom();
+  }
+}
+
+async function toggleUnlockCurrentSegment() {
+  if (state.stage !== 2) return;
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+
+  if (state.spoiler.mode === 'unlocked') {
+    state.spoiler = { mode: 'hidden' };
+    updateStage2SpoilerDom();
+    return;
+  }
+
+  releasePeek(true);
+  let fullText = seg.text || '';
+  if (!fullText) {
+    try {
+      const h4 = await api.getSegmentHint(state.activeClipId, seg.id, 4);
+      fullText = h4.hint_text || '';
+    } catch {
+      fullText = '';
+    }
+  }
+  state.spoiler = { mode: 'unlocked', text: fullText };
+  updateStage2SpoilerDom();
+}
+
+async function ensureClozeScaffold() {
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+  const key = segKey();
+  if (state.clozeHint && state.clozeHint.key === key) {
+    updateStage2ClozeDom();
+    return;
+  }
+  try {
+    const data = await api.getSegmentHint(state.activeClipId, seg.id, 1);
+    if (segKey() === key && state.dictationMode === 'cloze') {
+      state.clozeHint = { key, text: data.hint_text || '' };
+      updateStage2ClozeDom();
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function toggleDictationMode() {
+  state.dictationMode = state.dictationMode === 'full' ? 'cloze' : 'full';
+  if (state.stage === 2) {
+    const toggleBtn = document.querySelector('[data-testid="dictation-mode-toggle"]');
+    if (toggleBtn) {
+      toggleBtn.textContent = state.dictationMode === 'cloze' ? t('stage2.modeCloze') : t('stage2.modeFull');
+      toggleBtn.classList.toggle('is-accent', state.dictationMode === 'cloze');
+    }
+    if (state.dictationMode === 'cloze') {
+      ensureClozeScaffold();
+    } else {
+      updateStage2ClozeDom();
+    }
+    focusDictationInput();
+  }
+}
+
+async function submitDictationGrade() {
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+  const input = document.getElementById('dictation-input');
+  const hypothesis = input ? input.value.trim() : '';
+  const key = segKey();
+
+  // If already passed on exact same text, Enter advances to next segment & starts playback!
+  if (
+    state.lastGrade &&
+    state.lastGrade.key === key &&
+    state.lastGrade.report?.passed &&
+    state.lastGrade.hypothesis === hypothesis
+  ) {
+    await advanceToNextSegmentAndPlay();
+    return;
+  }
+
+  if (!hypothesis) {
+    setStatus(t('status.typeFirst'), 'info', 2200);
+    return;
+  }
+
+  try {
+    const data = await api.gradeSegment(state.activeClipId, seg.id, hypothesis);
+    if (segKey() !== key) return;
+    const report = data.report || {};
+    state.lastGrade = { key, hypothesis, report };
+    if (report.passed) {
+      state.passedSegments.add(key);
+      setStatus(t('status.gradePass'), 'ok', 2800);
+    } else {
+      setStatus(
+        t('status.gradeIssues', { count: report.hard_token_errors ?? report.issues?.length ?? 1 }),
+        'info',
+        2800
+      );
+    }
+    if (Array.isArray(data.blindspots)) {
+      state.blindspots = data.blindspots;
+      updateClipBlindspotCount(state.activeClipId, data.blindspots.length);
+    }
+    renderStage2Diff();
+  } catch (err) {
+    setStatus(t('status.gradeFailed', { error: err.message }), 'error');
+  }
+}
+
+async function advanceToNextSegmentAndPlay() {
+  const segs = state.clip?.segments || [];
+  if (state.segmentIdx + 1 < segs.length) {
+    await goToSegment(state.segmentIdx + 1, { autoPlay: true });
+  } else {
+    setStatus(t('status.finalSegment'), 'ok', 3200);
+  }
+}
+
+// 4-Tier Diff Classification & Alignment
+function classifyDiffTier(rawTier) {
+  return translateDiffTier(rawTier);
+}
+
+function formatAcceptedNote(raw) {
+  return translateAcceptedNote(raw);
+}
+
+function cleanWordForMatch(word) {
+  return String(word || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function buildInlineDiffTokens(report, hypothesis) {
+  const issues = Array.isArray(report.issues) ? report.issues : [];
+  const refText = String(report.revealed_text || currentSegment()?.text || '').trim();
+  const refWords = refText ? refText.split(/\s+/) : [];
+
+  if (report.passed || issues.length === 0) {
+    const words = refWords.length ? refWords : String(hypothesis || '').trim().split(/\s+/).filter(Boolean);
+    return words.map((w) => ({ color: 'green', text: w }));
+  }
+
+  if (refWords.length === 0) {
+    return issues.map((iss) => {
+      const meta = classifyDiffTier(iss.tier);
+      const refStr = (iss.ref_tokens || []).join(' ');
+      const hypStr = (iss.hyp_tokens || []).join(' ');
+      return { color: meta.color, text: refStr || hypStr, strike: refStr && hypStr ? hypStr : '' };
+    });
+  }
+
+  const tokens = [];
+  const refIssues = issues.filter((i) => Array.isArray(i.ref_tokens) && i.ref_tokens.length > 0);
+  const extraIssues = issues.filter((i) => !i.ref_tokens || i.ref_tokens.length === 0);
+
+  let issueCursor = 0;
+  let i = 0;
+  while (i < refWords.length) {
+    const curIssue = refIssues[issueCursor];
+    if (curIssue) {
+      const firstRef = cleanWordForMatch(curIssue.ref_tokens[0]);
+      const curWordNorm = cleanWordForMatch(refWords[i]);
+      if (firstRef && curWordNorm === firstRef) {
+        const spanLen = Math.min(curIssue.ref_tokens.length, refWords.length - i);
+        const surface = refWords.slice(i, i + spanLen).join(' ');
+        const meta = classifyDiffTier(curIssue.tier);
+        const hypStr = (curIssue.hyp_tokens || []).join(' ');
+        if (hypStr) {
+          tokens.push({ color: meta.color, strike: hypStr, text: surface });
+        } else {
+          tokens.push({ color: meta.color, text: `+${surface}` });
+        }
+        issueCursor++;
+        i += spanLen;
+        continue;
+      }
+    }
+    tokens.push({ color: 'green', text: refWords[i] });
+    i++;
+  }
+
+  for (const extra of extraIssues) {
+    const hypStr = (extra.hyp_tokens || []).join(' ');
+    if (hypStr) {
+      tokens.push({ color: 'red', strike: hypStr, text: '' });
+    }
+  }
+  return tokens;
+}
+
+// ============================================================================
+// Stage 4: Chorusing Loop & Mic Recording / Fluency
+// ============================================================================
+function cancelChorusingTimer() {
+  if (state.chorusing.timerId) {
+    clearTimeout(state.chorusing.timerId);
+    state.chorusing.timerId = null;
+  }
+  if (state.chorusing.phase === 'gap') {
+    state.chorusing.phase = 'idle';
+    updateChorusingUi();
+  }
+}
+
+function stopChorusing() {
+  cancelChorusingTimer();
+  state.chorusing.enabled = false;
+  state.chorusing.phase = 'idle';
+  updateChorusingUi();
+}
+
+function onChorusingAudioEnd() {
+  if (!state.chorusing.enabled || state.stage !== 4 || state.recording.status === 'recording') {
+    return;
+  }
+  const segMs = Math.max(800, Math.round(audio.getDuration() * 1000));
+  const gapMs = Math.max(1200, Math.round(segMs * 1.5));
+  state.chorusing.phase = 'gap';
+  state.chorusing.gapStartTs = performance.now();
+  state.chorusing.gapTotalMs = gapMs;
+  updateChorusingUi();
+
+  state.chorusing.timerId = setTimeout(() => {
+    state.chorusing.timerId = null;
+    if (!state.chorusing.enabled || state.stage !== 4 || state.recording.status === 'recording') {
+      return;
+    }
+    state.chorusing.phase = 'playing';
+    updateChorusingUi();
+    audio.playFrom(0, onChorusingAudioEnd);
+  }, gapMs);
+}
+
+async function toggleChorusing() {
+  if (state.stage !== 4) return;
+  if (state.chorusing.enabled) {
+    stopChorusing();
+    audio.pause();
+    return;
+  }
+  state.chorusing.enabled = true;
+  state.chorusing.phase = 'playing';
+  updateChorusingUi();
+  await audio.playFrom(0, onChorusingAudioEnd);
+}
+
+async function toggleRecording() {
+  if (state.stage !== 4) return;
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+
+  if (state.recording.status === 'recording') {
+    const pcm16k = mic.stop();
+    if (!pcm16k || pcm16k.length < 800) {
+      state.recording.status = 'idle';
+      updateStage4RecControls();
+      setStatus(t('status.recTooShort'), 'info', 2600);
+      return;
+    }
+
+    const ctx = audio.ensureContext();
+    const recBuf = ctx.createBuffer(1, pcm16k.length, TARGET_REC_SR);
+    recBuf.copyToChannel(pcm16k, 0);
+
+    const key = segKey();
+    state.recording.key = key;
+    state.recording.pcm16k = pcm16k;
+    state.recording.buffer = recBuf;
+    state.recording.peaks = computeRmsPeaks(pcm16k, 120);
+    state.recording.fluency = null;
+    state.recording.status = 'analyzing';
+    updateStage4RecControls();
+    renderStage4Fluency();
+
+    try {
+      const report = await api.analyzeFluency(state.activeClipId, seg.id, pcm16k);
+      if (state.recording.key === key) {
+        state.recording.fluency = report;
+        state.recording.status = 'idle';
+        updateStage4RecControls();
+        renderStage4Fluency();
+        const flagLabels = translateFluencyFlags(report)
+          .map((item) => item.text)
+          .join(' · ');
+        setStatus(
+          report.passed ? t('status.fluencyPass') : t('status.fluencyFlags', { flags: flagLabels }),
+          report.passed ? 'ok' : 'info',
+          3600
+        );
+      }
+    } catch (err) {
+      state.recording.status = 'idle';
+      updateStage4RecControls();
+      setStatus(t('status.fluencyFailed', { error: err.message }), 'error');
+    }
+    return;
+  }
+
+  // Start recording
+  stopChorusing();
+  audio.stopAll(false);
+  try {
+    await mic.start();
+    state.recording.status = 'recording';
+    state.recording.key = segKey();
+    updateStage4RecControls();
+    setStatus(t('status.recordingLive'), 'info', 0);
+  } catch (err) {
+    state.recording.status = 'idle';
+    updateStage4RecControls();
+    setStatus(
+      t('status.micUnavailable', { error: err.message || t('status.micPermissionDenied') }),
+      'error',
+      4200
+    );
+  }
+}
+
+async function playSelfRecording() {
+  if (state.stage !== 4) return;
+  if (!state.recording.buffer) {
+    setStatus(t('status.noRecording'), 'info', 2400);
+    return;
+  }
+  await audio.playSelf(state.recording.buffer);
+}
+
+function setCueLevel(level) {
+  const clamped = Math.max(0, Math.min(3, Number(level) || 0));
+  state.cueLevel = clamped;
+  if (state.stage === 4) {
+    document.querySelectorAll('.cue-tab').forEach((btn) => {
+      const active = Number(btn.dataset.cueLevel) === clamped;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    renderStage4CueBox();
+  }
+}
+
+// ============================================================================
+// Rendering: Static Shell Header, Bilingual Hot-Switch & Footer Telemetry
+// ============================================================================
+function applyStaticI18n() {
+  const locale = getLocale();
+  const isBilingual = locale === 'zh' && getLabelStyle() === 'bilingual';
+
+  document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
+  document.title = t('app.title');
+
+  dom.clipBadge.title = t('topbar.clipBadgeTitle');
+  if (dom.stageRail) {
+    dom.stageRail.setAttribute('aria-label', t('topbar.stageRailAria'));
+    dom.stageRail.classList.toggle('is-bilingual', isBilingual);
+  }
+
+  dom.stageTabs.forEach((btn) => {
+    const stageNum = Number(btn.dataset.stage);
+    const parts = getStageTabParts(stageNum);
+    btn.title = parts.title;
+    const labelEl = btn.querySelector('.stage-label');
+    if (labelEl) {
+      if (parts.secondary) {
+        labelEl.replaceChildren(
+          document.createTextNode(parts.primary),
+          el('span', { className: 'stage-label-sub', text: parts.secondary })
+        );
+      } else {
+        labelEl.textContent = parts.primary;
+      }
+    }
+  });
+
+  dom.speedDownBtn.title = t('topbar.speedDownTitle');
+  dom.speedDownBtn.setAttribute('aria-label', t('topbar.speedDownAria'));
+  dom.speedPill.title = t('topbar.speedPillTitle');
+  dom.speedUpBtn.title = t('topbar.speedUpTitle');
+  dom.speedUpBtn.setAttribute('aria-label', t('topbar.speedUpAria'));
+
+  if (dom.localeToggle) {
+    dom.localeToggle.title = t('topbar.localeToggleTitle');
+    dom.localeToggle.setAttribute('aria-label', t('topbar.localeToggleAria'));
+    dom.localeToggle.dataset.locale = locale;
+    dom.localeToggle.querySelectorAll('.locale-opt').forEach((opt) => {
+      opt.classList.toggle('is-active', opt.dataset.localeOpt === locale);
+    });
+  }
+
+  dom.cmdTrigger.title = t('topbar.cmdTriggerTitle');
+
+  if (dom.waveformStrip) {
+    dom.waveformStrip.setAttribute('aria-label', t('waveform.stripAria'));
+  }
+  dom.playToggleBtn.title = t('waveform.playTitle');
+  dom.playToggleBtn.setAttribute('aria-label', t('waveform.playAria'));
+  dom.prevSegBtn.title = t('waveform.prevSegTitle');
+  dom.prevSegBtn.setAttribute('aria-label', t('waveform.prevSegAria'));
+  dom.nextSegBtn.title = t('waveform.nextSegTitle');
+  dom.nextSegBtn.setAttribute('aria-label', t('waveform.nextSegAria'));
+
+  if (dom.paletteDialog) {
+    dom.paletteDialog.setAttribute('aria-label', t('palette.aria'));
+  }
+  dom.paletteInput.placeholder = t('palette.placeholder');
+
+  syncTransportUi();
+}
+
+function captureEditableFocus() {
+  const active = document.activeElement;
+  if (!active || !active.dataset || !active.dataset.testid) return null;
+  if (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA' && active.tagName !== 'SELECT') {
+    return null;
+  }
+  return {
+    testid: active.dataset.testid,
+    selectionStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+    selectionEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+  };
+}
+
+function restoreEditableFocus(saved) {
+  if (!saved) return;
+  const next = document.querySelector(`[data-testid="${saved.testid}"]`);
+  if (!next || typeof next.focus !== 'function') return;
+  next.focus();
+  if (
+    saved.selectionStart !== null &&
+    saved.selectionEnd !== null &&
+    typeof next.setSelectionRange === 'function'
+  ) {
+    try {
+      next.setSelectionRange(saved.selectionStart, saved.selectionEnd);
+    } catch {
+      // Ignore selection restore on inputs that do not support selection ranges
+    }
+  }
+}
+
+function handleLocaleToggle() {
+  // Zero-loss hot-switch: NEVER stops Web Audio, NEVER wipes #dictation-input,
+  // NEVER changes Spoiler Guard state, NEVER discards blindspot drafts or Stage 4 recordings.
+  toggleLocale();
+  applyStaticI18n();
+  updateShellHeaderAndTelemetry();
+
+  if (state.stage === 1 && state.mountedStage === 1) {
+    const saved = captureEditableFocus();
+    renderStageContent();
+    restoreEditableFocus(saved);
+  } else if (state.stage === 2 && state.mountedStage === 2) {
+    refreshStage2I18nInPlace();
+  } else if (state.stage === 3 && state.mountedStage === 3) {
+    const saved = captureEditableFocus();
+    renderStage3Context();
+    renderStage3Coach();
+    renderStage3Blindspots();
+    restoreEditableFocus(saved);
+  } else if (state.stage === 4 && state.mountedStage === 4) {
+    refreshStage4I18nInPlace();
+  } else {
+    renderStageContent();
+  }
+
+  if (state.palette.open) {
+    renderPaletteList();
+  }
+  setStatus(t('status.localeSwitched'), 'info', 1800);
+}
+
+function syncTransportUi() {
+  dom.playToggleBtn.textContent = audio.isPlaying ? t('waveform.pause') : t('waveform.play');
+  dom.playToggleBtn.classList.toggle('is-playing', audio.isPlaying);
+}
+
+function updateShellHeaderAndTelemetry() {
+  const clip = state.clip;
+  const segs = clip?.segments || [];
+  const total = segs.length;
+  const segNum = total > 0 ? state.segmentIdx + 1 : 0;
+
+  if (clip) {
+    dom.topbarClipTitle.textContent = clip.title;
+  } else if (state.clipLoadState === 'loading') {
+    dom.topbarClipTitle.textContent = t('topbar.loadingClips');
+  } else if (state.clipLoadState === 'empty') {
+    dom.topbarClipTitle.textContent = t('topbar.noClipsFound');
+  } else if (state.clipLoadState === 'offline') {
+    dom.topbarClipTitle.textContent = t('topbar.backendOffline');
+  } else {
+    dom.topbarClipTitle.textContent = t('topbar.noClipSelected');
+  }
+
+  dom.topbarSegCounter.textContent =
+    total > 0 ? `${String(segNum).padStart(2, '0')}/${String(total).padStart(2, '0')}` : '--/--';
+
+  dom.stageTabs.forEach((btn) => {
+    const active = Number(btn.dataset.stage) === state.stage;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+
+  dom.speedPill.textContent = `${state.speed.toFixed(1)}x`;
+  syncTransportUi();
+
+  // Footer left telemetry (keeps SEG and speed numeric units verbatim)
+  const modeTag =
+    state.stage === 2
+      ? state.spoiler.mode === 'unlocked'
+        ? t('telemetry.mode.unlocked')
+        : state.spoiler.mode === 'peeking'
+          ? t('telemetry.mode.peek', { level: state.spoiler.level })
+          : t('telemetry.mode.blind')
+      : state.stage === 4 && state.recording.status === 'recording'
+        ? t('telemetry.mode.rec')
+        : state.stage === 4 && state.chorusing.enabled
+          ? t('telemetry.mode.chorusing')
+          : getStageShortMode(state.stage);
+
+  dom.telemetryLeft.textContent = `SEG ${String(segNum).padStart(2, '0')}/${String(total).padStart(2, '0')} · ${state.speed.toFixed(1)}x · ${modeTag}`;
+
+  // Context-aware footer keycaps (keycaps never translated)
+  const hintsByStage = {
+    1: [
+      ['Enter', t('telemetry.hint.startBlind')],
+      ['↑/↓', t('telemetry.hint.select')],
+      ['Ctrl+K', t('telemetry.hint.commands')],
+    ],
+    2: [
+      ['Tab', t('telemetry.hint.replay')],
+      ['Alt', t('telemetry.hint.peekL14')],
+      ['Alt+U', t('telemetry.hint.unlock')],
+      ['Enter', t('telemetry.hint.grade')],
+      ['Alt+←/→', t('telemetry.hint.seg')],
+    ],
+    3: [
+      ['Tab', t('telemetry.hint.replay')],
+      ['Alt+[', t('telemetry.hint.rewind')],
+      ['Alt+←/→', t('telemetry.hint.seg')],
+      ['Ctrl+4', t('telemetry.hint.recite')],
+    ],
+    4: [
+      ['Tab', t('telemetry.hint.native')],
+      ['Alt+R', t('telemetry.hint.record')],
+      ['Alt+M', t('telemetry.hint.yours')],
+      ['Alt+C', t('telemetry.hint.chorus')],
+      ['Alt+0-3', t('telemetry.hint.cues')],
+    ],
+  };
+
+  dom.telemetryHints.replaceChildren(
+    ...(hintsByStage[state.stage] || []).map(([k, lbl]) =>
+      el('span', { className: 'hint-pair' }, [el('kbd', { text: k }), el('span', { text: lbl })])
+    )
+  );
+}
+
+// ============================================================================
+// Rendering: Stage Views (Mount Only Active Stage -> Zero Leakage!)
+// ============================================================================
+function renderAll() {
+  updateShellHeaderAndTelemetry();
+  renderStageContent();
+}
+
+function renderStageContent() {
+  const prevChaptersScroll =
+    state.stage === 1
+      ? document.querySelector('[data-testid="yt-chapters-list"]')?.scrollTop ?? null
+      : null;
+
+  state.mountedStage = state.stage;
+  dom.stageViewport.replaceChildren();
+
+  if (state.stage === 1) renderStage1();
+  else if (state.stage === 2) renderStage2();
+  else if (state.stage === 3) renderStage3();
+  else if (state.stage === 4) renderStage4();
+
+  if (prevChaptersScroll !== null) {
+    const nextChapters = document.querySelector('[data-testid="yt-chapters-list"]');
+    if (nextChapters) nextChapters.scrollTop = prevChaptersScroll;
+  }
+}
+
+// --- Stage 1: Select Clip ---
+function isYtImportRunning() {
+  return state.ytImport.job?.status === 'running';
+}
+
+function renderStage1() {
+  const root = el('section', {
+    className: 'stage-container',
+    dataset: { testid: 'stage-view-1' },
+  });
+
+  const showImportPanel = state.ytImport.open || isYtImportRunning();
+
+  const head = el('div', { className: 'section-head' }, [
+    el('h2', { className: 'section-title', text: t('stage1.clipsHeading', { count: state.clips.length }) }),
+    el('div', { className: 'section-head-actions' }, [
+      el('button', {
+        type: 'button',
+        className: `btn${showImportPanel ? ' is-active' : ''}`,
+        dataset: { testid: 'toggle-import-btn' },
+        'aria-expanded': String(showImportPanel),
+        onClick: () => toggleYoutubeImportPanel(),
+        text: t('stage1.importYoutubeBtn'),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-primary',
+        dataset: { testid: 'start-blind-btn' },
+        disabled: !state.clip,
+        onClick: () => startBlindOnActiveClip(),
+        text: t('stage1.startBlindBtn'),
+      }),
+    ]),
+  ]);
+
+  const clipList = el('div', {
+    className: 'clip-list',
+    dataset: { testid: 'clip-list' },
+  });
+
+  if (state.clips.length === 0) {
+    clipList.appendChild(
+      el('div', { className: 'palette-empty mono', text: t('stage1.noClips') })
+    );
+  } else {
+    for (const c of state.clips) {
+      const isSelected = c.id === state.activeClipId;
+      clipList.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: `clip-row${isSelected ? ' is-selected' : ''}`,
+            dataset: { testid: `clip-item-${c.id}`, clipId: c.id },
+            onClick: () => selectClip(c.id),
+            onDblclick: () => selectClip(c.id, { autoStage: 2, autoPlay: true }),
+          },
+          [
+            el('div', { className: 'clip-row-main' }, [
+              el('span', { className: 'clip-row-title', text: c.title || c.id }),
+              el('span', { className: 'clip-row-source', text: c.source || t('stage1.defaultSource') }),
+            ]),
+            el('div', { className: 'clip-row-stats mono' }, [
+              c.kind ? el('span', { className: 'clip-kind-tag', text: translateClipKind(c.kind) }) : null,
+              el('span', { text: formatDurationShort(c.duration_ms) }),
+              el('span', { text: t('stage1.segCount', { count: c.segment_count ?? 0 }) }),
+              el('span', { text: t('stage1.spotCount', { count: c.blindspot_count ?? 0 }) }),
+            ]),
+          ]
+        )
+      );
+    }
+  }
+
+  root.appendChild(head);
+  if (showImportPanel) {
+    root.appendChild(buildYoutubeImportPanel());
+  }
+  root.appendChild(clipList);
+
+  // Active Clip Detail: Segment timeline preview + Sub-Clip Slicer
+  if (state.clip) {
+    const segs = state.clip.segments || [];
+    const detail = el('div', { className: 'stage1-detail' });
+
+    // Segment list panel (defaults to blind timestamps so Stage 1 never leaks Stage 2!)
+    const segPanel = el('div', { className: 'panel' });
+    segPanel.appendChild(
+      el('div', { className: 'section-head' }, [
+        el('h3', { className: 'section-title', text: t('stage1.segmentsHeading', { count: segs.length }) }),
+        el('button', {
+          type: 'button',
+          className: 'pill',
+          onClick: () => {
+            state.stage1RevealText = !state.stage1RevealText;
+            renderStageContent();
+          },
+          text: state.stage1RevealText ? t('stage1.hidePreview') : t('stage1.previewText'),
+        }),
+      ])
+    );
+
+    const segList = el('div', {
+      className: 'seg-preview-list',
+      dataset: { testid: 'clip-segments-list' },
+    });
+
+    segs.forEach((s, idx) => {
+      const inSlice =
+        state.sliceStartId !== null &&
+        state.sliceEndId !== null &&
+        s.id >= state.sliceStartId &&
+        s.id <= state.sliceEndId;
+      const durSec = Math.max(0, (s.original_end_ms - s.original_start_ms) / 1000).toFixed(1);
+      segList.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: `seg-preview-item${inSlice ? ' in-slice' : ''}${idx === state.segmentIdx ? ' is-active' : ''}`,
+            onClick: () => {
+              state.segmentIdx = idx;
+              updateShellHeaderAndTelemetry();
+              renderStageContent();
+            },
+          },
+          [
+            el('span', { className: 'seg-preview-id mono', text: `#${String(s.id).padStart(2, '0')}` }),
+            el('span', {
+              className: 'seg-preview-snippet',
+              text: state.stage1RevealText
+                ? s.text || ''
+                : `${formatMs(s.original_start_ms)} – ${formatMs(s.original_end_ms)}`,
+            }),
+            el('span', { className: 'mono', text: `${durSec}s` }),
+          ]
+        )
+      );
+    });
+    segPanel.appendChild(segList);
+
+    // Sub-clip slicer panel
+    const slicePanel = el('div', { className: 'panel' });
+    slicePanel.appendChild(el('h3', { className: 'section-title', text: t('stage1.sliceHeading') }));
+
+    const startSelect = el(
+      'select',
+      {
+        className: 'field-select mono',
+        dataset: { testid: 'slice-start-select' },
+        onChange: (e) => {
+          state.sliceStartId = Number(e.target.value);
+          if (state.sliceEndId < state.sliceStartId) state.sliceEndId = state.sliceStartId;
+          renderStageContent();
+        },
+      },
+      segs.map((s) =>
+        el('option', {
+          value: s.id,
+          selected: s.id === state.sliceStartId,
+          text: `#${String(s.id).padStart(2, '0')} (${formatMs(s.original_start_ms)})`,
+        })
+      )
+    );
+
+    const endSelect = el(
+      'select',
+      {
+        className: 'field-select mono',
+        dataset: { testid: 'slice-end-select' },
+        onChange: (e) => {
+          state.sliceEndId = Number(e.target.value);
+          if (state.sliceStartId > state.sliceEndId) state.sliceStartId = state.sliceEndId;
+          renderStageContent();
+        },
+      },
+      segs.map((s) =>
+        el('option', {
+          value: s.id,
+          selected: s.id === state.sliceEndId,
+          text: `#${String(s.id).padStart(2, '0')} (${formatMs(s.original_end_ms)})`,
+        })
+      )
+    );
+
+    const titleInput = el('input', {
+      type: 'text',
+      className: 'field-input',
+      dataset: { testid: 'slice-title-input' },
+      placeholder: t('stage1.sliceTitlePlaceholder', { title: state.clip.title }),
+      value: state.sliceTitle,
+      onInput: (e) => {
+        state.sliceTitle = e.target.value;
+      },
+    });
+
+    const sliceForm = el(
+      'form',
+      {
+        className: 'slice-form',
+        dataset: { testid: 'slice-form' },
+        onSubmit: async (e) => {
+          e.preventDefault();
+          await handleCreateSlice();
+        },
+      },
+      [
+        el('div', { className: 'field-row' }, [
+          el('label', { className: 'field-label' }, [t('stage1.sliceStart'), startSelect]),
+          el('label', { className: 'field-label' }, [t('stage1.sliceEnd'), endSelect]),
+        ]),
+        el('label', { className: 'field-label' }, [t('stage1.sliceTitleLabel'), titleInput]),
+        el('button', {
+          type: 'submit',
+          className: 'btn',
+          dataset: { testid: 'slice-submit-btn' },
+          text: t('stage1.sliceSubmit'),
+        }),
+      ]
+    );
+
+    slicePanel.appendChild(sliceForm);
+    detail.append(segPanel, slicePanel);
+    root.appendChild(detail);
+  }
+
+  dom.stageViewport.appendChild(root);
+}
+
+async function startBlindOnActiveClip() {
+  if (!state.clip) return;
+  await setStage(2);
+  audio.replay();
+}
+
+async function handleCreateSlice() {
+  if (!state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
+  const startId = Math.min(state.sliceStartId, state.sliceEndId);
+  const endId = Math.max(state.sliceStartId, state.sliceEndId);
+  const title = state.sliceTitle.trim() || `${state.clip.title} (#${startId}-#${endId})`;
+  const slugBase = String(state.clip.id || 'clip')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  const slug = `${slugBase || 'clip'}-s${startId}-${endId}-${Date.now().toString(36).slice(-4)}`;
+
+  try {
+    const res = await api.sliceClip(state.clip.id, {
+      new_id: slug,
+      title,
+      start_segment_id: startId,
+      end_segment_id: endId,
+    });
+    const listData = await api.listClips();
+    state.clips = Array.isArray(listData.clips) ? listData.clips : state.clips;
+    const createdId = res.clip?.id || slug;
+    setStatus(t('status.sliceCreated', { title }), 'ok');
+    await selectClip(createdId, { autoStage: 1 });
+  } catch (err) {
+    setStatus(t('status.sliceFailed', { error: err.message }), 'error');
+  }
+}
+
+// --- Stage 1: Minimalist YouTube Clip Import Panel ---
+function buildYoutubeImportPanel() {
+  const yt = state.ytImport;
+  const running = isYtImportRunning();
+  const busy = yt.probing || yt.submitting || running;
+
+  const panel = el('div', {
+    className: 'panel import-panel',
+    dataset: { testid: 'youtube-import-panel' },
+  });
+
+  // Compact panel header
+  panel.appendChild(
+    el('div', { className: 'import-panel-head' }, [
+      el('div', { className: 'import-panel-head-left' }, [
+        el('h3', { className: 'section-title', text: t('stage1.ytPanelTitle') }),
+        el('span', { className: 'pill', text: t('stage1.ytWindowHint') }),
+      ]),
+      !running
+        ? el('button', {
+            type: 'button',
+            className: 'icon-mini import-close-btn mono',
+            dataset: { testid: 'yt-import-close-btn' },
+            title: t('stage1.ytCloseTitle'),
+            'aria-label': t('stage1.ytCloseTitle'),
+            onClick: () => closeYoutubeImportPanel(),
+            text: '×',
+          })
+        : null,
+    ])
+  );
+
+  // Row 1: URL Probe Form
+  const urlInput = el('input', {
+    type: 'text',
+    inputmode: 'url',
+    className: 'field-input mono import-url-input',
+    dataset: { testid: 'yt-url-input' },
+    placeholder: t('stage1.ytUrlPlaceholder'),
+    'aria-label': t('stage1.ytUrlAria'),
+    autocomplete: 'off',
+    spellcheck: 'false',
+    disabled: running,
+    value: yt.url,
+    onInput: (e) => {
+      yt.url = e.target.value;
+      if (yt.error && (yt.error.key === 'stage1.ytErrEmptyUrl' || yt.error.key === 'stage1.ytErrInvalidUrl')) {
+        yt.error = null;
+        const errBox = panel.querySelector('[data-testid="yt-import-error"]');
+        if (errBox) errBox.remove();
+      }
+    },
+  });
+
+  const probeForm = el(
+    'form',
+    {
+      className: 'import-probe-form',
+      onSubmit: async (e) => {
+        e.preventDefault();
+        await handleYoutubeProbe();
+      },
+    },
+    [
+      urlInput,
+      el('button', {
+        type: 'submit',
+        className: 'btn',
+        dataset: { testid: 'yt-probe-btn' },
+        disabled: yt.probing || yt.submitting || running,
+        text: yt.probing ? t('stage1.ytProbingBtn') : t('stage1.ytProbeBtn'),
+      }),
+    ]
+  );
+  panel.appendChild(probeForm);
+
+  // Inline error banner (probe failure, validation error, or import error)
+  if (yt.error) {
+    panel.appendChild(
+      el('div', {
+        className: 'import-error',
+        role: 'alert',
+        dataset: { testid: 'yt-import-error' },
+        text: t(yt.error.key, yt.error.params || null),
+      })
+    );
+  }
+
+  // Row 2: Probe Result (Metadata + Chapters + Window & Metadata Form)
+  if (yt.probe) {
+    const probe = yt.probe;
+    const chapters = Array.isArray(probe.chapters) ? probe.chapters : [];
+    const win = evaluateYtWindow(yt.startText, yt.endText, probe.duration_sec);
+    const pillDesc = describeYtWindowPill(win);
+    const activeChapterIdx = findActiveYtChapterIndex(chapters, win.startSec, win.endSec);
+
+    const probeResult = el('div', {
+      className: 'import-probe-result',
+      dataset: { testid: 'yt-probe-result' },
+    });
+
+    // Video metadata strip
+    probeResult.appendChild(
+      el('div', { className: 'import-video-meta' }, [
+        el('span', {
+          className: 'import-video-title',
+          title: probe.title || '',
+          text: probe.title || probe.video_id || '',
+        }),
+        el('div', { className: 'import-video-sub mono' }, [
+          probe.channel
+            ? el('span', { className: 'import-video-channel', title: probe.channel, text: probe.channel })
+            : null,
+          probe.channel && probe.duration_sec > 0 ? el('span', { 'aria-hidden': 'true', text: '·' }) : null,
+          probe.duration_sec > 0 ? el('span', { text: formatSecTimecode(probe.duration_sec) }) : null,
+        ]),
+      ])
+    );
+
+    // Optional YouTube chapters strip
+    if (chapters.length > 0) {
+      const chaptersList = el(
+        'div',
+        {
+          className: 'import-chapters-list',
+          dataset: { testid: 'yt-chapters-list' },
+        },
+        chapters.map((ch, idx) => {
+          const chStart = Math.max(0, Math.round(Number(ch.start_sec) || 0));
+          const chEnd = Math.round(Number(ch.end_sec) || chStart);
+          const chDur = Math.max(0, chEnd - chStart);
+          const isActive = idx === activeChapterIdx;
+          const timeLabel = formatSecTimecode(chStart);
+          const durLabel = chDur > 0 ? `(${formatDurationShort(chDur * 1000)})` : '';
+          return el(
+            'button',
+            {
+              type: 'button',
+              className: `import-chapter-btn${isActive ? ' is-active' : ''}`,
+              dataset: { testid: `yt-chapter-item-${idx}`, chapterIndex: idx },
+              'aria-pressed': String(isActive),
+              disabled: yt.submitting || running,
+              title: `${timeLabel} · ${ch.title || ''} ${durLabel}`.trim(),
+              onClick: () => selectYoutubeChapter(ch),
+            },
+            [
+              el('span', { className: 'import-chapter-time mono', text: timeLabel }),
+              el('span', { className: 'import-chapter-title', text: ch.title || '' }),
+              durLabel ? el('span', { className: 'import-chapter-dur mono', text: durLabel }) : null,
+            ]
+          );
+        })
+      );
+
+      probeResult.appendChild(
+        el('div', { className: 'import-chapters-wrap' }, [
+          el('div', { className: 'import-chapters-head mono' }, [
+            el('span', { text: t('stage1.ytChaptersHeading', { count: chapters.length }) }),
+            el('span', { className: 'import-chapters-hint', text: t('stage1.ytChapterCapHint') }),
+          ]),
+          chaptersList,
+        ])
+      );
+    }
+
+    // Window & Metadata Form
+    const startInput = el('input', {
+      type: 'text',
+      className: 'field-input mono',
+      dataset: { testid: 'yt-start-input' },
+      placeholder: '00:00',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      disabled: yt.submitting || running,
+      value: yt.startText,
+      onInput: (e) => {
+        yt.startText = e.target.value;
+        syncYtWindowUi();
+      },
+    });
+
+    const endInput = el('input', {
+      type: 'text',
+      className: 'field-input mono',
+      dataset: { testid: 'yt-end-input' },
+      placeholder: '03:00',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      disabled: yt.submitting || running,
+      value: yt.endText,
+      onInput: (e) => {
+        yt.endText = e.target.value;
+        syncYtWindowUi();
+      },
+    });
+
+    const durationPill = el('span', {
+      className: `pill ${pillDesc.tone}`,
+      dataset: { testid: 'yt-window-duration' },
+      text: pillDesc.text,
+    });
+
+    const kindSelect = el(
+      'select',
+      {
+        className: 'field-select',
+        dataset: { testid: 'yt-kind-select' },
+        disabled: yt.submitting || running,
+        onChange: (e) => {
+          yt.kind = e.target.value;
+        },
+      },
+      YT_CLIP_KINDS.map((k) =>
+        el('option', {
+          value: k,
+          selected: k === yt.kind,
+          text: translateClipKind(k),
+        })
+      )
+    );
+
+    const titleInput = el('input', {
+      type: 'text',
+      className: 'field-input',
+      dataset: { testid: 'yt-title-input' },
+      placeholder: probe.title || t('stage1.ytTitlePlaceholder'),
+      maxlength: '120',
+      autocomplete: 'off',
+      disabled: yt.submitting || running,
+      value: yt.title,
+      onInput: (e) => {
+        yt.title = e.target.value;
+      },
+    });
+
+    const submitBtn = el('button', {
+      type: 'submit',
+      className: 'btn btn-primary',
+      dataset: { testid: 'yt-import-submit-btn' },
+      disabled: !win.valid || busy,
+      text: yt.submitting || running ? t('stage1.ytImportingBtn') : t('stage1.ytImportSubmitBtn'),
+    });
+
+    const importForm = el(
+      'form',
+      {
+        className: 'import-meta-form',
+        dataset: { testid: 'yt-import-form' },
+        onSubmit: async (e) => {
+          e.preventDefault();
+          await handleYoutubeImportSubmit();
+        },
+      },
+      [
+        el('div', { className: 'import-window-grid' }, [
+          el('label', { className: 'field-label' }, [t('stage1.ytStartLabel'), startInput]),
+          el('label', { className: 'field-label' }, [t('stage1.ytEndLabel'), endInput]),
+          el('div', { className: 'import-duration-slot' }, [
+            el('span', { className: 'field-label', text: t('stage1.ytDurationLabel') }),
+            el('div', { className: 'import-duration-pill-wrap' }, [durationPill]),
+          ]),
+          el('label', { className: 'field-label' }, [t('stage1.ytKindLabel'), kindSelect]),
+        ]),
+        el('div', { className: 'import-title-row' }, [
+          el('label', { className: 'field-label' }, [t('stage1.ytTitleLabel'), titleInput]),
+          submitBtn,
+        ]),
+      ]
+    );
+
+    probeResult.appendChild(importForm);
+    panel.appendChild(probeResult);
+  }
+
+  // Row 3: Live Import Progress
+  if (yt.job && yt.job.status === 'running') {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(yt.job.progress_pct) || 0)));
+    const progressFill = el('div', {
+      className: 'import-progress-fill',
+      id: 'yt-import-progress-fill',
+    });
+    progressFill.style.width = `${pct}%`;
+
+    panel.appendChild(
+      el(
+        'div',
+        {
+          className: 'import-progress mono',
+          dataset: { testid: 'yt-import-progress' },
+        },
+        [
+          el('div', { className: 'import-progress-head' }, [
+            el('span', {
+              id: 'yt-import-stage-label',
+              text: translateImportStage(yt.job.stage),
+            }),
+            el('span', {
+              id: 'yt-import-pct-label',
+              text: `${pct}%`,
+            }),
+          ]),
+          el('div', { className: 'import-progress-track' }, [progressFill]),
+        ]
+      )
+    );
+  }
+
+  return panel;
+}
+
+function focusYoutubeUrlInput() {
+  const input = document.querySelector('[data-testid="yt-url-input"]');
+  if (input && typeof input.focus === 'function' && !input.disabled) {
+    input.focus();
+  }
+}
+
+function toggleYoutubeImportPanel() {
+  if (isYtImportRunning()) {
+    state.ytImport.open = true;
+    renderStageContent();
+    return;
+  }
+  state.ytImport.open = !state.ytImport.open;
+  renderStageContent();
+  if (state.ytImport.open) {
+    focusYoutubeUrlInput();
+  }
+}
+
+async function openYoutubeImportPanel() {
+  state.ytImport.open = true;
+  if (state.stage !== 1) {
+    await setStage(1);
+  } else {
+    renderStageContent();
+  }
+  focusYoutubeUrlInput();
+}
+
+function closeYoutubeImportPanel() {
+  if (isYtImportRunning()) return;
+  state.ytImport.open = false;
+  if (state.stage === 1) {
+    renderStageContent();
+  }
+}
+
+function syncYtWindowUi() {
+  const yt = state.ytImport;
+  const probe = yt.probe;
+  if (!probe) return;
+
+  const win = evaluateYtWindow(yt.startText, yt.endText, probe.duration_sec);
+  if (win.startSec !== null && win.endSec !== null && win.endSec > win.startSec) {
+    yt.clipId = computeYtClipId(probe.video_id, win.startSec, win.endSec);
+  }
+
+  const pill = document.querySelector('[data-testid="yt-window-duration"]');
+  if (pill) {
+    const desc = describeYtWindowPill(win);
+    pill.className = `pill ${desc.tone}`;
+    pill.textContent = desc.text;
+  }
+
+  const submitBtn = document.querySelector('[data-testid="yt-import-submit-btn"]');
+  if (submitBtn) {
+    submitBtn.disabled = !win.valid || yt.probing || yt.submitting || isYtImportRunning();
+  }
+
+  const chapters = Array.isArray(probe.chapters) ? probe.chapters : [];
+  if (chapters.length > 0) {
+    const activeIdx = findActiveYtChapterIndex(chapters, win.startSec, win.endSec);
+    document.querySelectorAll('[data-testid="yt-chapters-list"] .import-chapter-btn').forEach((btn) => {
+      const active = Number(btn.dataset.chapterIndex) === activeIdx;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+}
+
+function selectYoutubeChapter(chapter) {
+  const yt = state.ytImport;
+  if (!yt.probe || yt.submitting || isYtImportRunning()) return;
+  const startSec = Math.max(0, Math.round(Number(chapter?.start_sec) || 0));
+  const rawEnd = Math.round(Number(chapter?.end_sec) || 0);
+  const fallbackEnd = Math.min(
+    Math.round(Number(yt.probe.duration_sec) || startSec + YT_DEFAULT_CHAPTER_CAP_SEC),
+    startSec + YT_DEFAULT_CHAPTER_CAP_SEC
+  );
+  const clampedEnd = rawEnd > startSec ? Math.min(rawEnd, startSec + YT_DEFAULT_CHAPTER_CAP_SEC) : fallbackEnd;
+
+  yt.startText = formatSecTimecode(startSec);
+  yt.endText = formatSecTimecode(clampedEnd);
+  yt.title = buildYtChapterTitle(yt.probe, chapter);
+  yt.clipId = computeYtClipId(yt.probe.video_id, startSec, clampedEnd);
+  yt.error = null;
+
+  if (state.stage === 1) {
+    renderStageContent();
+  }
+}
+
+async function handleYoutubeProbe() {
+  const yt = state.ytImport;
+  if (yt.probing || yt.submitting || isYtImportRunning()) return;
+
+  const check = normalizeYoutubeUrl(yt.url);
+  if (!check.ok) {
+    yt.error = { key: check.errorKey };
+    if (state.stage === 1) {
+      renderStageContent();
+      focusYoutubeUrlInput();
+    }
+    return;
+  }
+
+  yt.url = check.url;
+  const seq = ++yt.probeSeq;
+  yt.probing = true;
+  yt.error = null;
+  setStatus('');
+  if (yt.job && yt.job.status !== 'running') {
+    yt.job = null;
+  }
+  if (state.stage === 1) {
+    renderStageContent();
+  }
+
+  try {
+    const data = await api.probeYoutubeImport(check.url);
+    if (seq !== yt.probeSeq) return;
+
+    const durationSec = Math.max(0, Math.round(Number(data.duration_sec) || 0));
+    const startSec = Math.max(0, Math.round(Number(data.default_start_sec) || 0));
+    const rawDefaultEnd = Math.round(Number(data.default_end_sec) || 0);
+    const endSec =
+      rawDefaultEnd > startSec
+        ? rawDefaultEnd
+        : Math.min(durationSec || startSec + YT_DEFAULT_CHAPTER_CAP_SEC, startSec + YT_DEFAULT_CHAPTER_CAP_SEC);
+
+    yt.probe = data;
+    yt.probedUrl = check.url;
+    yt.probing = false;
+    yt.error = null;
+    yt.startText = formatSecTimecode(startSec);
+    yt.endText = formatSecTimecode(endSec);
+    yt.title = String(data.title || '').trim().slice(0, 120);
+    yt.clipId =
+      typeof data.suggested_clip_id === 'string' && data.suggested_clip_id.trim()
+        ? data.suggested_clip_id.trim()
+        : computeYtClipId(data.video_id, startSec, endSec);
+
+    if (state.stage === 1) {
+      renderStageContent();
+    }
+  } catch (err) {
+    if (seq !== yt.probeSeq) return;
+    yt.probing = false;
+    yt.error = {
+      key: 'stage1.ytErrProbeFailed',
+      params: { error: extractErrorDetail(err) },
+    };
+    if (state.stage === 1) {
+      renderStageContent();
+    }
+  }
+}
+
+function stopYoutubeImportPoll() {
+  if (state.ytImport.pollTimer) {
+    clearTimeout(state.ytImport.pollTimer);
+    state.ytImport.pollTimer = null;
+  }
+}
+
+function syncYtProgressDom() {
+  const yt = state.ytImport;
+  if (state.stage !== 1 || !yt.job || yt.job.status !== 'running') return;
+  const stageEl = document.getElementById('yt-import-stage-label');
+  const pctEl = document.getElementById('yt-import-pct-label');
+  const fillEl = document.getElementById('yt-import-progress-fill');
+  if (!stageEl || !pctEl || !fillEl) {
+    const saved = captureEditableFocus();
+    renderStageContent();
+    restoreEditableFocus(saved);
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, Math.round(Number(yt.job.progress_pct) || 0)));
+  stageEl.textContent = translateImportStage(yt.job.stage);
+  pctEl.textContent = `${pct}%`;
+  fillEl.style.width = `${pct}%`;
+}
+
+async function finalizeYoutubeImportDone(job) {
+  stopYoutubeImportPoll();
+  const yt = state.ytImport;
+  yt.submitting = false;
+  yt.error = null;
+  yt.job = null;
+  yt.open = false;
+  state.stage1RevealText = false;
+
+  try {
+    const listData = await api.listClips();
+    state.clips = Array.isArray(listData.clips) ? listData.clips : state.clips;
+    state.clipLoadState = state.clips.length > 0 ? 'ready' : 'empty';
+  } catch {
+    // Keep current list if refresh transiently fails
+  }
+
+  const targetClipId = job?.clip?.id || job?.clip_id || yt.clipId;
+  const targetTitle = job?.clip?.title || yt.title || targetClipId;
+
+  if (targetClipId) {
+    await selectClip(targetClipId, { autoStage: 1 });
+  } else {
+    renderAll();
+  }
+  setStatus(t('status.ytImportDone', { title: targetTitle }), 'ok', 4200);
+}
+
+function finalizeYoutubeImportError(job, fallbackErr = null) {
+  stopYoutubeImportPoll();
+  const yt = state.ytImport;
+  yt.submitting = false;
+  yt.job = job || null;
+  yt.open = true;
+
+  const detail = String(job?.error || fallbackErr || '').trim();
+  yt.error = detail
+    ? { key: 'stage1.ytErrImportFailed', params: { error: detail } }
+    : { key: 'stage1.ytErrImportGeneric' };
+
+  setStatus(
+    t('status.ytImportFailed', { error: detail || t('stage1.ytStage.failed') }),
+    'error',
+    4800
+  );
+
+  if (state.stage === 1) {
+    const saved = captureEditableFocus();
+    renderStageContent();
+    restoreEditableFocus(saved);
+  }
+}
+
+function scheduleYoutubeImportPoll(jobId) {
+  stopYoutubeImportPoll();
+  state.ytImport.pollTimer = setTimeout(() => {
+    state.ytImport.pollTimer = null;
+    pollYoutubeImportJob(jobId);
+  }, YT_POLL_INTERVAL_MS);
+}
+
+async function pollYoutubeImportJob(jobId) {
+  const yt = state.ytImport;
+  if (!yt.job || yt.job.job_id !== jobId) return;
+
+  try {
+    const nextJob = await api.getYoutubeImportJob(jobId);
+    if (!yt.job || yt.job.job_id !== jobId) return;
+
+    yt.pollErrorCount = 0;
+    yt.job = nextJob;
+
+    if (nextJob.status === 'done') {
+      await finalizeYoutubeImportDone(nextJob);
+      return;
+    }
+    if (nextJob.status === 'error') {
+      finalizeYoutubeImportError(nextJob);
+      return;
+    }
+
+    syncYtProgressDom();
+    scheduleYoutubeImportPoll(jobId);
+  } catch (err) {
+    if (!yt.job || yt.job.job_id !== jobId) return;
+    const isHttpError = /^HTTP\s+\d+:/i.test(String(err?.message || ''));
+    yt.pollErrorCount++;
+    if (!isHttpError && yt.pollErrorCount <= 2) {
+      scheduleYoutubeImportPoll(jobId);
+      return;
+    }
+    finalizeYoutubeImportError(null, extractErrorDetail(err));
+  }
+}
+
+async function handleYoutubeImportSubmit() {
+  const yt = state.ytImport;
+  if (!yt.probe || yt.probing || yt.submitting || isYtImportRunning()) return;
+
+  const win = evaluateYtWindow(yt.startText, yt.endText, yt.probe.duration_sec);
+  if (!win.valid) {
+    yt.error = { key: 'stage1.ytErrWindowInvalid' };
+    if (state.stage === 1) {
+      renderStageContent();
+    }
+    return;
+  }
+
+  const clipId = computeYtClipId(yt.probe.video_id, win.startSec, win.endSec);
+  const clipTitle = (yt.title.trim() || String(yt.probe.title || '').trim() || clipId).slice(0, 120);
+  yt.clipId = clipId;
+
+  stopYoutubeImportPoll();
+  yt.submitting = true;
+  yt.error = null;
+  yt.job = null;
+  yt.pollErrorCount = 0;
+  setStatus('');
+  if (state.stage === 1) {
+    renderStageContent();
+  }
+
+  try {
+    const job = await api.startYoutubeImport({
+      url: (yt.probedUrl || yt.url).trim(),
+      start_sec: win.startSec,
+      end_sec: win.endSec,
+      title: clipTitle,
+      clip_id: clipId,
+      kind: yt.kind || 'podcast',
+    });
+
+    yt.submitting = false;
+    yt.job = job;
+    yt.open = true;
+
+    if (job.status === 'done') {
+      await finalizeYoutubeImportDone(job);
+      return;
+    }
+    if (job.status === 'error') {
+      finalizeYoutubeImportError(job);
+      return;
+    }
+
+    if (state.stage === 1) {
+      renderStageContent();
+    }
+    if (job.job_id) {
+      scheduleYoutubeImportPoll(job.job_id);
+    }
+  } catch (err) {
+    finalizeYoutubeImportError(null, extractErrorDetail(err));
+  }
+}
+
+// --- Stage 2: Blind Dictation (One-Focus Canvas + Zero-Leakage Spoiler Guard) ---
+function buildStage2BarHints() {
+  return [
+    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Tab' }), t('stage2.barReplay')]),
+    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Alt' }), t('stage2.barPeek')]),
+    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Enter' }), t('stage2.barGrade')]),
+    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Ctrl+Enter' }), t('stage2.barNext')]),
+  ];
+}
+
+function renderStage2() {
+  const seg = currentSegment();
+  const key = segKey();
+
+  const root = el('section', {
+    className: 'stage-container stage-blind',
+    dataset: { testid: 'stage-view-2' },
+  });
+
+  // Top status & compact controls
+  const header = el('div', { className: 'blind-header' }, [
+    el('div', { className: 'blind-status-group' }, [
+      el('span', {
+        className: 'pill',
+        id: 'spoiler-status-badge',
+        dataset: { testid: 'spoiler-status-badge' },
+        text: t('stage2.badgeBlind'),
+      }),
+      el('span', {
+        className: 'mono muted-note',
+        id: 'blind-seg-meta',
+        text: seg
+          ? `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(state.clip.segments.length).padStart(2, '0')}`
+          : t('stage2.noSegment'),
+      }),
+    ]),
+    el('div', { className: 'blind-controls' }, [
+      el('button', {
+        type: 'button',
+        className: `pill${state.dictationMode === 'cloze' ? ' is-accent' : ''}`,
+        id: 'dictation-mode-toggle',
+        dataset: { testid: 'dictation-mode-toggle' },
+        onClick: () => toggleDictationMode(),
+        text: state.dictationMode === 'cloze' ? t('stage2.modeCloze') : t('stage2.modeFull'),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'pill',
+        id: 'peek-hold-btn',
+        dataset: { testid: 'peek-hold-btn' },
+        title: t('stage2.peekHoldTitle'),
+        onPointerdown: (e) => {
+          e.preventDefault();
+          state.altHeld = true;
+          requestPeek(1);
+        },
+        onPointerup: () => releasePeek(),
+        onPointerleave: () => releasePeek(),
+        onPointercancel: () => releasePeek(),
+        text: t('stage2.peekHoldBtn'),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'pill',
+        id: 'unlock-btn',
+        dataset: { testid: 'unlock-btn' },
+        title: t('stage2.unlockTitle'),
+        onClick: () => {
+          toggleUnlockCurrentSegment();
+          focusDictationInput();
+        },
+        text: t('stage2.unlockBtn'),
+      }),
+    ]),
+  ]);
+
+  // Spoiler Guard Zone (ZERO transcript characters in DOM while hidden!)
+  const spoilerZone = el('div', { className: 'spoiler-zone', id: 'spoiler-zone' }, [
+    el('div', {
+      className: 'blind-empty-marker mono',
+      id: 'blind-empty-marker',
+    }),
+    el('div', {
+      className: 'spoiler-peek-strip',
+      id: 'spoiler-peek-strip',
+      dataset: { testid: 'spoiler-peek-strip' },
+    }),
+    el('div', {
+      className: 'spoiler-unlocked-box',
+      id: 'spoiler-unlocked-text',
+      dataset: { testid: 'spoiler-unlocked-text' },
+    }),
+  ]);
+
+  // Optional Cloze L1 blank scaffold (no letters!)
+  const clozeBox = el('div', {
+    className: 'cloze-scaffold',
+    id: 'cloze-scaffold',
+    dataset: { testid: 'cloze-scaffold' },
+  });
+
+  // Focus-safe borderless dictation input
+  const textarea = el('textarea', {
+    id: 'dictation-input',
+    rows: 2,
+    dataset: { testid: 'dictation-input' },
+    placeholder: t('stage2.inputPlaceholder'),
+    spellcheck: 'false',
+    autocomplete: 'off',
+    autocorrect: 'off',
+    autocapitalize: 'off',
+    value: state.drafts.get(key) || '',
+    onInput: (e) => {
+      state.drafts.set(segKey(), e.target.value);
+      autoResizeTextarea(e.target);
+    },
+    onKeydown: (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        advanceToNextSegmentAndPlay();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        submitDictationGrade();
+      }
+    },
+  });
+
+  const editorBar = el('div', { className: 'dictation-bar mono' }, [
+    el('div', { className: 'dictation-bar-hints', id: 'dictation-bar-hints' }, buildStage2BarHints()),
+    el('div', { className: 'dictation-bar-actions' }, [
+      el('button', {
+        type: 'button',
+        className: 'btn btn-primary',
+        id: 'grade-submit-btn',
+        dataset: { testid: 'grade-submit-btn' },
+        onClick: () => {
+          submitDictationGrade();
+          focusDictationInput();
+        },
+        text: t('stage2.gradeBtn'),
+      }),
+    ]),
+  ]);
+
+  const editorWrap = el('div', { className: 'dictation-editor-wrap' }, [clozeBox, textarea, editorBar]);
+
+  // 4-Tier Diff Output (empty until graded!)
+  const diffOutput = el('div', {
+    className: 'diff-output',
+    id: 'diff-output',
+    dataset: { testid: 'diff-output' },
+  });
+
+  root.append(header, spoilerZone, editorWrap, diffOutput);
+  dom.stageViewport.appendChild(root);
+
+  autoResizeTextarea(textarea);
+  updateStage2SpoilerDom();
+  updateStage2ClozeDom();
+  renderStage2Diff();
+}
+
+function refreshStage2I18nInPlace() {
+  // Updates Stage 2 chrome in place without destroying #dictation-input or leaking Spoiler Guard text.
+  const seg = currentSegment();
+  const meta = document.getElementById('blind-seg-meta');
+  if (meta) {
+    meta.textContent =
+      seg && state.clip
+        ? `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(state.clip.segments.length).padStart(2, '0')}`
+        : t('stage2.noSegment');
+  }
+  const modeBtn = document.getElementById('dictation-mode-toggle');
+  if (modeBtn) {
+    modeBtn.textContent = state.dictationMode === 'cloze' ? t('stage2.modeCloze') : t('stage2.modeFull');
+  }
+  const peekBtn = document.getElementById('peek-hold-btn');
+  if (peekBtn) {
+    peekBtn.textContent = t('stage2.peekHoldBtn');
+    peekBtn.title = t('stage2.peekHoldTitle');
+  }
+  const unlockBtn = document.getElementById('unlock-btn');
+  if (unlockBtn) {
+    unlockBtn.title = t('stage2.unlockTitle');
+  }
+  const ta = document.getElementById('dictation-input');
+  if (ta) {
+    ta.placeholder = t('stage2.inputPlaceholder');
+  }
+  const barHints = document.getElementById('dictation-bar-hints');
+  if (barHints) {
+    barHints.replaceChildren(...buildStage2BarHints());
+  }
+  const gradeBtn = document.getElementById('grade-submit-btn');
+  if (gradeBtn) {
+    gradeBtn.textContent = t('stage2.gradeBtn');
+  }
+  updateStage2SpoilerDom();
+  renderStage2Diff();
+}
+
+function autoResizeTextarea(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  ta.style.height = `${Math.max(68, ta.scrollHeight)}px`;
+}
+
+function focusDictationInput() {
+  const ta = document.getElementById('dictation-input');
+  if (ta && !state.palette.open) {
+    ta.focus();
+  }
+}
+
+function syncStage2OnSegmentChange() {
+  const seg = currentSegment();
+  const key = segKey();
+  const meta = document.getElementById('blind-seg-meta');
+  if (meta && state.clip) {
+    meta.textContent = seg
+      ? `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(state.clip.segments.length).padStart(2, '0')}`
+      : t('stage2.noSegment');
+  }
+  const ta = document.getElementById('dictation-input');
+  if (ta) {
+    ta.value = state.drafts.get(key) || '';
+    autoResizeTextarea(ta);
+    ta.focus();
+  }
+  updateStage2SpoilerDom();
+  updateStage2ClozeDom();
+  renderStage2Diff();
+}
+
+function updateStage2SpoilerDom() {
+  const badge = document.getElementById('spoiler-status-badge');
+  const emptyMarker = document.getElementById('blind-empty-marker');
+  const peekStrip = document.getElementById('spoiler-peek-strip');
+  const unlockedBox = document.getElementById('spoiler-unlocked-text');
+  const unlockBtn = document.getElementById('unlock-btn');
+  if (!badge || !emptyMarker || !peekStrip || !unlockedBox) return;
+
+  const seg = currentSegment();
+  const total = state.clip?.segments?.length || 0;
+  const idxLabel = `SEG ${String(state.segmentIdx + 1).padStart(2, '0')} / ${String(total).padStart(2, '0')}`;
+
+  // Always clear both text-bearing nodes first before selectively rendering!
+  peekStrip.replaceChildren();
+  unlockedBox.replaceChildren();
+
+  badge.className = 'pill';
+
+  if (state.spoiler.mode === 'peeking') {
+    const lvl = state.spoiler.level;
+    badge.classList.add('is-accent');
+    badge.textContent = t('stage2.badgePeek', { level: lvl });
+    emptyMarker.hidden = true;
+
+    const pips = [1, 2, 3, 4].map((n) =>
+      el('span', {
+        className: `peek-pip mono${n === lvl ? ' is-active' : ''}`,
+        text: `L${n}`,
+      })
+    );
+    peekStrip.append(
+      el('div', { className: 'peek-meta mono' }, [
+        el('span', { text: t('stage2.peekMeta') }),
+        el('div', { className: 'peek-pips' }, pips),
+      ]),
+      el('div', {
+        className: 'peek-text',
+        text: state.spoiler.loading ? '...' : state.spoiler.text || '',
+      })
+    );
+  } else if (state.spoiler.mode === 'unlocked') {
+    badge.classList.add('is-amber');
+    badge.textContent = t('stage2.badgeUnlocked');
+    emptyMarker.hidden = true;
+    unlockedBox.textContent = state.spoiler.text || '';
+    if (unlockBtn) unlockBtn.textContent = t('stage2.hideBtn');
+  } else {
+    // Hidden: ZERO transcript characters in DOM
+    badge.textContent = t('stage2.badgeBlind');
+    emptyMarker.hidden = false;
+    emptyMarker.replaceChildren(
+      el('span', { text: t('stage2.emptyLeft', { idxLabel }) }),
+      el('span', {
+        text: seg && state.passedSegments.has(segKey()) ? t('stage2.emptyPassed') : t('stage2.emptyGuarded'),
+      })
+    );
+    if (unlockBtn) unlockBtn.textContent = t('stage2.unlockBtn');
+  }
+
+  updateShellHeaderAndTelemetry();
+}
+
+function updateStage2ClozeDom() {
+  const box = document.getElementById('cloze-scaffold');
+  if (!box) return;
+  box.replaceChildren();
+  if (state.dictationMode !== 'cloze') return;
+  if (state.clozeHint && state.clozeHint.key === segKey() && state.clozeHint.text) {
+    box.textContent = state.clozeHint.text;
+  }
+}
+
+function renderStage2Diff() {
+  const box = document.getElementById('diff-output');
+  if (!box) return;
+  box.replaceChildren();
+
+  const grade = state.lastGrade;
+  if (!grade || grade.key !== segKey() || !grade.report) return;
+
+  const rep = grade.report;
+  const issues = Array.isArray(rep.issues) ? rep.issues : [];
+  const notes = Array.isArray(rep.accepted_notes) ? rep.accepted_notes : [];
+
+  const wordCount = rep.word_count ?? rep.total_ref_tokens ?? '';
+  const accText =
+    typeof rep.accuracy === 'number' ? ` · ${Math.round(rep.accuracy * 100)}%` : '';
+  const errCount = rep.hard_token_errors ?? issues.length;
+  const verdictPill = el('span', {
+    className: `pill ${rep.passed ? 'is-green' : 'is-red'}`,
+    dataset: { testid: 'diff-verdict' },
+    text: rep.passed
+      ? t('stage2.diffPass', {
+          words: wordCount !== '' ? t('stage2.diffPassWords', { count: wordCount }) : '',
+          acc: accText,
+        })
+      : t('stage2.diffIssues', {
+          count: errCount,
+          plural: errCount === 1 ? '' : 'S',
+          acc: accText,
+        }),
+  });
+
+  const nextHint = rep.passed
+    ? el('button', {
+        type: 'button',
+        className: 'btn btn-primary',
+        onClick: () => advanceToNextSegmentAndPlay(),
+        text: t('stage2.diffNextBtn'),
+      })
+    : el('span', { className: 'mono muted-note', text: t('stage2.diffFailHint') });
+
+  const head = el('div', { className: 'diff-head' }, [verdictPill, nextHint]);
+
+  // Inline color-coded token stream
+  const inlineToks = buildInlineDiffTokens(rep, grade.hypothesis);
+  const tokWrap = el(
+    'div',
+    { className: 'diff-tokens' },
+    inlineToks.map((t) =>
+      el(
+        'span',
+        {
+          className: `diff-tok tier-${t.color}`,
+          dataset: { tier: t.color },
+        },
+        [
+          t.strike ? el('span', { className: 'diff-strike', text: t.strike }) : null,
+          t.text ? el('span', { text: t.text }) : null,
+        ]
+      )
+    )
+  );
+
+  box.append(head, tokWrap);
+
+  // Explicit structured issue chips
+  if (issues.length > 0) {
+    const issueRow = el(
+      'div',
+      { className: 'diff-issues-list' },
+      issues.map((iss) => {
+        const meta = classifyDiffTier(iss.tier);
+        const r = (iss.ref_tokens || []).join(' ');
+        const h = (iss.hyp_tokens || []).join(' ');
+        const detail = r && h ? `${h} -> ${r}` : r ? `+ ${r}` : `- ${h}`;
+        return el(
+          'span',
+          {
+            className: `diff-issue-chip tier-${meta.color}`,
+            dataset: { tier: meta.color },
+          },
+          [el('span', { className: 'diff-issue-tag', text: meta.label }), el('span', { text: detail })]
+        );
+      })
+    );
+    box.appendChild(issueRow);
+  }
+
+  // Subtle accepted notes (contraction ok, proper noun ok, stutter cleaned)
+  if (notes.length > 0) {
+    const notesRow = el(
+      'div',
+      { className: 'accepted-notes', dataset: { testid: 'accepted-notes' } },
+      notes.map((n) => el('span', { className: 'pill is-green', text: formatAcceptedNote(n) }))
+    );
+    box.appendChild(notesRow);
+  }
+}
+
+// --- Stage 3: Deep Understanding & Blind Spots ---
+function renderStage3() {
+  const root = el('section', {
+    className: 'stage-container',
+    dataset: { testid: 'stage-view-3' },
+  });
+
+  // Context card (Prev / Active with highlighted weak forms / Next)
+  const contextCard = el('div', { className: 'deep-context-card', id: 'deep-context-card' });
+
+  // Coach grid (Weak forms + Structure/Collocations)
+  const coachGrid = el('div', { className: 'deep-grid', id: 'deep-coach-grid' });
+
+  // Blind Spots panel
+  const bsPanel = el('div', { className: 'panel', id: 'deep-blindspot-panel' });
+
+  root.append(contextCard, coachGrid, bsPanel);
+  dom.stageViewport.appendChild(root);
+
+  renderStage3Context();
+  renderStage3Coach();
+  renderStage3Blindspots();
+}
+
+function extractWeakFormPhrase(item) {
+  if (typeof item === 'string') return item;
+  return item?.phrase || item?.token || item?.word || item?.surface || '';
+}
+
+function extractWeakFormDetail(item) {
+  if (typeof item === 'string') return '';
+  return item?.explanation || item?.note || item?.zh || item?.detail || item?.reason || '';
+}
+
+function extractWeakFormIpa(item) {
+  if (typeof item === 'string') return '';
+  return item?.reduction || item?.ipa || item?.spoken || '';
+}
+
+function buildHighlightedTextNodes(text, weakPhrases) {
+  if (!text) return [];
+  const terms = Array.from(
+    new Set(
+      (weakPhrases || [])
+        .map((w) => extractWeakFormPhrase(w).trim())
+        .filter((w) => w.length > 0)
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  if (terms.length === 0) return [document.createTextNode(text)];
+
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp(`\\b(${escaped.join('|')})\\b`, 'gi');
+  const nodes = [];
+  let lastIdx = 0;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    nodes.push(el('span', { className: 'weak-inline', text: match[0] }));
+    lastIdx = match.index + match[0].length;
+  }
+  if (lastIdx < text.length) {
+    nodes.push(document.createTextNode(text.slice(lastIdx)));
+  }
+  return nodes;
+}
+
+function renderStage3Context() {
+  const card = document.getElementById('deep-context-card');
+  if (!card) return;
+  card.replaceChildren();
+
+  const segs = state.clip?.segments || [];
+  const seg = currentSegment();
+  if (!seg) {
+    card.appendChild(el('div', { className: 'muted-note', text: t('stage3.selectClipFirst') }));
+    return;
+  }
+
+  const prevSeg = state.segmentIdx > 0 ? segs[state.segmentIdx - 1] : null;
+  const nextSeg = state.segmentIdx + 1 < segs.length ? segs[state.segmentIdx + 1] : null;
+  const coachData = state.coach.key === segKey() ? state.coach.data : null;
+  const weakForms = coachData
+    ? [...(coachData.weak_forms || []), ...(coachData.contractions || [])]
+    : [];
+
+  card.append(
+    el('div', { className: 'section-head' }, [
+      el('h2', {
+        className: 'section-title',
+        text: t('stage3.segHeading', {
+          id: String(seg.id).padStart(2, '0'),
+          start: formatMs(seg.original_start_ms),
+          end: formatMs(seg.original_end_ms),
+        }),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn',
+        onClick: () => audio.replay(),
+        text: t('stage3.replayBtn'),
+      }),
+    ]),
+    prevSeg
+      ? el('div', {
+          className: 'context-neighbor',
+          dataset: { testid: 'deep-context-prev' },
+          text: prevSeg.text,
+        })
+      : el('div', {
+          className: 'context-neighbor mono',
+          dataset: { testid: 'deep-context-prev' },
+          text: t('stage3.clipStart'),
+        }),
+    el(
+      'div',
+      {
+        className: 'deep-active-text',
+        dataset: { testid: 'deep-segment-text' },
+      },
+      buildHighlightedTextNodes(seg.text || '', weakForms)
+    ),
+    nextSeg
+      ? el('div', {
+          className: 'context-neighbor',
+          dataset: { testid: 'deep-context-next' },
+          text: nextSeg.text,
+        })
+      : el('div', {
+          className: 'context-neighbor mono',
+          dataset: { testid: 'deep-context-next' },
+          text: t('stage3.clipEnd'),
+        })
+  );
+}
+
+function renderStage3Coach() {
+  const grid = document.getElementById('deep-coach-grid');
+  if (!grid) return;
+  grid.replaceChildren();
+
+  const coachState = state.coach;
+  const data = coachState.key === segKey() ? coachState.data : null;
+  const modeLabel = translateCoachProvider(data?.mode || data?.provider || '');
+  const wpmLabel = data?.estimated_wpm ? `${data.estimated_wpm} WPM` : '';
+
+  // Panel 1: Weak Forms & Contractions
+  const wfPanel = el('div', { className: 'panel' }, [
+    el('div', { className: 'section-head' }, [
+      el('h3', { className: 'section-title', text: t('stage3.weakFormsHeading') }),
+      el('div', { className: 'blind-controls' }, [
+        wpmLabel ? el('span', { className: 'pill', text: wpmLabel }) : null,
+        modeLabel ? el('span', { className: 'pill', text: modeLabel }) : null,
+      ]),
+    ]),
+  ]);
+
+  const wfList = el('div', {
+    className: 'chip-list',
+    dataset: { testid: 'coach-weak-forms' },
+  });
+
+  if (coachState.loading) {
+    wfList.appendChild(el('div', { className: 'muted-note mono', text: t('stage3.analyzing') }));
+  } else if (coachState.error) {
+    wfList.appendChild(
+      el('div', { className: 'muted-note', text: t('stage3.coachUnavailable', { error: coachState.error }) })
+    );
+  } else if (data) {
+    const wfNoteLookup = new Map();
+    for (const n of data.notes || []) {
+      const p = String(n?.phrase || '').toLowerCase();
+      if (p && (n?.code || n?.explanation)) wfNoteLookup.set(p, n);
+    }
+
+    const renderedMap = new Map();
+    for (const item of data.weak_forms || []) {
+      const phrase = extractWeakFormPhrase(item);
+      if (!phrase) continue;
+      const key = phrase.toLowerCase();
+      const ipa = extractWeakFormIpa(item);
+      const noteObj = typeof item === 'object' && item && (item.code || item.explanation)
+        ? item
+        : wfNoteLookup.get(key);
+      const detail = noteObj
+        ? translateCoachNote(noteObj, phrase)
+        : translateWeakFormFallback(phrase);
+      renderedMap.set(key, { phrase, ipa, detail });
+    }
+    for (const c of data.contractions || []) {
+      const phrase = extractWeakFormPhrase(c);
+      if (!phrase) continue;
+      const key = phrase.toLowerCase();
+      const detail = translateCoachNote(c, phrase);
+      const prev = renderedMap.get(key);
+      renderedMap.set(key, {
+        phrase,
+        ipa: t('stage3.contractionTag'),
+        detail: detail || prev?.detail || '',
+      });
+    }
+    const rendered = Array.from(renderedMap.values());
+
+    if (rendered.length > 0) {
+      for (const r of rendered) {
+        wfList.appendChild(
+          el('div', { className: 'weak-form-item' }, [
+            el('div', { className: 'weak-form-head' }, [
+              el('span', { className: 'weak-form-phrase', text: r.phrase }),
+              r.ipa ? el('span', { className: 'weak-form-ipa', text: r.ipa }) : null,
+            ]),
+            r.detail ? el('div', { className: 'weak-form-note', text: r.detail }) : null,
+          ])
+        );
+      }
+    } else {
+      wfList.appendChild(el('div', { className: 'muted-note', text: t('stage3.noWeakForms') }));
+    }
+  } else {
+    wfList.appendChild(el('div', { className: 'muted-note', text: t('stage3.noWeakForms') }));
+  }
+  wfPanel.appendChild(wfList);
+
+  // Panel 2: Structure, Collocations, Chunks & Cadence
+  const notesPanel = el('div', { className: 'panel' }, [
+    el('h3', { className: 'section-title', text: t('stage3.notesHeading') }),
+  ]);
+
+  const notesBody = el('div', {
+    className: 'chip-list',
+    dataset: { testid: 'coach-notes' },
+  });
+
+  if (data) {
+    if (data.summary) {
+      notesBody.appendChild(el('div', { className: 'coach-summary', text: data.summary }));
+    }
+    const items = [];
+    for (const c of data.collocations || []) {
+      items.push(
+        typeof c === 'string'
+          ? c
+          : `${c.phrase || c.term || ''}: ${translateCoachNote(c) || c.note || c.explanation || c.zh || ''}`
+      );
+    }
+    for (const ch of data.chunks || []) {
+      items.push(
+        typeof ch === 'string'
+          ? ch
+          : `${ch.phrase || ''}: ${translateCoachNote(ch) || ch.explanation || ch.note || ''}`
+      );
+    }
+    for (const n of data.structure_notes || []) {
+      items.push(typeof n === 'string' ? n : `${n.title || ''}: ${n.note || n.detail || ''}`);
+    }
+    for (const tip of translateCadenceItems(data)) {
+      if (tip) items.push(tip);
+    }
+    if (items.length === 0 && Array.isArray(data.notes)) {
+      for (const n of data.notes) {
+        if (n?.phrase && (n?.code || n?.explanation)) {
+          items.push(`${n.phrase}: ${translateCoachNote(n)}`);
+        }
+      }
+    }
+    if (items.length > 0) {
+      notesBody.appendChild(
+        el(
+          'ul',
+          { className: 'coach-note-list' },
+          items.map((txt) => el('li', { text: txt }))
+        )
+      );
+    } else if (!data.summary) {
+      notesBody.appendChild(el('div', { className: 'muted-note', text: t('stage3.noExtraNotes') }));
+    }
+  } else if (!coachState.loading) {
+    notesBody.appendChild(el('div', { className: 'muted-note', text: t('stage3.selectSegmentNotes') }));
+  }
+  notesPanel.appendChild(notesBody);
+
+  grid.append(wfPanel, notesPanel);
+}
+
+function renderStage3Blindspots() {
+  const panel = document.getElementById('deep-blindspot-panel');
+  if (!panel) return;
+
+  // Preserve current form values if user is mid-typing while blindspots refresh or locale toggles
+  const prevKind = document.querySelector('[data-testid="blindspot-kind-select"]')?.value || 'weak_form';
+  const prevPhrase = document.querySelector('[data-testid="blindspot-phrase-input"]')?.value || '';
+  const prevNote = document.querySelector('[data-testid="blindspot-note-input"]')?.value || '';
+
+  panel.replaceChildren();
+
+  const seg = currentSegment();
+  const segSpots = seg ? state.blindspots.filter((b) => Number(b.segment_id) === Number(seg.id)) : [];
+  const visible = state.blindspotFilter === 'segment' ? segSpots : state.blindspots;
+
+  const head = el('div', { className: 'section-head' }, [
+    el('h3', {
+      className: 'section-title',
+      text: t('stage3.blindspotsHeading', { visible: visible.length, total: state.blindspots.length }),
+    }),
+    el('div', { className: 'blind-controls' }, [
+      el('button', {
+        type: 'button',
+        className: `pill${state.blindspotFilter === 'segment' ? ' is-accent' : ''}`,
+        onClick: () => {
+          state.blindspotFilter = 'segment';
+          renderStage3Blindspots();
+        },
+        text: t('stage3.filterSeg', { count: segSpots.length }),
+      }),
+      el('button', {
+        type: 'button',
+        className: `pill${state.blindspotFilter === 'clip' ? ' is-accent' : ''}`,
+        onClick: () => {
+          state.blindspotFilter = 'clip';
+          renderStage3Blindspots();
+        },
+        text: t('stage3.filterClip', { count: state.blindspots.length }),
+      }),
+      el('button', {
+        type: 'button',
+        className: `pill${state.showRawMarkdown ? ' is-accent' : ''}`,
+        dataset: { testid: 'blindspot-markdown-toggle' },
+        onClick: async () => {
+          state.showRawMarkdown = !state.showRawMarkdown;
+          if (state.showRawMarkdown) {
+            await refreshBlindspots();
+          } else {
+            renderStage3Blindspots();
+          }
+        },
+        text: state.showRawMarkdown ? t('stage3.hideMarkdown') : t('stage3.showMarkdown'),
+      }),
+    ]),
+  ]);
+
+  // Inline Add Blind Spot Form
+  const kindSelect = el(
+    'select',
+    {
+      className: 'field-select mono',
+      dataset: { testid: 'blindspot-kind-select' },
+    },
+    getBlindspotKindOptions().map((k) =>
+      el('option', { value: k.value, selected: k.value === prevKind, text: k.label })
+    )
+  );
+  const phraseInput = el('input', {
+    type: 'text',
+    className: 'field-input',
+    dataset: { testid: 'blindspot-phrase-input' },
+    placeholder: t('stage3.phrasePlaceholder'),
+    value: prevPhrase,
+  });
+  const noteInput = el('input', {
+    type: 'text',
+    className: 'field-input',
+    dataset: { testid: 'blindspot-note-input' },
+    placeholder: t('stage3.notePlaceholder'),
+    value: prevNote,
+  });
+  const form = el(
+    'form',
+    {
+      className: 'blindspot-form',
+      dataset: { testid: 'blindspot-form' },
+      onSubmit: async (e) => {
+        e.preventDefault();
+        await handleAddBlindspot(kindSelect, phraseInput, noteInput);
+      },
+    },
+    [
+      kindSelect,
+      phraseInput,
+      noteInput,
+      el('button', {
+        type: 'submit',
+        className: 'btn btn-primary',
+        dataset: { testid: 'blindspot-submit-btn' },
+        text: t('stage3.addBtn'),
+      }),
+    ]
+  );
+
+  // Blind Spot List
+  const list = el('div', {
+    className: 'blindspot-list',
+    dataset: { testid: 'blindspot-list' },
+  });
+
+  if (visible.length === 0) {
+    list.appendChild(
+      el('div', {
+        className: 'muted-note',
+        text:
+          state.blindspotFilter === 'segment'
+            ? t('stage3.emptySegSpots')
+            : t('stage3.emptyClipSpots'),
+      })
+    );
+  } else {
+    for (const bs of visible) {
+      const bsId = bs.id || bs.bs_id;
+      const kindNorm = String(bs.kind || 'blind_spot')
+        .replace(/([a-z])([A-Z])/g, '$1_$2')
+        .toLowerCase();
+      const toneClass = kindNorm.includes('weak')
+        ? 'is-orange'
+        : kindNorm.includes('inflect') || kindNorm.includes('homo')
+          ? 'is-amber'
+          : 'is-red';
+      const displayNote = bs.note ? translateAutoBlindspotNote(bs.note) : '';
+      list.appendChild(
+        el(
+          'div',
+          {
+            className: 'blindspot-row',
+            dataset: { blindspotId: bsId },
+          },
+          [
+            el('span', { className: `pill ${toneClass}`, text: translateBlindspotKind(bs.kind) }),
+            el('div', { className: 'blindspot-body' }, [
+              el('div', { className: 'blindspot-phrase' }, [
+                el('span', { text: bs.phrase || '' }),
+                bs.segment_id != null
+                  ? el('span', {
+                      className: 'mono muted-note',
+                      text: `  #${String(bs.segment_id).padStart(2, '0')}`,
+                    })
+                  : null,
+              ]),
+              displayNote ? el('div', { className: 'blindspot-note', text: displayNote }) : null,
+            ]),
+            bsId
+              ? el('button', {
+                  type: 'button',
+                  className: 'blindspot-del mono',
+                  dataset: { testid: `delete-blindspot-${bsId}` },
+                  title: t('stage3.deleteTitle'),
+                  onClick: () => handleDeleteBlindspot(bsId),
+                  text: t('stage3.deleteBtn'),
+                })
+              : null,
+          ]
+        )
+      );
+    }
+  }
+
+  panel.append(head, form, list);
+
+  if (state.showRawMarkdown) {
+    panel.appendChild(
+      el('pre', {
+        className: 'markdown-drawer',
+        dataset: { testid: 'blindspot-markdown-view' },
+        text: state.blindspotsMarkdown || '# Blind Spots\n',
+      })
+    );
+  }
+}
+
+async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
+  const seg = currentSegment();
+  if (!state.activeClipId || !seg) return;
+  const phrase = phraseInput.value.trim();
+  const note = noteInput.value.trim();
+  if (!phrase) {
+    setStatus(t('status.enterPhrase'), 'info', 2200);
+    phraseInput.focus();
+    return;
+  }
+
+  try {
+    const res = await api.addBlindspot(state.activeClipId, {
+      segment_id: seg.id,
+      kind: kindSelect.value,
+      phrase,
+      note,
+    });
+    if (Array.isArray(res.blindspots)) {
+      state.blindspots = res.blindspots;
+      updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
+    }
+    phraseInput.value = '';
+    noteInput.value = '';
+    if (typeof res.markdown === 'string') {
+      state.blindspotsMarkdown = res.markdown;
+      renderStage3Blindspots();
+    } else {
+      await refreshBlindspots();
+    }
+    setStatus(t('status.blindspotSaved', { phrase }), 'ok', 2200);
+  } catch (err) {
+    setStatus(t('status.saveFailed', { error: err.message }), 'error');
+  }
+}
+
+async function handleDeleteBlindspot(bsId) {
+  if (!state.activeClipId || !bsId) return;
+  try {
+    const res = await api.deleteBlindspot(state.activeClipId, bsId);
+    if (Array.isArray(res.blindspots)) {
+      state.blindspots = res.blindspots;
+      updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
+    }
+    if (typeof res.markdown === 'string') {
+      state.blindspotsMarkdown = res.markdown;
+    } else {
+      await refreshBlindspots();
+    }
+    renderStage3Blindspots();
+    setStatus(t('status.blindspotDeleted'), 'info', 1800);
+  } catch (err) {
+    setStatus(t('status.deleteFailed', { error: err.message }), 'error');
+  }
+}
+
+// --- Stage 4: Extreme Recitation ---
+function getStage4CueDefs() {
+  return [
+    { level: 0, label: t('stage4.cueL0'), key: 'Alt+0' },
+    { level: 1, label: t('stage4.cueL1'), key: 'Alt+1' },
+    { level: 2, label: t('stage4.cueL2'), key: 'Alt+2' },
+    { level: 3, label: t('stage4.cueL3'), key: 'Alt+3' },
+  ];
+}
+
+function renderStage4() {
+  const root = el('section', {
+    className: 'stage-container',
+    dataset: { testid: 'stage-view-4' },
+  });
+
+  const cueDefs = getStage4CueDefs();
+
+  const cueLadder = el(
+    'div',
+    { className: 'cue-ladder', dataset: { testid: 'cue-ladder' } },
+    cueDefs.map((c) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          className: `cue-tab${state.cueLevel === c.level ? ' is-active' : ''}`,
+          dataset: { testid: `cue-tab-${c.level}`, cueLevel: c.level },
+          'aria-pressed': String(state.cueLevel === c.level),
+          title: t('stage4.cueTabTitle', { label: c.label, key: c.key }),
+          onClick: () => setCueLevel(c.level),
+        },
+        [el('span', { className: 'mono', text: c.label })]
+      )
+    )
+  );
+
+  const chorusingToggle = el('button', {
+    type: 'button',
+    className: `btn${state.chorusing.enabled ? ' btn-primary' : ''}`,
+    id: 'chorusing-toggle',
+    dataset: { testid: 'chorusing-toggle' },
+    title: t('stage4.chorusingTitle'),
+    onClick: () => toggleChorusing(),
+    text: state.chorusing.enabled ? t('stage4.chorusingOn') : t('stage4.chorusingOff'),
+  });
+
+  const toolbar = el('div', { className: 'recite-toolbar' }, [cueLadder, chorusingToggle]);
+
+  // Chorusing live countdown bar
+  const chorusingBar = el(
+    'div',
+    {
+      className: 'chorusing-bar mono',
+      id: 'chorusing-bar',
+      dataset: { testid: 'chorusing-countdown' },
+      hidden: !state.chorusing.enabled,
+    },
+    [
+      el('div', { className: 'chorusing-bar-head' }, [
+        el('span', { id: 'chorusing-label', text: t('stage4.chorusingListening') }),
+        el('span', { id: 'chorusing-gap-ratio', text: t('stage4.chorusingGapRatio') }),
+      ]),
+      el('div', { className: 'chorusing-track' }, [el('div', { className: 'chorusing-fill', id: 'chorusing-fill' })]),
+    ]
+  );
+
+  // Recall Cue Display
+  const cueBox = el('div', {
+    className: 'cue-stage-box',
+    id: 'cue-display',
+    dataset: { testid: 'cue-display' },
+  });
+
+  // Recording, Instant Loopback & Dual Envelope + Fluency Panel
+  const capturePanel = el('div', { className: 'recite-capture-panel' }, [
+    el('div', { className: 'recite-capture-actions' }, [
+      el('div', { className: 'recite-btn-group' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          id: 'record-btn',
+          dataset: { testid: 'record-btn' },
+          onClick: () => toggleRecording(),
+          text: t('stage4.recStart'),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn',
+          id: 'playback-self-btn',
+          dataset: { testid: 'playback-self-btn' },
+          onClick: () => playSelfRecording(),
+          text: t('stage4.playSelf'),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn',
+          id: 'play-native-btn',
+          onClick: () => audio.replay(),
+          text: t('stage4.playNative'),
+        }),
+      ]),
+      el('span', { className: 'mono muted-note', id: 'capture-spec-note', text: t('stage4.captureSpec') }),
+    ]),
+    el('div', { className: 'envelope-grid' }, [
+      el('div', { className: 'envelope-row' }, [
+        el('span', { className: 'envelope-label mono', id: 'env-label-native', text: t('stage4.envNative') }),
+        el('div', { className: 'envelope-canvas-box' }, [
+          el('canvas', { dataset: { testid: 'envelope-native-canvas' } }),
+        ]),
+      ]),
+      el('div', { className: 'envelope-row' }, [
+        el('span', { className: 'envelope-label mono', id: 'env-label-yours', text: t('stage4.envYours') }),
+        el('div', { className: 'envelope-canvas-box' }, [
+          el('canvas', { dataset: { testid: 'envelope-user-canvas' } }),
+        ]),
+      ]),
+    ]),
+    el('div', { className: 'fluency-panel', id: 'fluency-panel' }),
+  ]);
+
+  root.append(toolbar, chorusingBar, cueBox, capturePanel);
+  dom.stageViewport.appendChild(root);
+
+  renderStage4CueBox();
+  updateChorusingUi();
+  updateStage4RecControls();
+  renderStage4Fluency();
+}
+
+function refreshStage4I18nInPlace() {
+  // Updates Stage 4 labels in place so dual canvases, audio playback, chorusing, and user recordings remain untouched.
+  for (const c of getStage4CueDefs()) {
+    const btn = document.querySelector(`[data-testid="cue-tab-${c.level}"]`);
+    if (btn) {
+      btn.title = t('stage4.cueTabTitle', { label: c.label, key: c.key });
+      const span = btn.querySelector('span');
+      if (span) span.textContent = c.label;
+    }
+  }
+  const chorusingToggle = document.getElementById('chorusing-toggle');
+  if (chorusingToggle) chorusingToggle.title = t('stage4.chorusingTitle');
+  const gapRatio = document.getElementById('chorusing-gap-ratio');
+  if (gapRatio) gapRatio.textContent = t('stage4.chorusingGapRatio');
+  const playNative = document.getElementById('play-native-btn');
+  if (playNative) playNative.textContent = t('stage4.playNative');
+  const specNote = document.getElementById('capture-spec-note');
+  if (specNote) specNote.textContent = t('stage4.captureSpec');
+  const envNative = document.getElementById('env-label-native');
+  if (envNative) envNative.textContent = t('stage4.envNative');
+  const envYours = document.getElementById('env-label-yours');
+  if (envYours) envYours.textContent = t('stage4.envYours');
+
+  renderStage4CueBox();
+  updateChorusingUi();
+  updateStage4RecControls();
+  renderStage4Fluency();
+}
+
+function renderStage4CueBox() {
+  const box = document.getElementById('cue-display');
+  if (!box) return;
+  box.replaceChildren();
+
+  const cueState = state.cues;
+  const data = cueState.key === segKey() ? cueState.data : null;
+
+  if (cueState.loading) {
+    box.appendChild(el('div', { className: 'cue-text is-blind', text: t('stage4.cuesLoading') }));
+    return;
+  }
+  if (cueState.error) {
+    box.appendChild(
+      el('div', { className: 'cue-text is-blind', text: t('stage4.cuesError', { error: cueState.error }) })
+    );
+    return;
+  }
+  if (!data) {
+    box.appendChild(el('div', { className: 'cue-text is-blind', text: t('stage4.cuesEmpty') }));
+    return;
+  }
+
+  let content = '';
+  let cls = 'cue-text';
+  if (state.cueLevel === 0) {
+    content = data.l0_full || currentSegment()?.text || '';
+  } else if (state.cueLevel === 1) {
+    content = data.l1_content_only || data.l1_function_cloze || '';
+    cls += ' is-mono';
+  } else if (state.cueLevel === 2) {
+    const rawL2 = data.l2_keywords || data.l2_anchor_keywords || data.keywords || '';
+    content = Array.isArray(rawL2) ? rawL2.join('  ·  ') : rawL2;
+    cls += ' is-mono';
+  } else {
+    content = data.l3_blind || data.l3_blind_prompt || t('stage4.l3BlindPrompt');
+    cls += ' is-blind';
+  }
+
+  box.appendChild(el('div', { className: cls, text: content }));
+
+  // Show weak-form chips only in L0 (Full Chorusing); never leak masked glue words in L1..L3
+  const wf = Array.isArray(data.weak_forms) ? data.weak_forms : [];
+  if (state.cueLevel === 0) {
+    const notes = Array.isArray(data.phonetic_notes) ? data.phonetic_notes : [];
+    if (wf.length > 0 || notes.length > 0) {
+      const strip = el('div', { className: 'accepted-notes' });
+      for (const w of wf.slice(0, 6)) {
+        const phrase = extractWeakFormPhrase(w);
+        if (phrase) strip.appendChild(el('span', { className: 'pill is-orange', text: phrase }));
+      }
+      for (const n of notes.slice(0, 3)) {
+        const txt = typeof n === 'string' ? n : n.note || n.phrase || '';
+        if (txt) strip.appendChild(el('span', { className: 'pill', text: txt }));
+      }
+      if (strip.childNodes.length > 0) box.appendChild(strip);
+    }
+  } else if (state.cueLevel === 1 && wf.length > 0) {
+    box.appendChild(
+      el('div', { className: 'accepted-notes' }, [
+        el('span', { className: 'pill', text: t('stage4.l1MaskedBadge', { count: wf.length }) }),
+      ])
+    );
+  }
+}
+
+function updateChorusingUi() {
+  const btn = document.getElementById('chorusing-toggle');
+  const bar = document.getElementById('chorusing-bar');
+  const fill = document.getElementById('chorusing-fill');
+  const label = document.getElementById('chorusing-label');
+  if (btn) {
+    btn.classList.toggle('btn-primary', state.chorusing.enabled);
+    btn.textContent = state.chorusing.enabled ? t('stage4.chorusingOn') : t('stage4.chorusingOff');
+  }
+  if (bar) {
+    bar.hidden = !state.chorusing.enabled;
+  }
+  if (label && state.chorusing.enabled && state.chorusing.phase !== 'gap') {
+    label.textContent = t('stage4.chorusingListening');
+    if (fill) fill.style.width = '0%';
+  }
+  updateShellHeaderAndTelemetry();
+}
+
+function updateStage4RecControls() {
+  const recBtn = document.getElementById('record-btn');
+  const playSelfBtn = document.getElementById('playback-self-btn');
+  const rec = state.recording;
+  if (recBtn) {
+    recBtn.className = 'btn';
+    if (rec.status === 'recording') {
+      recBtn.classList.add('btn-danger-active');
+      recBtn.textContent = t('stage4.recStop');
+    } else if (rec.status === 'analyzing') {
+      recBtn.disabled = true;
+      recBtn.textContent = t('stage4.recAnalyzing');
+    } else {
+      recBtn.disabled = false;
+      recBtn.classList.add('btn-primary');
+      recBtn.textContent = t('stage4.recStart');
+    }
+  }
+  if (playSelfBtn) {
+    playSelfBtn.disabled = !rec.buffer || rec.status === 'recording';
+    playSelfBtn.classList.toggle('btn-primary', rec.playingSelf);
+    playSelfBtn.textContent = rec.playingSelf ? t('stage4.playingSelf') : t('stage4.playSelf');
+  }
+  updateShellHeaderAndTelemetry();
+}
+
+function renderStage4Fluency() {
+  const panel = document.getElementById('fluency-panel');
+  if (!panel) return;
+  panel.replaceChildren();
+
+  const rec = state.recording;
+  if (rec.status === 'analyzing') {
+    panel.appendChild(el('div', { className: 'muted-note mono', text: t('stage4.fluencyAnalyzing') }));
+    return;
+  }
+  if (!rec.fluency) {
+    panel.appendChild(
+      el('div', {
+        className: 'muted-note mono',
+        dataset: { testid: 'fluency-verdict' },
+        text: t('stage4.fluencyIdle'),
+      })
+    );
+    return;
+  }
+
+  const f = rec.fluency;
+  const verdict = el('span', {
+    className: `pill ${f.passed ? 'is-green' : 'is-red'}`,
+    dataset: { testid: 'fluency-verdict' },
+    text: f.passed ? t('stage4.fluencyPass') : t('stage4.fluencyFail'),
+  });
+
+  const metrics = el(
+    'div',
+    { className: 'fluency-metrics mono', dataset: { testid: 'fluency-metrics' } },
+    [
+      el('span', { className: 'fluency-metric' }, [
+        t('stage4.metricPace'),
+        el('strong', { text: `${Number(f.pace_ratio || 0).toFixed(2)}x` }),
+      ]),
+      el('span', { className: 'fluency-metric' }, [
+        t('stage4.metricArticulation'),
+        el('strong', {
+          text: t('stage4.metricArticulationRef', {
+            hyp: Math.round((Number(f.hyp_articulation_ratio) || 0) * 100),
+            ref: Math.round((Number(f.ref_articulation_ratio) || 0) * 100),
+          }),
+        }),
+      ]),
+      el('span', { className: 'fluency-metric' }, [
+        t('stage4.metricDtw'),
+        el('strong', { text: Number(f.rhythm_dtw || 0).toFixed(3) }),
+      ]),
+      el('span', { className: 'fluency-metric' }, [
+        t('stage4.metricStalls'),
+        el('strong', { text: `+${f.extra_stalls ?? 0}` }),
+      ]),
+    ]
+  );
+
+  panel.appendChild(el('div', { className: 'fluency-head' }, [verdict, metrics]));
+
+  const translatedFlags = translateFluencyFlags(f);
+  if (translatedFlags.length > 0) {
+    panel.appendChild(
+      el(
+        'div',
+        { className: 'fluency-flags', dataset: { testid: 'fluency-flags' } },
+        translatedFlags.map((flag) =>
+          el('span', { className: `pill is-${flag.severity}`, text: flag.text })
+        )
+      )
+    );
+  } else {
+    panel.appendChild(
+      el('div', { className: 'fluency-flags', dataset: { testid: 'fluency-flags' } }, [
+        el('span', { className: 'pill is-green', text: t('stage4.fluencyClean') }),
+      ])
+    );
+  }
+}
+
+// ============================================================================
+// Fuzzy Command Palette (Ctrl+K — Full Bilingual Search)
+// ============================================================================
+function buildPaletteCommands() {
+  const modeLabel =
+    state.dictationMode === 'cloze' ? t('palette.cmd.modeCloze') : t('palette.cmd.modeFull');
+  const cmds = [
+    {
+      id: 'stage-1',
+      group: t('palette.group.stage'),
+      label: t('palette.cmd.stage1'),
+      shortcut: 'Ctrl+1',
+      searchTerms: 'stage 1 select clip 阶段 1 选片 精学片段 选择',
+      run: () => setStage(1),
+    },
+    {
+      id: 'stage-2',
+      group: t('palette.group.stage'),
+      label: t('palette.cmd.stage2'),
+      shortcut: 'Ctrl+2',
+      searchTerms: 'stage 2 blind dictation 阶段 2 盲听 盲听听写 听写',
+      run: () => setStage(2),
+    },
+    {
+      id: 'stage-3',
+      group: t('palette.group.stage'),
+      label: t('palette.cmd.stage3'),
+      shortcut: 'Ctrl+3',
+      searchTerms: 'stage 3 deep understanding coach weak form 阶段 3 精解 深度理解 弱读 盲点',
+      run: () => setStage(3),
+    },
+    {
+      id: 'stage-4',
+      group: t('palette.group.stage'),
+      label: t('palette.cmd.stage4'),
+      shortcut: 'Ctrl+4',
+      searchTerms: 'stage 4 extreme recitation recite chorusing 阶段 4 背诵 极限背诵 齐声跟读',
+      run: () => setStage(4),
+    },
+    {
+      id: 'import-youtube',
+      group: t('palette.group.clip'),
+      label: t('palette.cmd.importYoutube'),
+      shortcut: '',
+      searchTerms: 'youtube import url video 导入 油管 链接 视频',
+      run: () => openYoutubeImportPanel(),
+    },
+    {
+      id: 'toggle-locale',
+      group: t('palette.group.lang'),
+      label: t('palette.cmd.toggleLocale'),
+      shortcut: getLocale() === 'zh' ? '中文' : 'EN',
+      searchTerms: 'language lang locale switch chinese english bilingual 语言 切换 中文 英文 双语 中 en',
+      run: () => handleLocaleToggle(),
+    },
+    {
+      id: 'replay',
+      group: t('palette.group.audio'),
+      label: t('palette.cmd.replay'),
+      shortcut: 'Tab',
+      searchTerms: 'audio replay current segment 音频 重播 当前句段 再听',
+      run: () => audio.replay(),
+    },
+    {
+      id: 'play-pause',
+      group: t('palette.group.audio'),
+      label: t('palette.cmd.playPause'),
+      shortcut: 'Ctrl+Space',
+      searchTerms: 'audio play pause toggle 音频 播放 暂停',
+      run: () => audio.togglePlayPause(),
+    },
+    {
+      id: 'rewind',
+      group: t('palette.group.audio'),
+      label: t('palette.cmd.rewind'),
+      shortcut: 'Alt+[',
+      searchTerms: 'audio rewind back 1.5s 音频 回退 倒退 1.5 秒',
+      run: () => audio.rewind(1.5),
+    },
+    {
+      id: 'next-seg',
+      group: t('palette.group.nav'),
+      label: t('palette.cmd.nextSeg'),
+      shortcut: 'Alt+→',
+      searchTerms: 'nav next segment 导航 下一句 下一句段 切句',
+      run: () => goToSegment(state.segmentIdx + 1, { autoPlay: false }),
+    },
+    {
+      id: 'prev-seg',
+      group: t('palette.group.nav'),
+      label: t('palette.cmd.prevSeg'),
+      shortcut: 'Alt+←',
+      searchTerms: 'nav previous prev segment 导航 上一句 上一句段 切句',
+      run: () => goToSegment(state.segmentIdx - 1, { autoPlay: false }),
+    },
+    {
+      id: 'toggle-cloze',
+      group: t('palette.group.blind'),
+      label: t('palette.cmd.toggleCloze', { mode: modeLabel }),
+      shortcut: '',
+      searchTerms: 'blind dictation toggle full cloze mode 盲听 切换 模式 整句 填空 完形',
+      run: async () => {
+        if (state.stage !== 2) await setStage(2);
+        toggleDictationMode();
+      },
+    },
+    {
+      id: 'unlock-text',
+      group: t('palette.group.blind'),
+      label: t('palette.cmd.unlockText'),
+      shortcut: 'Alt+U',
+      searchTerms: 'blind spoiler guard unlock hide segment text 盲听 解锁 遮蔽 防剧透 原文',
+      run: async () => {
+        if (state.stage !== 2) await setStage(2);
+        await toggleUnlockCurrentSegment();
+      },
+    },
+    {
+      id: 'view-md',
+      group: t('palette.group.deep'),
+      label: t('palette.cmd.viewMd'),
+      shortcut: '',
+      searchTerms: 'deep inspect raw blindspots.md markdown blind spot 精解 盲点 查看 原文',
+      run: async () => {
+        state.showRawMarkdown = true;
+        await setStage(3);
+        refreshBlindspots();
+        renderStage3Blindspots();
+      },
+    },
+    {
+      id: 'chorusing',
+      group: t('palette.group.recite'),
+      label: t('palette.cmd.chorusing'),
+      shortcut: 'Alt+C',
+      searchTerms: 'recite toggle chorusing loop mode shadow 背诵 齐声跟读 循环 跟读',
+      run: async () => {
+        if (state.stage !== 4) await setStage(4);
+        await toggleChorusing();
+      },
+    },
+    {
+      id: 'record',
+      group: t('palette.group.recite'),
+      label: t('palette.cmd.record'),
+      shortcut: 'Alt+R',
+      searchTerms: 'recite start stop mic recording fluency 背诵 开始 停止 录音 麦克风 流利度',
+      run: async () => {
+        if (state.stage !== 4) await setStage(4);
+        await toggleRecording();
+      },
+    },
+    {
+      id: 'play-self',
+      group: t('palette.group.recite'),
+      label: t('palette.cmd.playSelf'),
+      shortcut: 'Alt+M',
+      searchTerms: 'recite play self recording yours loopback 背诵 回放 自录 我的录音',
+      run: async () => {
+        if (state.stage !== 4) await setStage(4);
+        await playSelfRecording();
+      },
+    },
+  ];
+
+  for (const s of SPEEDS) {
+    const formatted = s.toFixed(1);
+    cmds.push({
+      id: `speed-${s}`,
+      group: t('palette.group.speed'),
+      label: t('palette.cmd.setSpeed', { speed: formatted }),
+      shortcut: Math.abs(s - state.speed) < 0.01 ? t('palette.activeTag') : '',
+      searchTerms: `speed playback rate ${formatted}x ${formatted} 语速 播放速度 倍速`,
+      run: () => setSpeed(s),
+    });
+  }
+
+  for (const c of state.clips) {
+    cmds.push({
+      id: `clip-${c.id}`,
+      group: t('palette.group.clip'),
+      label: t('palette.cmd.jumpClip', { title: c.title || c.id }),
+      shortcut: c.id === state.activeClipId ? t('palette.activeTag') : '',
+      searchTerms: `clip jump select 片段 精学片段 跳转 切换 ${c.title || ''} ${c.id} ${c.source || ''}`,
+      run: () => selectClip(c.id),
+    });
+  }
+
+  return cmds;
+}
+
+function fuzzyScore(text, query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return 1;
+  const hay = text.toLowerCase();
+  const idx = hay.indexOf(q);
+  if (idx !== -1) return 100 - idx;
+  let qi = 0;
+  let score = 0;
+  for (let i = 0; i < hay.length && qi < q.length; i++) {
+    if (hay[i] === q[qi]) {
+      score += 2;
+      qi++;
+    }
+  }
+  return qi === q.length ? score : 0;
+}
+
+function getFilteredCommands() {
+  const q = state.palette.query;
+  const all = buildPaletteCommands();
+  if (!q.trim()) return all;
+  return all
+    .map((c) => ({
+      c,
+      score: fuzzyScore(`${c.group} ${c.label} ${c.shortcut} ${c.searchTerms || ''}`, q),
+    }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.c);
+}
+
+function openPalette() {
+  releasePeek(true);
+  state.palette.open = true;
+  state.palette.query = '';
+  state.palette.activeIndex = 0;
+  state.palette.previousFocus = document.activeElement;
+  dom.paletteBackdrop.hidden = false;
+  dom.paletteInput.value = '';
+  renderPaletteList();
+  dom.paletteInput.focus();
+}
+
+function closePalette() {
+  if (!state.palette.open) return;
+  state.palette.open = false;
+  dom.paletteBackdrop.hidden = true;
+  if (state.stage === 2) {
+    focusDictationInput();
+  } else if (state.palette.previousFocus && typeof state.palette.previousFocus.focus === 'function') {
+    state.palette.previousFocus.focus();
+  }
+}
+
+function renderPaletteList() {
+  const list = getFilteredCommands();
+  state.palette.activeIndex = Math.max(0, Math.min(state.palette.activeIndex, Math.max(0, list.length - 1)));
+  dom.paletteList.replaceChildren();
+
+  if (list.length === 0) {
+    dom.paletteList.appendChild(el('div', { className: 'palette-empty mono', text: t('palette.empty') }));
+    return;
+  }
+
+  list.forEach((cmd, idx) => {
+    const active = idx === state.palette.activeIndex;
+    dom.paletteList.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          role: 'option',
+          'aria-selected': String(active),
+          className: `palette-item${active ? ' is-active' : ''}`,
+          dataset: { commandId: cmd.id },
+          onMouseenter: () => {
+            state.palette.activeIndex = idx;
+            dom.paletteList.querySelectorAll('.palette-item').forEach((n, i) => {
+              n.classList.toggle('is-active', i === idx);
+            });
+          },
+          onClick: () => executePaletteCommand(cmd),
+        },
+        [
+          el('span', { className: 'palette-item-left' }, [
+            el('span', { className: 'palette-item-group mono', text: cmd.group }),
+            el('span', { className: 'palette-item-label', text: cmd.label }),
+          ]),
+          cmd.shortcut ? el('kbd', { text: cmd.shortcut }) : null,
+        ]
+      )
+    );
+  });
+}
+
+function executePaletteCommand(cmd) {
+  closePalette();
+  if (cmd && typeof cmd.run === 'function') {
+    Promise.resolve(cmd.run()).catch((err) => setStatus(err.message, 'error'));
+  }
+}
+
+// ============================================================================
+// Shell Controls & Global Conflict-Free Keyboard Map
+// ============================================================================
+function bindShellEvents() {
+  dom.clipBadge.addEventListener('click', () => setStage(1));
+  dom.stageTabs.forEach((btn) => {
+    btn.addEventListener('click', () => setStage(Number(btn.dataset.stage)));
+  });
+
+  dom.speedDownBtn.addEventListener('click', () => stepSpeed(-1));
+  dom.speedUpBtn.addEventListener('click', () => stepSpeed(1));
+  dom.speedPill.addEventListener('click', () => {
+    const idx = SPEEDS.findIndex((s) => Math.abs(s - state.speed) < 0.01);
+    setSpeed(SPEEDS[(idx + 1) % SPEEDS.length]);
+  });
+  if (dom.localeToggle) {
+    // Prevent mousedown focus theft so clicking 中 / EN mid-dictation keeps #dictation-input focus & selection intact!
+    dom.localeToggle.addEventListener('mousedown', (ev) => ev.preventDefault());
+    dom.localeToggle.addEventListener('click', () => handleLocaleToggle());
+  }
+  dom.cmdTrigger.addEventListener('click', () => (state.palette.open ? closePalette() : openPalette()));
+
+  dom.playToggleBtn.addEventListener('click', () => audio.togglePlayPause());
+  dom.prevSegBtn.addEventListener('click', () => goToSegment(state.segmentIdx - 1));
+  dom.nextSegBtn.addEventListener('click', () => goToSegment(state.segmentIdx + 1));
+
+  // Waveform click/hover seek
+  const ratioFromPointer = (ev) => {
+    const rect = dom.waveformWrap.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+  };
+
+  dom.waveformWrap.addEventListener('pointermove', (ev) => {
+    state.hoverWaveformRatio = ratioFromPointer(ev);
+  });
+  dom.waveformWrap.addEventListener('pointerleave', () => {
+    state.hoverWaveformRatio = null;
+  });
+  dom.waveformWrap.addEventListener('pointerdown', (ev) => {
+    const ratio = ratioFromPointer(ev);
+    if (state.stage === 1 && state.clip && state.clip.duration_ms > 0) {
+      const targetMs = ratio * state.clip.duration_ms;
+      const segs = state.clip.segments || [];
+      const foundIdx = segs.findIndex((s) => targetMs >= s.original_start_ms && targetMs <= s.original_end_ms);
+      if (foundIdx !== -1) {
+        goToSegment(foundIdx, { autoPlay: true });
+      }
+      return;
+    }
+    audio.seekRatio(ratio);
+    if (state.stage === 2) focusDictationInput();
+  });
+
+  // Command Palette events
+  dom.paletteBackdrop.addEventListener('click', (ev) => {
+    if (ev.target === dom.paletteBackdrop) closePalette();
+  });
+  dom.paletteInput.addEventListener('input', (ev) => {
+    state.palette.query = ev.target.value;
+    state.palette.activeIndex = 0;
+    renderPaletteList();
+  });
+  dom.paletteInput.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    const list = getFilteredCommands();
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      if (list.length > 0) {
+        state.palette.activeIndex = (state.palette.activeIndex + 1) % list.length;
+        renderPaletteList();
+      }
+    } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      if (list.length > 0) {
+        state.palette.activeIndex = (state.palette.activeIndex - 1 + list.length) % list.length;
+        renderPaletteList();
+      }
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      if (list[state.palette.activeIndex]) {
+        executePaletteCommand(list[state.palette.activeIndex]);
+      }
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closePalette();
+    }
+  });
+
+  // Zero-leakage safety: always clear peek on window blur or tab hidden
+  window.addEventListener('blur', () => releasePeek());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) releasePeek();
+  });
+}
+
+function bindGlobalKeyboard() {
+  window.addEventListener('keydown', (e) => {
+    // Chinese/Japanese IME safety: never intercept while composing!
+    if (e.isComposing || e.keyCode === 229) return;
+
+    const ctrlOrMeta = e.ctrlKey || e.metaKey;
+
+    // Ctrl+K: Command Palette toggle
+    if (ctrlOrMeta && !e.altKey && e.code === 'KeyK') {
+      e.preventDefault();
+      if (state.palette.open) closePalette();
+      else openPalette();
+      return;
+    }
+
+    if (state.palette.open) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closePalette();
+      }
+      return;
+    }
+
+    // Escape: cancel peek, close raw markdown drawer, or close idle import panel
+    if (e.key === 'Escape') {
+      if (state.spoiler.mode === 'peeking') {
+        e.preventDefault();
+        releasePeek();
+        return;
+      }
+      if (state.stage === 3 && state.showRawMarkdown) {
+        e.preventDefault();
+        state.showRawMarkdown = false;
+        renderStage3Blindspots();
+        return;
+      }
+      if (state.stage === 1 && state.ytImport.open && !isYtImportRunning()) {
+        e.preventDefault();
+        closeYoutubeImportPanel();
+        return;
+      }
+    }
+
+    // Ctrl+1..4: Switch Study Stage
+    if (ctrlOrMeta && !e.altKey && !e.shiftKey && ['1', '2', '3', '4'].includes(e.key)) {
+      e.preventDefault();
+      setStage(Number(e.key));
+      return;
+    }
+
+    // Ctrl+- / Ctrl+=: Step playback speed
+    if (ctrlOrMeta && !e.altKey && (e.key === '-' || e.key === '_' || e.code === 'Minus')) {
+      e.preventDefault();
+      stepSpeed(-1);
+      return;
+    }
+    if (ctrlOrMeta && !e.altKey && (e.key === '=' || e.key === '+' || e.code === 'Equal')) {
+      e.preventDefault();
+      stepSpeed(1);
+      return;
+    }
+
+    // Ctrl+Space: Play / Pause toggle
+    if (ctrlOrMeta && !e.altKey && e.code === 'Space') {
+      e.preventDefault();
+      audio.togglePlayPause();
+      return;
+    }
+
+    // Tab: Replay current Segment (works inside #dictation-input without losing focus!)
+    if (e.key === 'Tab' && !ctrlOrMeta && !e.altKey && !e.shiftKey) {
+      const target = e.target;
+      const inDictation = target && target.id === 'dictation-input';
+      const inAuxiliaryForm =
+        target && !inDictation && Boolean(target.closest('.blindspot-form, .slice-form, .import-panel'));
+      if (inDictation || (state.stage >= 2 && !inAuxiliaryForm)) {
+        e.preventDefault();
+        audio.replay();
+        if (inDictation) target.focus();
+        return;
+      }
+    }
+
+    // Alt-modified commands (segment nav, rewind, unlock, peek, recitation)
+    if (e.altKey && !ctrlOrMeta) {
+      // Bare Alt keydown -> Stage 2 ephemeral peek (starts at L1)
+      if (e.key === 'Alt') {
+        if (state.stage === 2) {
+          e.preventDefault();
+          if (!e.repeat && !state.altHeld) {
+            state.altHeld = true;
+            if (state.spoiler.mode === 'hidden') {
+              requestPeek(1);
+            }
+          }
+        }
+        return;
+      }
+
+      // Alt+ArrowLeft / Alt+ArrowRight: Prev / Next Segment (immediately hides peek!)
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        releasePeek(true);
+        goToSegment(state.segmentIdx - 1, { autoPlay: audio.isPlaying });
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        releasePeek(true);
+        goToSegment(state.segmentIdx + 1, { autoPlay: audio.isPlaying });
+        return;
+      }
+
+      // Alt+[: Rewind 1.5s within current segment and play
+      if (e.key === '[' || e.code === 'BracketLeft') {
+        e.preventDefault();
+        releasePeek();
+        audio.rewind(1.5);
+        return;
+      }
+
+      // Alt+U: Soft-gate unlock current segment text (Stage 2)
+      if (e.code === 'KeyU') {
+        e.preventDefault();
+        if (state.stage === 2) {
+          toggleUnlockCurrentSegment();
+        }
+        return;
+      }
+
+      // Stage 2: Escalate ephemeral peek while holding Alt (Alt+H, Alt+Space, or Alt+1..4)
+      if (state.stage === 2) {
+        if (e.code === 'KeyH' || e.code === 'Space') {
+          e.preventDefault();
+          state.altHeld = true;
+          const nextLvl =
+            state.spoiler.mode === 'peeking' ? Math.min(4, state.spoiler.level + 1) : 1;
+          requestPeek(nextLvl);
+          return;
+        }
+        if (['1', '2', '3', '4'].includes(e.key)) {
+          e.preventDefault();
+          state.altHeld = true;
+          requestPeek(Number(e.key));
+          return;
+        }
+      }
+
+      // Stage 4: Recitation controls (Alt+C, Alt+R, Alt+M, Alt+0..3)
+      if (state.stage === 4) {
+        if (e.code === 'KeyC') {
+          e.preventDefault();
+          toggleChorusing();
+          return;
+        }
+        if (e.code === 'KeyR') {
+          e.preventDefault();
+          toggleRecording();
+          return;
+        }
+        if (e.code === 'KeyM') {
+          e.preventDefault();
+          playSelfRecording();
+          return;
+        }
+        if (['0', '1', '2', '3'].includes(e.key)) {
+          e.preventDefault();
+          setCueLevel(Number(e.key));
+          return;
+        }
+      }
+    }
+
+    // Stage 1 keyboard navigation (Enter starts blind, Up/Down selects clip)
+    if (state.stage === 1 && !ctrlOrMeta && !e.altKey) {
+      const tag = e.target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'SELECT' ||
+        tag === 'TEXTAREA' ||
+        Boolean(e.target?.closest?.('.import-panel'))
+      ) {
+        return;
+      }
+      if (e.key === 'Enter' && state.clip) {
+        e.preventDefault();
+        startBlindOnActiveClip();
+        return;
+      }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && state.clips.length > 0) {
+        e.preventDefault();
+        const curIdx = Math.max(
+          0,
+          state.clips.findIndex((c) => c.id === state.activeClipId)
+        );
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        const nextIdx = (curIdx + delta + state.clips.length) % state.clips.length;
+        selectClip(state.clips[nextIdx].id);
+      }
+    }
+  });
+
+  // Immediate zero-leakage teardown when Alt is released!
+  window.addEventListener('keyup', (e) => {
+    if (e.key === 'Alt') {
+      if (state.stage === 2) e.preventDefault();
+      releasePeek();
+    }
+  });
+}
+
+// ============================================================================
+// Boot
+// ============================================================================
+init();

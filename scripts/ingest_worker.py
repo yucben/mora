@@ -1,0 +1,1385 @@
+#!/usr/bin/env python3
+"""
+Isolated, killable YouTube ingest & local Whisper ASR worker (ADR-0002).
+
+Subcommands:
+  probe  --url <youtube_url>
+  import --url <youtube_url> --start <sec> --end <sec> --clip-id <slug>
+         --title <title> --clips-dir <dir> [--kind podcast] [--whisper-model <dir>]
+
+Stdout emits strictly one JSON payload (`ProbeResult` or `ClipMeta`).
+Stderr emits flushed `PROGRESS:{...}` lines and error diagnostics.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+
+ALLOWED_YOUTUBE_HOSTS = frozenset({
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+})
+
+CLIP_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,94}[a-z0-9])?$", re.ASCII)
+YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$", re.ASCII)
+MAP_URI_RE = re.compile(r'URI=(?:"([^"]+)"|([^,\s]+))')
+EXTINF_RE = re.compile(r"^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)")
+SPLIT_ABBREV_INLINE_RE = re.compile(r"\b([A-Za-z])\s+\.([A-Za-z]\.)")
+
+MIN_CLIP_SEC = 10.0
+MAX_CLIP_SEC = 360.0
+DEFAULT_WINDOW_SEC = 180
+CHAPTER0_MIN_SEC = 30
+CHAPTER0_MAX_SEC = 240
+
+ABBREVS = frozenset({
+    "u.s.", "u.s.a.", "d.c.", "mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.",
+    "npr.", "a.m.", "p.m.", "e.g.", "i.e.", "vs.",
+})
+
+DANGLING_END_WORDS = frozenset({
+    "a", "an", "the", "of", "to", "in", "on", "for", "with", "at", "by", "from", "into", "about",
+    "her", "his", "their", "our", "my", "your", "its", "this", "that", "these", "those",
+    "all", "some", "any", "every", "each", "no", "new", "very", "more", "most", "such",
+    "is", "are", "was", "were", "be", "been", "being", "am",
+    "have", "has", "had", "do", "does", "did",
+    "will", "would", "can", "could", "shall", "should", "may", "might", "must",
+    "and", "but", "or", "nor", "so", "yet", "because", "if", "when", "while", "where", "who", "which",
+    "as", "than", "not", "just", "really", "kind", "sort",
+})
+
+CLAUSE_STARTERS = frozenset({
+    "and", "but", "because", "which", "when", "while", "where", "who", "so", "although", "though",
+    "if", "unless", "until", "after", "before", "since", "that", "plus", "however",
+})
+
+FORBIDDEN_BIGRAM_SPLITS = frozenset({
+    ("you", "know"), ("i", "mean"), ("kind", "of"), ("sort", "of"), ("a", "lot"),
+    ("coffee", "mug"), ("trump", "tower"), ("white", "house"), ("supreme", "court"),
+    ("central", "bank"), ("interest", "rates"), ("mental", "health"), ("mortgage", "application"),
+    ("trade", "deal"), ("high", "pressure"), ("local", "partner"), ("npr", "news"),
+    ("new", "york"), ("united", "states"), ("federal", "reserve"), ("piece", "of"),
+    ("software", "factory"), ("software", "factories"), ("software", "engineering"),
+    ("coding", "agent"), ("coding", "agents"), ("cloud", "agent"), ("cloud", "agents"),
+    ("developer", "experience"), ("unit", "test"), ("unit", "tests"),
+    ("pull", "request"), ("context", "window"), ("open", "source"),
+    ("large", "language"), ("machine", "learning"), ("behavioral", "economics"),
+})
+
+DAYS_AND_MONTHS = frozenset({
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+})
+
+PROPER_NOUN_STOPWORDS = frozenset({
+    "i", "i'm", "i've", "i'll", "i'd",
+    "a", "an", "the", "and", "or", "but", "nor", "for", "yet", "so",
+    "in", "on", "at", "to", "from", "by", "with", "about", "into", "of", "as", "over", "under",
+    "is", "are", "was", "were", "be", "been", "being", "am",
+    "have", "has", "had", "do", "does", "did", "will", "would", "can", "could",
+    "shall", "should", "may", "might", "must",
+    "this", "that", "these", "those", "there", "here", "where", "when", "why", "how",
+    "what", "who", "whom", "which", "whose",
+    "not", "no", "yes", "yeah", "yep", "nah", "oh", "well", "ok", "okay",
+    "like", "just", "very", "really", "actually", "basically", "right", "now", "then",
+    "also", "still", "even", "only", "more", "most", "some", "any", "all", "every", "each",
+    "both", "other", "another", "new", "old", "good", "great", "best", "first", "last", "next",
+    "we", "you", "he", "she", "it", "they", "my", "our", "your", "his", "her", "its", "their",
+    "me", "us", "him", "them",
+    "we're", "you're", "they're", "he's", "she's", "it's", "that's", "there's", "here's",
+    "what's", "let's", "don't", "doesn't", "didn't", "won't", "can't", "isn't", "aren't",
+    "wasn't", "weren't", "haven't", "hasn't", "hadn't", "wouldn't", "couldn't", "shouldn't",
+    "today", "tomorrow", "yesterday", "however", "therefore", "meanwhile", "otherwise",
+}) | DAYS_AND_MONTHS
+
+TITLE_EXTRA_STOPWORDS = frozenset({
+    "youtube", "podcast", "episode", "interview", "official", "video", "channel",
+    "part", "full", "live", "show", "talk", "talks", "ep", "ft", "feat", "vs",
+    "building", "built", "build", "making", "make", "using", "used", "use",
+    "inside", "future", "modern", "world", "people", "things", "time", "way",
+    "year", "years", "work", "working", "team", "teams", "code", "coding",
+    "software", "engineering", "engineer", "engineers", "agent", "agents",
+    "factory", "factories", "developer", "developers", "product", "design",
+    "system", "systems", "company", "companies", "story", "life", "day",
+    "real", "deep", "dive", "guide", "intro", "introduction", "learn", "learning",
+    "behind", "scenes", "explained", "review", "update", "demo", "session",
+    "scale", "scaling", "production", "cloud", "model", "models", "data",
+    "test", "testing", "tests", "ship", "shipping", "fast", "faster", "better",
+})
+
+KNOWN_TECH_TERMS = {
+    "poteto": "poteto",
+    "github": "GitHub",
+    "gitlab": "GitLab",
+    "typescript": "TypeScript",
+    "javascript": "JavaScript",
+    "rust": "Rust",
+    "python": "Python",
+    "whisper": "Whisper",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "claude": "Claude",
+    "chatgpt": "ChatGPT",
+    "cursor": "Cursor",
+    "grok": "Grok",
+    "xai": "xAI",
+    "kubernetes": "Kubernetes",
+    "docker": "Docker",
+    "postgres": "Postgres",
+    "postgresql": "PostgreSQL",
+    "sqlite": "SQLite",
+    "react": "React",
+    "svelte": "Svelte",
+    "tauri": "Tauri",
+    "ffmpeg": "FFmpeg",
+}
+
+CONTRACTION_SUFFIXES = frozenset({"'s", "'t", "'re", "'ve", "'ll", "'d", "'m", "n't"})
+PURE_CLOSING_PUNCT = frozenset({".", ",", "?", "!", ";", ":", "..."})
+
+
+class IngestError(RuntimeError):
+    """Base error for YouTube ingest worker failures."""
+
+
+class ValidationError(IngestError, ValueError):
+    """Input validation failed at a system boundary."""
+
+
+class ClipExistsError(IngestError, FileExistsError):
+    """Destination clip directory already exists."""
+
+
+class MediaError(IngestError):
+    """Media extraction, download, transcoding, or ASR failure."""
+
+
+@dataclass(frozen=True)
+class WordTok:
+    text: str
+    start: float
+    end: float
+    prob: float = 1.0
+
+
+@dataclass(frozen=True)
+class Chapter:
+    title: str
+    start_sec: int
+    end_sec: int
+
+
+@dataclass(frozen=True)
+class HlsSegment:
+    url: str
+    start_sec: float
+    end_sec: float
+    duration_sec: float
+
+
+@dataclass(frozen=True)
+class HlsPlaylist:
+    init_url: str | None
+    segments: list[HlsSegment]
+
+
+@dataclass(frozen=True)
+class ClipSegment:
+    id: int
+    original_start_ms: int
+    original_end_ms: int
+    padded_start_ms: int
+    padded_end_ms: int
+    text: str
+
+
+class _QuietYdlLogger:
+    def debug(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        if msg:
+            print(msg, file=sys.stderr, flush=True)
+
+
+def emit_progress(stage: str, progress_pct: int) -> None:
+    payload = json.dumps(
+        {"stage": stage, "progress_pct": int(progress_pct)},
+        separators=(",", ":"),
+    )
+    print(f"PROGRESS:{payload}", file=sys.stderr, flush=True)
+
+
+def validate_youtube_url(url: str) -> str:
+    if not isinstance(url, str) or not url:
+        raise ValidationError("YouTube URL must be a non-empty string")
+    if any(ch.isspace() for ch in url):
+        raise ValidationError("YouTube URL must not contain whitespace")
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValidationError(f"YouTube URL must use https:// scheme (got '{parsed.scheme}')")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValidationError("YouTube URL must not include userinfo")
+    if parsed.port not in (None, 443):
+        raise ValidationError(f"Unsupported port in YouTube URL: {parsed.port}")
+
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_YOUTUBE_HOSTS:
+        raise ValidationError(f"Unsupported YouTube host: '{host}'")
+
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if host == "youtu.be":
+        if len(path_parts) != 1 or not YOUTUBE_ID_RE.match(path_parts[0]):
+            raise ValidationError("Invalid youtu.be video URL")
+        return url
+
+    if not path_parts:
+        raise ValidationError("YouTube URL is missing a video path")
+
+    first = path_parts[0]
+    if first == "watch":
+        qs = urllib.parse.parse_qs(parsed.query)
+        vid = (qs.get("v") or [""])[0]
+        if not YOUTUBE_ID_RE.match(vid):
+            raise ValidationError("YouTube watch URL is missing a valid 'v' parameter")
+        return url
+
+    if first in ("shorts", "live", "embed", "v"):
+        if len(path_parts) < 2 or not YOUTUBE_ID_RE.match(path_parts[1]):
+            raise ValidationError(f"YouTube /{first}/ URL is missing a valid video ID")
+        return url
+
+    raise ValidationError(f"Unsupported YouTube URL path: '{parsed.path}'")
+
+
+def validate_clip_id(clip_id: str) -> str:
+    if not isinstance(clip_id, str) or not CLIP_ID_RE.match(clip_id):
+        raise ValidationError(
+            f"invalid clip_id '{clip_id}': must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ with len <= 96"
+        )
+    return clip_id
+
+
+def sanitize_clip_id(raw: str, max_len: int = 96) -> str:
+    if max_len < 1:
+        raise ValidationError("max_len must be >= 1")
+    slug = re.sub(r"[^a-z0-9]+", "-", str(raw).lower()).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    if not slug:
+        slug = "clip"[:max_len]
+    return slug
+
+
+def _mmss_compact(sec: int | float) -> str:
+    total = max(0, int(sec))
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes:02d}{seconds:02d}"
+
+
+def format_mmss(sec: int | float) -> str:
+    total = max(0, int(sec))
+    minutes, seconds = divmod(total, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def format_source(channel: str, start_sec: float, end_sec: float) -> str:
+    clean_channel = (channel or "").strip() or "YouTube"
+    return f"YouTube · {clean_channel} ({format_mmss(start_sec)}–{format_mmss(end_sec)})"
+
+
+def make_suggested_clip_id(video_id: str, start_sec: int | float, end_sec: int | float) -> str:
+    prefix = "yt-"
+    suffix = f"-{_mmss_compact(start_sec)}-{_mmss_compact(end_sec)}"
+    budget = max(1, 96 - len(prefix) - len(suffix))
+    vid_slug = sanitize_clip_id(video_id, max_len=budget)
+    return validate_clip_id(sanitize_clip_id(f"{prefix}{vid_slug}{suffix}", max_len=96))
+
+
+def validate_import_window(start_sec: float, end_sec: float) -> tuple[float, float]:
+    if not (math.isfinite(start_sec) and math.isfinite(end_sec)):
+        raise ValidationError("start and end must be finite numbers")
+    if start_sec < 0.0:
+        raise ValidationError(f"start ({start_sec}) must be >= 0")
+    if end_sec <= start_sec:
+        raise ValidationError(f"end ({end_sec}) must be greater than start ({start_sec})")
+    dur = end_sec - start_sec
+    if dur < MIN_CLIP_SEC or dur > MAX_CLIP_SEC:
+        raise ValidationError(
+            f"selected window duration ({dur:.1f}s) must be between {MIN_CLIP_SEC:.0f}s and {MAX_CLIP_SEC:.0f}s"
+        )
+    return float(start_sec), float(end_sec)
+
+
+def build_probe_result(info: dict[str, Any]) -> dict[str, Any]:
+    if info.get("is_live"):
+        raise ValidationError("Live streams are not supported")
+
+    video_id = str(info.get("id") or "").strip()
+    if not video_id:
+        raise MediaError("yt-dlp metadata missing video id")
+
+    raw_dur = info.get("duration")
+    try:
+        duration_sec = int(round(float(raw_dur))) if raw_dur is not None else 0
+    except (TypeError, ValueError) as exc:
+        raise MediaError(f"Invalid video duration: {raw_dur!r}") from exc
+
+    if duration_sec < int(MIN_CLIP_SEC):
+        raise ValidationError(
+            f"Video duration ({duration_sec}s) is shorter than minimum {int(MIN_CLIP_SEC)}s or unavailable"
+        )
+
+    title = str(info.get("title") or "").strip() or video_id
+    channel = str(info.get("channel") or info.get("uploader") or "YouTube").strip() or "YouTube"
+
+    chapters: list[Chapter] = []
+    for idx, ch in enumerate(info.get("chapters") or []):
+        if not isinstance(ch, dict):
+            continue
+        raw_s = ch.get("start_time")
+        raw_e = ch.get("end_time")
+        if raw_s is None or raw_e is None:
+            continue
+        try:
+            s_sec = max(0, min(duration_sec, int(round(float(raw_s)))))
+            e_sec = max(0, min(duration_sec, int(round(float(raw_e)))))
+        except (TypeError, ValueError):
+            continue
+        if e_sec <= s_sec:
+            continue
+        ch_title = str(ch.get("title") or "").strip() or f"Chapter {idx + 1}"
+        chapters.append(Chapter(title=ch_title, start_sec=s_sec, end_sec=e_sec))
+
+    chapters.sort(key=lambda c: (c.start_sec, c.end_sec))
+
+    if chapters and CHAPTER0_MIN_SEC <= (chapters[0].end_sec - chapters[0].start_sec) <= CHAPTER0_MAX_SEC:
+        default_start_sec = chapters[0].start_sec
+        default_end_sec = chapters[0].end_sec
+    else:
+        default_start_sec = 0
+        default_end_sec = min(duration_sec, DEFAULT_WINDOW_SEC)
+
+    suggested_clip_id = make_suggested_clip_id(video_id, default_start_sec, default_end_sec)
+    return {
+        "video_id": video_id,
+        "title": title,
+        "channel": channel,
+        "duration_sec": duration_sec,
+        "default_start_sec": default_start_sec,
+        "default_end_sec": default_end_sec,
+        "suggested_clip_id": suggested_clip_id,
+        "chapters": [asdict(c) for c in chapters],
+    }
+
+
+def _parse_base_format_id(format_id: Any) -> int:
+    m = re.match(r"^(\d+)", str(format_id or "").strip())
+    return int(m.group(1)) if m else 0
+
+
+def _audio_originality_tier(fmt: dict[str, Any]) -> int:
+    note = str(fmt.get("format_note") or "").lower()
+    audio_track = fmt.get("audio_track")
+    track_str = ""
+    track_is_default = False
+    if isinstance(audio_track, dict):
+        track_is_default = bool(audio_track.get("audioIsDefault"))
+        track_str = " ".join(
+            str(audio_track.get(k) or "") for k in ("displayName", "id", "name")
+        ).lower()
+    elif isinstance(audio_track, str):
+        track_str = audio_track.lower()
+
+    combined = f"{note} {track_str}"
+    is_orig = "original" in combined
+    is_default = "default" in combined or track_is_default
+    is_dubbed = "dubbed" in combined and not is_orig
+
+    if is_orig:
+        return 3
+    if is_default and not is_dubbed:
+        return 2
+    if is_dubbed:
+        return 0
+    return 1
+
+
+def _audio_language_tier(fmt: dict[str, Any]) -> int:
+    lang = str(fmt.get("language") or "").strip().lower()
+    if lang == "en" or lang.startswith("en-") or lang.startswith("en_"):
+        return 2
+    if not lang:
+        note = str(fmt.get("format_note") or "").lower()
+        if "english" in note:
+            return 2
+        return 1
+    return 0
+
+
+def select_best_audio_format(formats: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Selects the best English original audio format, strongly preferring HLS audio
+    (`m3u8_native`/`m3u8`) for fast partial segment fetching while preventing
+    multi-dub foreign-language tracks from winning on bitrate.
+    """
+    audio_only: list[dict[str, Any]] = []
+    muxed_fallback: list[dict[str, Any]] = []
+
+    for fmt in formats:
+        if not isinstance(fmt, dict):
+            continue
+        ext = str(fmt.get("ext") or "").lower()
+        if ext == "mhtml":
+            continue
+        vcodec = fmt.get("vcodec")
+        acodec = fmt.get("acodec")
+        protocol = str(fmt.get("protocol") or "").lower()
+        is_hls = "m3u8" in protocol
+
+        if vcodec == "none" and (
+            (is_hls and acodec != "none")
+            or (acodec not in (None, "none", ""))
+        ):
+            audio_only.append(fmt)
+        elif acodec not in (None, "none", ""):
+            muxed_fallback.append(fmt)
+
+    candidates = audio_only if audio_only else muxed_fallback
+    if not candidates:
+        raise MediaError("No audio-capable format found in video metadata")
+
+    def score(fmt: dict[str, Any]) -> tuple[int, int, int, int, int, float, int]:
+        lang_tier = _audio_language_tier(fmt)
+        orig_tier = _audio_originality_tier(fmt)
+        protocol = str(fmt.get("protocol") or "").lower()
+        is_hls = 1 if "m3u8" in protocol else 0
+        base_id = _parse_base_format_id(fmt.get("format_id"))
+        note = str(fmt.get("format_note") or "").lower()
+        ext = str(fmt.get("ext") or "").lower()
+
+        if is_hls:
+            if base_id == 234 or "high" in note:
+                quality_tier = 2
+            elif "medium" in note:
+                quality_tier = 1
+            else:
+                quality_tier = 0
+            ext_pref = 1
+        else:
+            quality_tier = 0
+            ext_pref = 1 if ext in ("m4a", "webm", "mp4", "opus") else 0
+
+        raw_rate = fmt.get("abr") or fmt.get("tbr") or 0.0
+        try:
+            bitrate = float(raw_rate)
+        except (TypeError, ValueError):
+            bitrate = 0.0
+
+        return (lang_tier, orig_tier, is_hls, quality_tier, ext_pref, bitrate, base_id)
+
+    return max(candidates, key=score)
+
+
+def parse_m3u8_segments(manifest_text: str, base_url: str) -> HlsPlaylist:
+    init_url: str | None = None
+    segments: list[HlsSegment] = []
+    pending_dur: float | None = None
+    cursor = 0.0
+
+    for raw_line in manifest_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            m = MAP_URI_RE.search(line)
+            if m:
+                uri = m.group(1) or m.group(2)
+                if uri:
+                    init_url = urllib.parse.urljoin(base_url, uri)
+            continue
+        if line.startswith("#EXTINF:"):
+            m = EXTINF_RE.match(line)
+            if m:
+                pending_dur = float(m.group(1))
+            continue
+        if line.startswith("#"):
+            continue
+        if pending_dur is not None:
+            seg_url = urllib.parse.urljoin(base_url, line)
+            seg_start = cursor
+            seg_end = cursor + pending_dur
+            segments.append(
+                HlsSegment(
+                    url=seg_url,
+                    start_sec=seg_start,
+                    end_sec=seg_end,
+                    duration_sec=pending_dur,
+                )
+            )
+            cursor = seg_end
+            pending_dur = None
+
+    if not segments:
+        raise MediaError("HLS manifest contained no media segments")
+    return HlsPlaylist(init_url=init_url, segments=segments)
+
+
+def pick_hls_segments(
+    playlist: HlsPlaylist,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[list[HlsSegment], float]:
+    picked = [
+        seg for seg in playlist.segments
+        if seg.end_sec > start_sec and seg.start_sec < end_sec
+    ]
+    if not picked:
+        raise MediaError(
+            f"No HLS segments overlap requested window [{start_sec:.2f}s, {end_sec:.2f}s]"
+        )
+    trim_offset = max(0.0, start_sec - picked[0].start_sec)
+    return picked, trim_offset
+
+
+def _http_get_bytes(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+    retries: int = 3,
+) -> bytes:
+    req_headers = dict(headers or {})
+    req_headers.setdefault("User-Agent", "Mozilla/5.0")
+    last_err: Exception | None = None
+
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt >= retries:
+                break
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt >= retries:
+                break
+        time.sleep(0.5 * (2 ** attempt))
+
+    raise MediaError(f"Failed to fetch {url}: {last_err}") from last_err
+
+
+def resolve_ffmpeg_exe() -> str:
+    try:
+        import imageio_ffmpeg  # type: ignore[import-not-found]
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:
+        pass
+
+    which = shutil.which("ffmpeg")
+    if which:
+        return which
+    raise MediaError("ffmpeg binary not found (checked imageio_ffmpeg and PATH)")
+
+
+def _run_ffmpeg_to_wav(
+    ffmpeg: str,
+    src_path: Path,
+    wav_path: Path,
+    trim_offset: float,
+    trim_dur: float,
+    seek_before_input: bool = False,
+) -> None:
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if seek_before_input and trim_offset > 0.0:
+        cmd.extend(["-ss", f"{trim_offset:.3f}"])
+    cmd.extend(["-i", str(src_path)])
+    if not seek_before_input and trim_offset > 0.0:
+        cmd.extend(["-ss", f"{trim_offset:.3f}"])
+    cmd.extend([
+        "-t", f"{trim_dur:.3f}",
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-c:a", "pcm_s16le",
+        "-map_metadata", "-1",
+        str(wav_path),
+    ])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or "").strip()
+        raise MediaError(f"ffmpeg conversion failed (exit {res.returncode}): {err_msg}")
+
+
+def verify_wav_16k_mono(wav_path: Path) -> int:
+    if not wav_path.is_file():
+        raise MediaError(f"Output WAV missing: {wav_path}")
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            comptype = wf.getcomptype()
+            nframes = wf.getnframes()
+    except wave.Error as exc:
+        raise MediaError(f"Invalid WAV file '{wav_path}': {exc}") from exc
+
+    if channels != 1 or sampwidth != 2 or framerate != 16000 or comptype != "NONE":
+        raise MediaError(
+            f"Unexpected WAV format: ch={channels}, width={sampwidth}, sr={framerate}, comp={comptype}"
+        )
+    if nframes <= 0:
+        raise MediaError("Output WAV has zero audio frames")
+    return int((nframes * 1000) // framerate)
+
+
+def load_wav_16k(wav_path: Path) -> tuple[Any, int, int]:
+    import numpy as np
+
+    duration_ms = verify_wav_16k_mono(wav_path)
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    audio = pcm.astype(np.float32) / 32768.0
+    return audio, sr, duration_ms
+
+
+def _download_hls_to_wav(
+    chosen: dict[str, Any],
+    start_sec: float,
+    end_sec: float,
+    tmp_dir: Path,
+    wav_path: Path,
+) -> None:
+    manifest_url = str(chosen.get("url") or "").strip()
+    if not manifest_url:
+        raise MediaError("Selected HLS format missing manifest URL")
+    headers = dict(chosen.get("http_headers") or {})
+
+    manifest_bytes = _http_get_bytes(manifest_url, headers=headers)
+    manifest_text = manifest_bytes.decode("utf-8", errors="replace")
+    playlist = parse_m3u8_segments(manifest_text, manifest_url)
+    picked, trim_offset = pick_hls_segments(playlist, start_sec, end_sec)
+
+    init_bytes = b""
+    if playlist.init_url:
+        init_bytes = _http_get_bytes(playlist.init_url, headers=headers)
+
+    chunk_data: list[bytes | None] = [None] * len(picked)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        future_to_idx = {
+            pool.submit(_http_get_bytes, seg.url, headers): idx
+            for idx, seg in enumerate(picked)
+        }
+        for fut in as_completed(future_to_idx):
+            idx = future_to_idx[fut]
+            chunk_data[idx] = fut.result()
+
+    raw_path = tmp_dir / "hls_slice.bin"
+    with open(raw_path, "wb") as out:
+        if init_bytes:
+            out.write(init_bytes)
+        for data in chunk_data:
+            if data:
+                out.write(data)
+
+    emit_progress("downloading", 35)
+    ffmpeg = resolve_ffmpeg_exe()
+    _run_ffmpeg_to_wav(
+        ffmpeg,
+        raw_path,
+        wav_path,
+        trim_offset=trim_offset,
+        trim_dur=(end_sec - start_sec),
+        seek_before_input=False,
+    )
+
+
+def _download_direct_to_wav(
+    url: str,
+    chosen: dict[str, Any],
+    start_sec: float,
+    end_sec: float,
+    tmp_dir: Path,
+    wav_path: Path,
+) -> None:
+    import yt_dlp  # type: ignore[import-not-found]
+
+    fmt_id = str(chosen.get("format_id") or "bestaudio")
+    out_tmpl = str(tmp_dir / "source.%(ext)s")
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "format": fmt_id,
+        "outtmpl": out_tmpl,
+        "logger": _QuietYdlLogger(),
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+
+    downloaded = [
+        p for p in sorted(tmp_dir.iterdir())
+        if p.is_file() and p.name.startswith("source.") and not p.name.endswith((".part", ".ytdl"))
+    ]
+    if not downloaded:
+        raise MediaError("yt-dlp finished without writing an audio file")
+
+    emit_progress("downloading", 35)
+    ffmpeg = resolve_ffmpeg_exe()
+    _run_ffmpeg_to_wav(
+        ffmpeg,
+        downloaded[0],
+        wav_path,
+        trim_offset=start_sec,
+        trim_dur=(end_sec - start_sec),
+        seek_before_input=True,
+    )
+
+
+def resolve_whisper_model(explicit_model: str | None = None) -> str:
+    if explicit_model and explicit_model.strip():
+        return explicit_model.strip()
+    env_dir = os.environ.get("WHISPER_MODEL_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    return "base.en"
+
+
+def normalize_word_tokens(words: Sequence[WordTok]) -> list[WordTok]:
+    merged: list[WordTok] = []
+    for raw in words:
+        text = SPLIT_ABBREV_INLINE_RE.sub(r"\1.\2", raw.text.strip())
+        if not text:
+            continue
+        start = max(0.0, float(raw.start))
+        end = max(start, float(raw.end))
+        prob = float(raw.prob)
+
+        if merged:
+            prev = merged[-1]
+            # Merge Whisper-split abbreviations like "U" + ".S." or "U." + "S."
+            is_dot_abbrev = (
+                len(prev.text) == 1
+                and prev.text.isalpha()
+                and bool(re.match(r"^\.[A-Za-z]\.([A-Za-z]\.)?[,?!;:]*$", text))
+            )
+            is_us_dc_pair = (
+                prev.text in ("U.", "D.", "A.", "P.")
+                and bool(re.match(r"^[A-Za-z]\.[,?!;:]*$", text))
+            )
+            is_attached_suffix = (
+                text.lower() in CONTRACTION_SUFFIXES
+                or text in PURE_CLOSING_PUNCT
+                or (
+                    text.startswith("-")
+                    and len(text) > 1
+                    and not text.startswith("--")
+                    and prev.text[-1].isalnum()
+                )
+                or (
+                    text.startswith("&")
+                    and len(text) > 1
+                    and len(prev.text) <= 2
+                    and prev.text.isalpha()
+                )
+            )
+            if is_dot_abbrev or is_us_dc_pair or is_attached_suffix:
+                merged[-1] = WordTok(
+                    text=prev.text + text,
+                    start=prev.start,
+                    end=max(prev.end, end),
+                    prob=min(prev.prob, prob),
+                )
+                continue
+
+        merged.append(WordTok(text=text, start=start, end=end, prob=prob))
+    return merged
+
+
+def transcribe_wav_local(audio: Any, model_path: str) -> list[WordTok]:
+    from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+    cpu_threads = min(8, os.cpu_count() or 4)
+    model = WhisperModel(
+        model_path,
+        device="cpu",
+        compute_type="int8",
+        cpu_threads=cpu_threads,
+    )
+    segs_iter, _info = model.transcribe(
+        audio,
+        language="en",
+        beam_size=5,
+        vad_filter=True,
+        word_timestamps=True,
+    )
+    raw_words: list[WordTok] = []
+    for seg in segs_iter:
+        for w in (seg.words or []):
+            text = (w.word or "").strip()
+            if text:
+                raw_words.append(
+                    WordTok(
+                        text=text,
+                        start=round(float(w.start), 3),
+                        end=round(float(w.end), 3),
+                        prob=round(float(w.probability), 3),
+                    )
+                )
+    return normalize_word_tokens(raw_words)
+
+
+def _clean_tok(tok: str) -> str:
+    return re.sub(r"^[^a-zA-Z0-9%]+|[^a-zA-Z0-9%]+$", "", tok.strip()).lower()
+
+
+def _is_terminal_punct(tok: str) -> bool:
+    s = tok.strip()
+    if not s:
+        return False
+    if s.lower() in ABBREVS:
+        return False
+    return s[-1] in ".?!"
+
+
+def _is_soft_punct(tok: str) -> bool:
+    s = tok.strip()
+    return bool(s) and s[-1] in ",;:"
+
+
+def _is_bad_split(prev_w: WordTok, next_w: WordTok) -> bool:
+    p = _clean_tok(prev_w.text)
+    n = _clean_tok(next_w.text)
+    if (p, n) in FORBIDDEN_BIGRAM_SPLITS:
+        return True
+    if p in DANGLING_END_WORDS and not _is_terminal_punct(prev_w.text) and not _is_soft_punct(prev_w.text):
+        return True
+    if (
+        prev_w.text[:1].isupper()
+        and next_w.text[:1].isupper()
+        and not _is_terminal_punct(prev_w.text)
+        and not _is_soft_punct(prev_w.text)
+    ):
+        if len(p) > 1 and p != "i":
+            return True
+    return False
+
+
+def _boundary_score(words: Sequence[WordTok], idx: int) -> float:
+    w = words[idx]
+    nw = words[idx + 1]
+    gap = max(0.0, nw.start - w.end)
+    score = 0.0
+    if _is_terminal_punct(w.text):
+        score += 100.0
+    elif _is_soft_punct(w.text):
+        score += 35.0
+    if _clean_tok(nw.text) in CLAUSE_STARTERS:
+        score += 22.0
+    if gap >= 0.40:
+        score += 40.0
+    elif gap >= 0.22:
+        score += 20.0
+    elif gap >= 0.12:
+        score += 8.0
+    if _is_bad_split(w, nw):
+        score -= 80.0
+    return score
+
+
+def _compute_frame_rms(audio: Any, sr: int = 16000, frame_ms: int = 10) -> tuple[Any, float]:
+    import numpy as np
+
+    step = max(1, int(sr * frame_ms / 1000))
+    n_frames = len(audio) // step
+    if n_frames == 0:
+        return np.zeros(0, dtype=np.float32), frame_ms / 1000.0
+    frames = np.asarray(audio[: n_frames * step], dtype=np.float32).reshape(n_frames, step)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    return rms, frame_ms / 1000.0
+
+
+def segment_words_strategy_d(
+    audio: Any,
+    words: Sequence[WordTok],
+    sr: int = 16000,
+    duration_ms: int | None = None,
+) -> list[ClipSegment]:
+    """
+    Production Strategy D hybrid word-timestamp + clause/pause regrouping +
+    acoustic valley snap and midpoint-clamped integer ms padding.
+    """
+    import numpy as np
+
+    norm_words = normalize_word_tokens(words)
+    if not norm_words:
+        return []
+
+    if duration_ms is None:
+        audio_ms = int((len(audio) * 1000) // sr) if len(audio) > 0 else 0
+        last_word_ms = int(round(norm_words[-1].end * 1000))
+        duration_ms = max(audio_ms, last_word_ms)
+
+    # Step 1: Base sentences on terminal punctuation or long silence (>= 0.85s)
+    sentences: list[list[WordTok]] = []
+    cur: list[WordTok] = []
+    for i, w in enumerate(norm_words):
+        cur.append(w)
+        is_last = i == len(norm_words) - 1
+        gap = (norm_words[i + 1].start - w.end) if not is_last else 9.9
+        if is_last or _is_terminal_punct(w.text) or (gap >= 0.85 and not _is_bad_split(w, norm_words[i + 1])):
+            sentences.append(cur)
+            cur = []
+
+    # Step 2: Subdivide long sentences (> 18 words or > 8.0s) at highest-scoring boundary
+    def subdivide(chunk: list[WordTok]) -> list[list[WordTok]]:
+        dur = chunk[-1].end - chunk[0].start
+        if len(chunk) <= 18 and dur <= 8.0:
+            return [chunk]
+        lo = 3
+        hi = len(chunk) - 5
+        if hi < lo:
+            return [chunk]
+        best_i: int | None = None
+        best_sc = -1e9
+        mid = len(chunk) / 2.0
+        for idx in range(lo, hi + 1):
+            sc = _boundary_score(chunk, idx)
+            balance_pen = abs(idx - mid) * 1.2
+            tot = sc - balance_pen
+            if tot > best_sc:
+                best_sc = tot
+                best_i = idx
+        if best_i is not None and (best_sc > 0 or len(chunk) > 22 or dur > 10.0):
+            return subdivide(chunk[: best_i + 1]) + subdivide(chunk[best_i + 1 :])
+        return [chunk]
+
+    chunks: list[list[WordTok]] = []
+    for sent in sentences:
+        chunks.extend(subdivide(sent))
+
+    # Step 3: Merge orphan micro-fragments (< 1.2s or <= 2 words) when gap < 0.55s and within cap
+    merged: list[list[WordTok]] = []
+    work = [list(c) for c in chunks]
+    i = 0
+    while i < len(work):
+        c = work[i]
+        dur = c[-1].end - c[0].start
+        is_micro = len(c) <= 2 or dur < 1.2
+
+        can_prev = False
+        gap_prev = 999.0
+        if is_micro and merged:
+            prev = merged[-1]
+            gap_prev = c[0].start - prev[-1].end
+            comb_dur = c[-1].end - prev[0].start
+            can_prev = gap_prev < 0.55 and (len(prev) + len(c) <= 22) and comb_dur <= 9.8
+
+        can_next = False
+        gap_next = 999.0
+        if is_micro and i + 1 < len(work):
+            nxt = work[i + 1]
+            gap_next = nxt[0].start - c[-1].end
+            comb_dur = nxt[-1].end - c[0].start
+            can_next = gap_next < 0.55 and (len(c) + len(nxt) <= 22) and comb_dur <= 9.8
+
+        if can_prev and can_next:
+            prev_ends_sent = _is_terminal_punct(merged[-1][-1].text)
+            cur_ends_sent = _is_terminal_punct(c[-1].text)
+            if prev_ends_sent and not cur_ends_sent:
+                work[i + 1] = c + work[i + 1]
+            elif gap_next < gap_prev and not cur_ends_sent:
+                work[i + 1] = c + work[i + 1]
+            else:
+                merged[-1] = merged[-1] + c
+            i += 1
+            continue
+        if can_prev:
+            merged[-1] = merged[-1] + c
+            i += 1
+            continue
+        if can_next:
+            work[i + 1] = c + work[i + 1]
+            i += 1
+            continue
+
+        merged.append(c)
+        i += 1
+
+    # Step 4: Normalize monotonic original ms bounds, then acoustic valley snap + midpoint-clamped padding
+    orig_bounds: list[tuple[int, int]] = []
+    prev_end_ms = 0
+    for ch in merged:
+        s_ms = max(0, min(duration_ms, int(round(ch[0].start * 1000))))
+        if s_ms < prev_end_ms:
+            s_ms = prev_end_ms
+        e_ms = max(s_ms, min(duration_ms, int(round(ch[-1].end * 1000))))
+        orig_bounds.append((s_ms, e_ms))
+        prev_end_ms = e_ms
+
+    rms, dt = _compute_frame_rms(audio, sr=sr, frame_ms=10)
+
+    def snap_valley(t_sec: float, window_s: float = 0.05) -> int:
+        if len(rms) == 0:
+            return int(round(t_sec * 1000))
+        lo_f = max(0, int((t_sec - window_s) / dt))
+        hi_f = min(len(rms) - 1, int((t_sec + window_s) / dt))
+        if hi_f <= lo_f:
+            return int(round(t_sec * 1000))
+        best_f = lo_f + int(np.argmin(rms[lo_f : hi_f + 1]))
+        return int(round(best_f * dt * 1000))
+
+    result: list[ClipSegment] = []
+    n = len(merged)
+    for idx, ch in enumerate(merged):
+        orig_s, orig_e = orig_bounds[idx]
+        prev_e = orig_bounds[idx - 1][1] if idx > 0 else 0
+        next_s = orig_bounds[idx + 1][0] if idx + 1 < n else duration_ms
+
+        mid_prev = (prev_e + orig_s) // 2 if idx > 0 else 0
+        mid_next = (orig_e + next_s) // 2 if idx + 1 < n else duration_ms
+
+        s_pad_sec = max(mid_prev / 1000.0, (orig_s / 1000.0) - 0.10)
+        e_pad_sec = min(mid_next / 1000.0, (orig_e / 1000.0) + 0.14)
+
+        s_snap_ms = snap_valley(s_pad_sec, 0.05)
+        e_snap_ms = snap_valley(e_pad_sec, 0.05)
+
+        padded_s = max(mid_prev, min(orig_s, s_snap_ms))
+        padded_e = min(mid_next, max(orig_e, e_snap_ms))
+        padded_s = max(0, min(padded_s, orig_s))
+        padded_e = max(orig_e, min(padded_e, duration_ms))
+
+        seg_text = SPLIT_ABBREV_INLINE_RE.sub(r"\1.\2", " ".join(w.text for w in ch))
+        result.append(
+            ClipSegment(
+                id=idx + 1,
+                original_start_ms=orig_s,
+                original_end_ms=orig_e,
+                padded_start_ms=padded_s,
+                padded_end_ms=padded_e,
+                text=seg_text,
+            )
+        )
+    return result
+
+
+def _strip_proper_token(raw: str) -> str:
+    tok = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", raw)
+    tok = re.sub(r"(?:'|’)s$", "", tok)
+    return tok
+
+
+def extract_proper_nouns(
+    segments: Sequence[ClipSegment | str],
+    title: str = "",
+    channel: str = "",
+    max_entries: int = 40,
+) -> list[str]:
+    texts = [s.text if isinstance(s, ClipSegment) else str(s) for s in segments]
+    found: list[str] = []
+    seen_lower: set[str] = set()
+
+    def add_candidate(token: str) -> None:
+        if len(found) >= max_entries:
+            return
+        low = token.lower()
+        if len(low) < 2 or low in seen_lower or low.isdigit():
+            return
+        if not any(ch.isalpha() for ch in token):
+            return
+        seen_lower.add(low)
+        found.append(token)
+
+    # 1. Non-sentence-initial capitalized tokens and all-caps acronyms in transcript
+    at_sentence_start = True
+    for text in texts:
+        raw_words = text.split()
+        for raw in raw_words:
+            # Split slash-joined tokens like CI/CD while tracking terminal punctuation on raw
+            parts = raw.split("/")
+            for part_idx, part in enumerate(parts):
+                cleaned_raw = re.sub(r"^[^A-Za-z0-9'’]+|[^A-Za-z0-9'’]+$", "", part).replace("’", "'")
+                if cleaned_raw.lower() in PROPER_NOUN_STOPWORDS or part.strip(",?!;:").lower() in ABBREVS:
+                    continue
+                tok = _strip_proper_token(part)
+                low = tok.lower()
+                if not tok or "." in tok or low in PROPER_NOUN_STOPWORDS:
+                    continue
+                is_acronym = 2 <= len(tok) <= 6 and tok.isupper() and tok.isalpha()
+                is_non_initial_cap = (not at_sentence_start or part_idx > 0) and tok[0].isupper()
+                if is_acronym or is_non_initial_cap:
+                    add_candidate(tok)
+            at_sentence_start = _is_terminal_punct(raw)
+
+    # 2. Capitalized names and acronyms from title and channel
+    meta_text = f"{title} {channel}".strip()
+    for raw in re.split(r"[\s/|·—–,:;()\[\]\"“”]+", meta_text):
+        if not raw:
+            continue
+        cleaned_raw = re.sub(r"^[^A-Za-z0-9'’]+|[^A-Za-z0-9'’]+$", "", raw).replace("’", "'")
+        if cleaned_raw.lower() in PROPER_NOUN_STOPWORDS or raw.strip(",?!;:").lower() in ABBREVS:
+            continue
+        tok = _strip_proper_token(raw)
+        low = tok.lower()
+        if not tok or "." in tok or low in PROPER_NOUN_STOPWORDS or low in TITLE_EXTRA_STOPWORDS:
+            continue
+        is_acronym = 2 <= len(tok) <= 6 and tok.isupper() and tok.isalpha()
+        is_cap_word = tok[0].isupper() and len(tok) >= 2
+        if is_acronym or is_cap_word:
+            add_candidate(tok)
+
+    # 3. Known tech terms appearing anywhere in transcript or title (case-insensitive)
+    full_blob = " ".join(texts) + " " + title + " " + channel
+    for m in re.finditer(r"[A-Za-z][A-Za-z0-9]*", full_blob):
+        low = m.group(0).lower()
+        canonical = KNOWN_TECH_TERMS.get(low)
+        if canonical is not None:
+            add_candidate(canonical)
+
+    return found[:max_entries]
+
+
+def write_clip_atomic(
+    clips_dir: Path,
+    clip_id: str,
+    title: str,
+    source: str,
+    kind: str,
+    duration_ms: int,
+    proper_nouns: Sequence[str],
+    segments: Sequence[ClipSegment],
+    wav_src_path: Path,
+) -> dict[str, Any]:
+    validate_clip_id(clip_id)
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValidationError("clip title must not be empty")
+    clean_kind = kind.strip() or "podcast"
+    verify_wav_16k_mono(wav_src_path)
+
+    clips_dir = Path(clips_dir)
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = clips_dir / clip_id
+    if target_dir.exists():
+        raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}")
+
+    stage_dir = clips_dir / f".import-{clip_id}.tmp.{os.getpid()}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=False)
+
+    clip_detail = {
+        "id": clip_id,
+        "title": clean_title,
+        "source": source,
+        "kind": clean_kind,
+        "duration_ms": int(duration_ms),
+        "proper_nouns": list(proper_nouns),
+        "segments": [asdict(s) for s in segments],
+    }
+
+    try:
+        shutil.copyfile(wav_src_path, stage_dir / "audio.wav")
+        (stage_dir / "segments.json").write_text(
+            json.dumps(clip_detail, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        (stage_dir / "blindspots.md").write_text(
+            f"# Blind Spots — {clean_title}\n",
+            encoding="utf-8",
+        )
+        if target_dir.exists():
+            raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}")
+        os.rename(stage_dir, target_dir)
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if isinstance(exc, OSError) and target_dir.exists():
+            raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}") from exc
+        raise
+
+    return {
+        "id": clip_id,
+        "title": clean_title,
+        "source": source,
+        "kind": clean_kind,
+        "duration_ms": int(duration_ms),
+        "segment_count": len(segments),
+        "blindspot_count": 0,
+    }
+
+
+def _extract_youtube_info(url: str) -> dict[str, Any]:
+    import yt_dlp  # type: ignore[import-not-found]
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "logger": _QuietYdlLogger(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        raise MediaError(f"yt-dlp metadata extraction failed: {exc}") from exc
+    if not isinstance(info, dict):
+        raise MediaError("yt-dlp returned empty metadata")
+    return info
+
+
+def cmd_probe(args: argparse.Namespace) -> dict[str, Any]:
+    url = validate_youtube_url(args.url)
+    info = _extract_youtube_info(url)
+    return build_probe_result(info)
+
+
+def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
+    url = validate_youtube_url(args.url)
+    clip_id = validate_clip_id(args.clip_id)
+    start_sec, end_sec = validate_import_window(args.start, args.end)
+    title = args.title.strip()
+    if not title:
+        raise ValidationError("--title must not be empty")
+    kind = (args.kind or "podcast").strip() or "podcast"
+    clips_dir = Path(args.clips_dir)
+
+    target_dir = clips_dir / clip_id
+    if target_dir.exists():
+        raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}")
+
+    info = _extract_youtube_info(url)
+    if info.get("is_live"):
+        raise ValidationError("Live streams are not supported")
+    channel = str(info.get("channel") or info.get("uploader") or "YouTube").strip() or "YouTube"
+
+    vid_dur_raw = info.get("duration")
+    if vid_dur_raw is not None:
+        vid_dur = float(vid_dur_raw)
+        if start_sec >= vid_dur:
+            raise ValidationError(f"start ({start_sec}s) exceeds video duration ({vid_dur:.1f}s)")
+        if end_sec > vid_dur + 1.0:
+            raise ValidationError(f"end ({end_sec}s) exceeds video duration ({vid_dur:.1f}s)")
+        end_sec = min(end_sec, vid_dur)
+        if end_sec - start_sec < MIN_CLIP_SEC:
+            raise ValidationError(
+                f"clamped window ({end_sec - start_sec:.1f}s) is shorter than minimum {MIN_CLIP_SEC:.0f}s"
+            )
+
+    formats = info.get("formats") or []
+    chosen = select_best_audio_format(formats)
+    protocol = str(chosen.get("protocol") or "").lower()
+
+    emit_progress("downloading", 15)
+    with tempfile.TemporaryDirectory(prefix=f"ingest-{clip_id}-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        wav_path = tmp_dir / "audio.wav"
+        if "m3u8" in protocol:
+            _download_hls_to_wav(chosen, start_sec, end_sec, tmp_dir, wav_path)
+        else:
+            _download_direct_to_wav(url, chosen, start_sec, end_sec, tmp_dir, wav_path)
+
+        audio, sr, duration_ms = load_wav_16k(wav_path)
+
+        emit_progress("transcribing", 50)
+        model_path = resolve_whisper_model(args.whisper_model)
+        words = transcribe_wav_local(audio, model_path)
+        if not words:
+            raise MediaError("No speech detected in the selected audio window")
+
+        emit_progress("segmenting", 82)
+        segments = segment_words_strategy_d(audio, words, sr=sr, duration_ms=duration_ms)
+        if not segments:
+            raise MediaError("Segmentation produced zero segments")
+        proper_nouns = extract_proper_nouns(segments, title=title, channel=channel)
+
+        emit_progress("writing", 95)
+        source = format_source(channel, start_sec, end_sec)
+        meta = write_clip_atomic(
+            clips_dir=clips_dir,
+            clip_id=clip_id,
+            title=title,
+            source=source,
+            kind=kind,
+            duration_ms=duration_ms,
+            proper_nouns=proper_nouns,
+            segments=segments,
+            wav_src_path=wav_path,
+        )
+    return meta
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ingest_worker.py",
+        description="Isolated YouTube ingest & local Whisper ASR worker",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_probe = sub.add_parser("probe", help="Probe YouTube video metadata and chapters")
+    p_probe.add_argument("--url", required=True, help="HTTPS YouTube video URL")
+
+    p_import = sub.add_parser("import", help="Download slice, transcribe, segment, and write clip")
+    p_import.add_argument("--url", required=True, help="HTTPS YouTube video URL")
+    p_import.add_argument("--start", required=True, type=float, help="Start offset in seconds")
+    p_import.add_argument("--end", required=True, type=float, help="End offset in seconds")
+    p_import.add_argument("--clip-id", required=True, help="Validated ClipId slug")
+    p_import.add_argument("--title", required=True, help="Display title for the clip")
+    p_import.add_argument("--clips-dir", required=True, help="Target clips root directory")
+    p_import.add_argument("--kind", default="podcast", help="Clip kind (default: podcast)")
+    p_import.add_argument("--whisper-model", default=None, help="Override Whisper model path/name")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "probe":
+            result = cmd_probe(args)
+        elif args.command == "import":
+            result = cmd_import(args)
+        else:
+            raise ValidationError(f"Unknown command: {args.command}")
+    except IngestError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: unexpected failure: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
