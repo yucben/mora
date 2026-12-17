@@ -217,6 +217,7 @@ pub struct ImportManager {
     config: ImportConfig,
     jobs: Arc<Mutex<HashMap<String, ImportJobSnapshot>>>,
     next_seq: AtomicU64,
+    probe_slot: Mutex<()>,
 }
 
 impl ImportManager {
@@ -226,6 +227,7 @@ impl ImportManager {
             config,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             next_seq: AtomicU64::new(1),
+            probe_slot: Mutex::new(()),
         }
     }
 
@@ -236,6 +238,10 @@ impl ImportManager {
 
     pub fn probe_url(&self, raw_url: &str) -> Result<ProbeResult, ImportError> {
         let url = validate_youtube_url(raw_url).map_err(ImportError::BadRequest)?;
+        // A changed link can invalidate a pending UI request before yt-dlp exits.
+        let _slot = self.probe_slot.try_lock().map_err(|_| {
+            ImportError::Busy("A video lookup is in progress. Try again shortly.".into())
+        })?;
         let mut cmd = build_probe_command(&self.config, &url);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -614,7 +620,7 @@ fn desktop_command(config: &ImportConfig, executable: &Path) -> Command {
     if let Some(root) = &config.desktop_data {
         cmd.env_remove("WHISPER_MODEL_DIR")
             .env("MORA_MODEL_CACHE", root.join("models"))
-            .env("MORA_IMPORT_TEMP", root.join(".worker-temp"))
+            .env("MORA_IMPORT_TEMP", root.join(crate::scratch::DIRECTORY))
             .env("YTDLP_NO_PLUGINS", "1");
     }
     cmd
@@ -933,6 +939,16 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_probe_cannot_start_a_worker() {
+        let manager = ImportManager::new(ClipStore::new("unused"), ImportConfig::default());
+        let _pending = manager.probe_slot.lock().unwrap();
+        assert!(matches!(
+            manager.probe_url(&valid_import_req().url),
+            Err(ImportError::Busy(_))
+        ));
+    }
 
     fn valid_import_req() -> ImportClipRequest {
         ImportClipRequest {

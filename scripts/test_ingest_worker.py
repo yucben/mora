@@ -17,8 +17,10 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import types
 from unittest import mock
 import unittest
+import urllib.error
 import wave
 
 import numpy as np
@@ -44,7 +46,6 @@ class TestUrlValidation(unittest.TestCase):
     def test_accepts_valid_youtube_urls(self) -> None:
         valid_urls = [
             "https://www.youtube.com/watch?v=8_DemoVid42",
-            "https://www.youtube.com/watch?v=8_DemoVid42&t=120s&list=PL123",
             "https://youtube.com/watch?v=abcDEF123_-",
             "https://m.youtube.com/watch?v=8_DemoVid42",
             "https://music.youtube.com/watch?v=8_DemoVid42",
@@ -56,6 +57,20 @@ class TestUrlValidation(unittest.TestCase):
         for url in valid_urls:
             with self.subTest(url=url):
                 self.assertEqual(iw.validate_youtube_url(url), url)
+
+    def test_watch_url_drops_playlist_list_and_index_params(self) -> None:
+        self.assertEqual(
+            iw.validate_youtube_url(
+                "https://www.youtube.com/watch?v=8_DemoVid42&list=PL123&index=4"
+            ),
+            "https://www.youtube.com/watch?v=8_DemoVid42",
+        )
+        self.assertEqual(
+            iw.validate_youtube_url(
+                "https://music.youtube.com/watch?v=8_DemoVid42&t=120s&list=RD123&index=2"
+            ),
+            "https://music.youtube.com/watch?v=8_DemoVid42",
+        )
 
     def test_rejects_invalid_and_unsafe_urls(self) -> None:
         invalid_urls = [
@@ -810,6 +825,43 @@ class TestPinnedBaseEnModelPreparation(unittest.TestCase):
         resp.headers = {"Content-Range": content_range} if content_range else {}
         return resp
 
+    def test_stale_part_cleanup_only_removes_known_model_parts(self) -> None:
+        specs, contents = self._fake_specs()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            model_dir = cache_root / "base.en"
+            model_dir.mkdir(parents=True)
+            for spec in specs:
+                (model_dir / spec.name).write_bytes(contents[spec.name])
+
+            targeted = [
+                model_dir / f"{spec.name}.part-abcd1234" for spec in specs
+            ]
+            untouched = [
+                model_dir / "unrelated.bin.part-abcd1234",
+                model_dir / "notes.txt.part-12345678",
+                model_dir / "model.bin.part-",
+                model_dir / "model.bin.part-bad.suffix",
+                model_dir / "config.json.part-keep-dir",
+            ]
+            for path in targeted + untouched[:-1]:
+                path.write_bytes(b"stale")
+            untouched[-1].mkdir()
+
+            with mock.patch.object(iw, "BASE_EN_FILES", specs):
+                iw.ensure_base_en_model(
+                    cache_root=cache_root,
+                    opener=lambda *a, **k: (_ for _ in ()).throw(
+                        AssertionError("complete cache must not hit network")
+                    ),
+                    sleep=lambda _: None,
+                )
+
+            for path in targeted:
+                self.assertFalse(path.exists(), path.name)
+            for path in untouched:
+                self.assertTrue(path.exists(), path.name)
+
     def test_real_pinned_constants_match_fixed_source_and_hashes(self) -> None:
         self.assertEqual(
             iw.BASE_EN_REVISION,
@@ -1390,6 +1442,114 @@ class TestPackagedModelFlowAndSelfTest(unittest.TestCase):
             self.assertIn("ERROR:", err.getvalue())
 
 
+class TestMediaErrorSanitization(unittest.TestCase):
+    SENSITIVE_URL = (
+        "https://203.0.113.9/api/v1/stream/seg.ts"
+        "?expire=9999&sig=TOPSECRET&ip=198.51.100.7"
+    )
+
+    def test_hls_http_error_hides_signed_url_and_ip_keeps_status(self) -> None:
+        err = urllib.error.HTTPError(
+            self.SENSITIVE_URL, 403, "Forbidden", {}, None
+        )
+        with (
+            mock.patch.object(iw.urllib.request, "urlopen", side_effect=err),
+            mock.patch.object(iw.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._http_get_bytes(self.SENSITIVE_URL, retries=0)
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 403", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_hls_network_timeout_hides_url_keeps_type(self) -> None:
+        with (
+            mock.patch.object(
+                iw.urllib.request,
+                "urlopen",
+                side_effect=urllib.error.URLError(TimeoutError("timed out")),
+            ),
+            mock.patch.object(iw.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._http_get_bytes(self.SENSITIVE_URL, retries=0)
+        msg = str(ctx.exception)
+        self.assertIn("timeout", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_direct_download_error_hides_signed_url_keeps_http_status(self) -> None:
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def download(self, urls):
+                raise RuntimeError(
+                    f"ERROR: unable to download {self_url} (HTTP Error 403: Forbidden)"
+                )
+
+        self_url = self.SENSITIVE_URL
+        fake_module = types.SimpleNamespace(YoutubeDL=FakeYDL)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, {"yt_dlp": fake_module}):
+                with self.assertRaises(iw.MediaError) as ctx:
+                    iw._download_direct_to_wav(
+                        self_url,
+                        {"format_id": "234-20"},
+                        0.0,
+                        15.0,
+                        Path(tmp),
+                        Path(tmp) / "audio.wav",
+                    )
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 403", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_metadata_extraction_error_hides_signed_url_keeps_http_status(self) -> None:
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download=False):
+                self.url = url
+                raise RuntimeError(
+                    f"ERROR: failed {self.url} HTTP Error 429: Too Many Requests"
+                )
+
+        fake_module = types.SimpleNamespace(YoutubeDL=FakeYDL)
+        with mock.patch.dict(sys.modules, {"yt_dlp": fake_module}):
+            with self.assertRaises(iw.MediaError) as ctx:
+                iw._extract_youtube_info(self.SENSITIVE_URL)
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 429", msg)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, msg)
+
+    def test_ytdl_logger_error_sanitizes_signed_url(self) -> None:
+        err = io.StringIO()
+        logger = iw._QuietYdlLogger()
+        with contextlib.redirect_stderr(err):
+            logger.error(f"ERROR: failed {self.SENSITIVE_URL} HTTP Error 403: Forbidden")
+        text = err.getvalue()
+        self.assertIn("HTTP 403", text)
+        for leaked in ("TOPSECRET", "203.0.113.9", "198.51.100.7", "http", "expire", "sig="):
+            self.assertNotIn(leaked, text)
+
+
 class TestBundledTools(unittest.TestCase):
     def test_build_ytdl_options_use_bundled_deno_and_disable_remote_components(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1405,6 +1565,7 @@ class TestBundledTools(unittest.TestCase):
                 opts = iw.build_ytdl_base_options()
                 self.assertTrue(opts["quiet"])
                 self.assertTrue(opts["no_warnings"])
+                self.assertTrue(opts["noplaylist"])
                 self.assertEqual(opts["remote_components"], [])
                 self.assertEqual(
                     opts["js_runtimes"],
@@ -1417,6 +1578,7 @@ class TestBundledTools(unittest.TestCase):
         self.assertEqual(iw.bundle_dirs(), [])
         opts = iw.build_ytdl_base_options()
         self.assertEqual(opts["remote_components"], [])
+        self.assertTrue(opts["noplaylist"])
         self.assertNotIn("js_runtimes", opts)
 
 

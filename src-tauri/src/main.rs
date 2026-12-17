@@ -111,13 +111,7 @@ fn main() {
                 );
             }
             app.manage(lock);
-            // Only this library's worker uses this directory. A forced exit
-            // cannot run Python's finally blocks, so reclaim it on startup.
-            let scratch = data.join(".worker-temp");
-            if scratch.exists() {
-                std::fs::remove_dir_all(&scratch)?;
-            }
-            std::fs::create_dir(&scratch)?;
+            study_host::scratch::prepare(&data)?;
             app.manage(AppContext::with_import_config(
                 clips,
                 PathBuf::new(),

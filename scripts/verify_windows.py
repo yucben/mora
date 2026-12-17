@@ -12,8 +12,9 @@ import sys
 import tempfile
 import time
 
+import psutil
 from playwright.sync_api import expect, sync_playwright
-from verify_e2e import CLIP_FIXTURES, ROOT, create_fictional_clip, free_port
+from verify_e2e import CLIP_FIXTURES, ROOT, create_fictional_clip
 
 
 def close_window(pid):
@@ -29,13 +30,17 @@ def close_window(pid):
         owner = wintypes.DWORD()
         user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
         if owner.value == pid and user32.IsWindowVisible(window):
-            user32.PostMessageW(window, 0x0010, 0, 0)  # WM_CLOSE
+            title = ctypes.create_unicode_buffer(100)
+            user32.GetWindowTextW(wintypes.HWND(window), title, len(title))
+            if title.value == "Mora":
+                if not user32.PostMessageW(window, 0x0010, 0, 0):
+                    print("WM_CLOSE failed", ctypes.windll.kernel32.GetLastError())
         return True
 
     user32.EnumWindows(visit, 0)
 
 
-def connect(playwright, app, port):
+def connect(playwright, app, profile):
     deadline = time.monotonic() + 45
     local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     last_error = None
@@ -43,6 +48,10 @@ def connect(playwright, app, port):
         if app.poll() is not None:
             raise RuntimeError(f"Mora exited early with code {app.returncode}")
         try:
+            # WebView2 chooses a free loopback port and records it in the
+            # isolated user profile after the DevTools server has started.
+            active = profile / "EBWebView" / "DevToolsActivePort"
+            port = int(active.read_text().partition("\n")[0])
             with local.open(f"http://127.0.0.1:{port}/json/version", timeout=2) as response:
                 endpoint = json.load(response)["webSocketDebuggerUrl"]
         except (OSError, KeyError, ValueError) as exc:
@@ -54,23 +63,36 @@ def connect(playwright, app, port):
         page = context.pages[0] if context.pages else context.wait_for_event("page")
         print("Connected to WebView2", browser.version, page.url)
         return page
+    for child in psutil.Process(app.pid).children(recursive=True):
+        with child.oneshot():
+            try:
+                flags = [
+                    v for v in child.cmdline()
+                    if v.startswith(("--type=", "--remote-debugging-port="))
+                ]
+                print("WebView child", child.name(), flags)
+            except psutil.Error:
+                continue
     raise TimeoutError(f"WebView2 debugging endpoint unavailable: {last_error}")
 
 
 def exercise(playwright, exe, profile, restart):
-    port = free_port()
+    profile = profile.resolve()
+    (profile / "EBWebView/DevToolsActivePort").unlink(missing_ok=True)
     env = dict(
         os.environ,
         WEBVIEW2_USER_DATA_FOLDER=str(profile),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
-            f"--remote-debugging-port={port} --use-fake-device-for-media-stream "
+            "--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 "
+            "--disable-gpu --disable-backgrounding-occluded-windows "
+            "--disable-renderer-backgrounding --use-fake-device-for-media-stream "
             "--use-fake-ui-for-media-stream --mute-audio"
         ),
     )
     start = time.monotonic()
     with subprocess.Popen([exe], env=env) as app:
         try:
-            page = connect(playwright, app, port)
+            page = connect(playwright, app, profile)
             page.on("console", lambda msg: print("WebView", msg.type, msg.text[:300]))
             page.on("requestfailed", lambda req: print("Request failed", req.url, req.failure))
             errors = []
@@ -100,10 +122,33 @@ def exercise(playwright, exe, profile, restart):
                 expect(test("fluency-metrics")).to_be_visible(timeout=10000)
                 test("playback-self-btn").click()
                 page.wait_for_selector("#playback-self-btn.btn-primary", timeout=2000)
+            # Exercise the installed Rust-to-worker route without depending on
+            # a public video remaining available in CI. No probe result is needed.
+            if not restart:
+                page.evaluate("""() => {
+                    fetch('/api/import/probe', {method: 'POST',
+                      headers: {'Content-Type': 'application/json'},
+                      body: JSON.stringify({url:'https://www.youtube.com/watch?v=vl6jn-DdafM'})
+                    }).catch(() => {});
+                }""")
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    workers = [
+                        p for p in psutil.Process(app.pid).children()
+                        if p.name().lower() == "mora-worker.exe"
+                    ]
+                    if workers:
+                        break
+                    time.sleep(0.05)
+                assert workers, "Installed app did not start its worker"
             assert not errors, errors
             close_window(app.pid)
             app.wait(timeout=15)
             assert app.returncode == 0
+            if not restart:
+                _, alive = psutil.wait_procs(workers, timeout=5)
+                assert not alive, "Import worker survived window close"
+                print("Desktop worker stopped on window close")
         finally:
             if app.poll() is None:
                 close_window(app.pid)

@@ -136,7 +136,7 @@ try {
     New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
     New-Item -ItemType Directory -Path $ToolsDir -Force | Out-Null
 
-    $ffmpegExe = (& $VenvPython -c "import imageio_ffmpeg, sys; sys.stdout.write(imageio_ffmpeg.get_ffmpeg_exe())").Trim()
+    $ffmpegExe = (& $VenvPython -c "from importlib.metadata import distribution; import sys; wheel = distribution('imageio-ffmpeg'); exe, = [wheel.locate_file(f) for f in wheel.files if f.match('imageio_ffmpeg/binaries/ffmpeg-*.exe')]; sys.stdout.write(str(exe))").Trim()
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ffmpegExe) -or -not (Test-Path -LiteralPath $ffmpegExe -PathType Leaf)) {
         throw "Could not locate the bundled FFmpeg executable from imageio-ffmpeg: $ffmpegExe"
     }

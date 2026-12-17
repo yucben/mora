@@ -8,7 +8,7 @@ use crate::model::{
     compute_loop_window, BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError,
     DiffTier, GradeReport, Segment,
 };
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -106,6 +106,7 @@ impl ClipStore {
         note: &str,
         overwrite_existing_note: bool,
     ) -> Result<Vec<BlindSpot>, CoreError> {
+        let _lock = self.lock_blindspots(id)?;
         let clip = self.load_clip(id)?;
         clip.segment(segment_id)?;
 
@@ -140,6 +141,7 @@ impl ClipStore {
         segment_id: u32,
         report: &GradeReport,
     ) -> Result<Vec<BlindSpot>, CoreError> {
+        let _lock = self.lock_blindspots(id)?;
         let clip = self.load_clip(id)?;
         clip.segment(segment_id)?;
 
@@ -174,6 +176,7 @@ impl ClipStore {
 
     /// Idempotently deletes a blind spot by its ID from `{clip}/blindspots.md`.
     pub fn delete_blindspot(&self, id: &ClipId, bs_id: &str) -> Result<Vec<BlindSpot>, CoreError> {
+        let _lock = self.lock_blindspots(id)?;
         let clip = self.load_clip(id)?;
         let (mut entries, _) = self.load_blindspots(id)?;
         let before = entries.len();
@@ -318,6 +321,22 @@ impl ClipStore {
         }
 
         Ok(new_detail.to_meta(0))
+    }
+
+    fn lock_blindspots(&self, id: &ClipId) -> Result<File, CoreError> {
+        let dir = self.clip_dir(id);
+        if !dir.join("segments.json").is_file() {
+            return Err(CoreError::NotFound(format!("clip '{}'", id.as_str())));
+        }
+        let lock_path = dir.join(".blindspots.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
     }
 
     fn write_blindspots_atomic(
@@ -587,6 +606,108 @@ mod tests {
         assert_eq!(after_del.len(), 1);
         let after_del2 = store.delete_blindspot(&cid, &target_id).unwrap();
         assert_eq!(after_del2.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_blindspot_writes_reopen_without_loss() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let (dir, store) = make_temp_store("blindspots-concurrent");
+        seed_test_clip(&dir, "concurrent-clip");
+        let cid = ClipId::parse("concurrent-clip").unwrap();
+        let seed = store
+            .upsert_blindspot(
+                &cid,
+                2,
+                BlindSpotKind::Vocabulary,
+                "seed-only",
+                "seed",
+                false,
+            )
+            .unwrap();
+        let seed_id = seed[0].id.clone();
+
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers + 5));
+        let mut handles = Vec::new();
+
+        for worker in 0..workers {
+            let dir = dir.clone();
+            let cid = cid.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let store = ClipStore::new(dir);
+                barrier.wait();
+                for i in 0..10 {
+                    store
+                        .upsert_blindspot(
+                            &cid,
+                            2,
+                            BlindSpotKind::Vocabulary,
+                            &format!("manual-{worker}-{i}"),
+                            &format!("note-{worker}-{i}"),
+                            false,
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+
+        let report = grade_dictation(
+            "There's something so demoralizing about that attitude.",
+            "there's something so about attitude",
+            &[],
+        );
+        for _ in 0..4 {
+            let dir = dir.clone();
+            let cid = cid.clone();
+            let report = report.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let store = ClipStore::new(dir);
+                barrier.wait();
+                store.record_grade_blindspots(&cid, 2, &report).unwrap();
+            }));
+        }
+
+        let dir_for_delete = dir.clone();
+        let cid_for_delete = cid.clone();
+        let seed_id_for_delete = seed_id.clone();
+        let barrier_clone = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let store = ClipStore::new(dir_for_delete);
+            barrier_clone.wait();
+            store
+                .delete_blindspot(&cid_for_delete, &seed_id_for_delete)
+                .unwrap();
+        }));
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let reopened = ClipStore::new(&dir);
+        let (entries, markdown) = reopened.load_blindspots(&cid).unwrap();
+        assert_eq!(entries.len(), workers * 10 + 2);
+        assert!(entries.iter().all(|b| b.id != seed_id));
+        assert!(entries
+            .iter()
+            .any(|b| b.phrase == "demoralizing"));
+        assert!(entries.iter().any(|b| b.phrase == "that"));
+        for worker in 0..workers {
+            for i in 0..10 {
+                let phrase = format!("manual-{worker}-{i}");
+                assert_eq!(
+                    entries.iter().filter(|b| b.phrase == phrase).count(),
+                    1,
+                    "missing or duplicated {phrase}"
+                );
+            }
+        }
+        assert_eq!(parse_blindspots_markdown(&markdown), entries);
 
         let _ = fs::remove_dir_all(&dir);
     }

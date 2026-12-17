@@ -25,6 +25,8 @@ import {
 
 const SPEEDS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3];
 const TARGET_REC_SR = 16000;
+// 240 s × 16 kHz × 4 bytes = 15,360,000 bytes, below study-host's 16 MiB limit.
+const MAX_REC_SECONDS = 240;
 const AUDIO_CACHE_LIMIT = 20;
 const YT_CLIP_KINDS = ['podcast', 'interview', 'speech', 'lecture', 'news', 'dialogue'];
 const YT_MIN_WINDOW_SEC = 10;
@@ -66,6 +68,7 @@ const state = {
     kind: 'podcast',
     clipId: '',
     submitting: false,
+    autoSelect: false,
     error: null, // { key, params } | null
     job: null, // { job_id, clip_id, status, stage, progress_pct, clip, error }
     pollTimer: null,
@@ -764,7 +767,8 @@ class MicRecorder {
   // The audio engine has one context. Share module registration, never capture nodes.
   static workletModule = null;
 
-  constructor() {
+  constructor(onLimit) {
+    this.onLimit = onLimit;
     this.stream = null;
     this.sourceNode = null;
     this.captureNode = null;
@@ -795,6 +799,7 @@ class MicRecorder {
     }
 
     this.sampleRate = ctx.sampleRate || 48000;
+    this.remainingSamples = Math.floor(this.sampleRate * MAX_REC_SECONDS);
     this.sourceNode = ctx.createMediaStreamSource(this.stream);
     this.sinkGain = ctx.createGain();
     this.sinkGain.gain.value = 0;
@@ -827,9 +832,7 @@ class MicRecorder {
         if (!this.active) return;
         const node = new AudioWorkletNode(ctx, 'pcm-capture-processor');
         node.port.onmessage = (ev) => {
-          if (this.active && ev.data instanceof Float32Array) {
-            this.chunks.push(ev.data);
-          }
+          if (ev.data instanceof Float32Array) this.appendSamples(ev.data);
         };
         this.captureNode = node;
       } catch {
@@ -841,15 +844,21 @@ class MicRecorder {
     if (!this.captureNode) {
       const sp = ctx.createScriptProcessor(2048, 1, 1);
       sp.onaudioprocess = (ev) => {
-        if (!this.active) return;
-        const ch0 = ev.inputBuffer.getChannelData(0);
-        this.chunks.push(new Float32Array(ch0));
+        this.appendSamples(ev.inputBuffer.getChannelData(0).slice());
       };
       this.captureNode = sp;
     }
     this.sourceNode.connect(this.captureNode);
     this.captureNode.connect(this.sinkGain);
     this.sinkGain.connect(ctx.destination);
+  }
+
+  appendSamples(samples) {
+    if (!this.active || !this.remainingSamples || !samples.length) return;
+    const chunk = samples.length > this.remainingSamples ? samples.slice(0, this.remainingSamples) : samples;
+    this.chunks.push(chunk);
+    this.remainingSamples -= chunk.length;
+    if (this.remainingSamples === 0) this.onLimit();
   }
 
   release() {
@@ -1189,6 +1198,7 @@ async function init() {
 }
 
 async function selectClip(clipId, opts = {}) {
+  if (!opts.fromImport) state.ytImport.autoSelect = false;
   cancelRecording();
   stopChorusing();
   audio.stopAll(true);
@@ -1196,6 +1206,7 @@ async function selectClip(clipId, opts = {}) {
 
   try {
     const data = await api.getClip(clipId);
+    if (opts.fromImport && !state.ytImport.autoSelect) return;
     state.activeClipId = clipId;
     state.clip = data.clip;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
@@ -1261,6 +1272,7 @@ async function setStage(nextStage) {
     return;
   }
 
+  if (state.stage === 1) state.ytImport.autoSelect = false;
   // Leaving Stage 4 stops chorusing & active recording
   if (state.stage === 4) {
     stopChorusing();
@@ -1807,11 +1819,13 @@ async function toggleRecording() {
   }
 
   // Start recording
-  if (rec.status !== 'idle') return;
+  if (rec.status !== 'idle' || document.hidden) return;
   stopChorusing();
   audio.stopAll(false);
   rec.status = 'starting';
-  rec.mic = new MicRecorder();
+  rec.mic = new MicRecorder(() => {
+    if (state.recording === rec && rec.status === 'recording') toggleRecording();
+  });
   updateStage4RecControls();
   try {
     await rec.mic.start();
@@ -2714,6 +2728,7 @@ function toggleYoutubeImportPanel() {
     return;
   }
   state.ytImport.open = !state.ytImport.open;
+  if (!state.ytImport.open) state.ytImport.autoSelect = false;
   renderStageContent();
   if (state.ytImport.open) {
     focusYoutubeUrlInput();
@@ -2733,6 +2748,7 @@ async function openYoutubeImportPanel() {
 function closeYoutubeImportPanel() {
   if (isYtImportRunning()) return;
   state.ytImport.open = false;
+  state.ytImport.autoSelect = false;
   if (state.stage === 1) {
     renderStageContent();
   }
@@ -2891,7 +2907,6 @@ async function finalizeYoutubeImportDone(job) {
   yt.error = null;
   yt.job = null;
   yt.open = false;
-  state.stage1RevealText = false;
 
   try {
     const listData = await api.listClips();
@@ -2904,10 +2919,13 @@ async function finalizeYoutubeImportDone(job) {
   const targetClipId = job?.clip?.id || job?.clip_id || yt.clipId;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
 
-  if (targetClipId) {
-    await selectClip(targetClipId, { autoStage: 1 });
-  } else {
-    renderAll();
+  if (state.stage === 1) {
+    if (targetClipId && yt.autoSelect) {
+      state.stage1RevealText = false;
+      await selectClip(targetClipId, { fromImport: true });
+    } else {
+      renderStageContent();
+    }
   }
   setStatus(t('status.ytImportDone', { title: targetTitle }), 'ok', 4200);
 }
@@ -2999,6 +3017,7 @@ async function handleYoutubeImportSubmit(url) {
 
   stopYoutubeImportPoll();
   yt.submitting = true;
+  yt.autoSelect = true;
   yt.error = null;
   yt.job = null;
   yt.pollErrorCount = 0;
@@ -4712,7 +4731,10 @@ function bindShellEvents() {
   window.addEventListener('blur', () => releasePeek());
   window.addEventListener('pagehide', cancelRecording);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) releasePeek();
+    if (!document.hidden) return;
+    releasePeek();
+    const { status } = state.recording;
+    if (status === 'starting' || status === 'recording') cancelRecording();
   });
 }
 

@@ -266,7 +266,11 @@ class _QuietYdlLogger:
 
     def error(self, msg: str) -> None:
         if msg:
-            print(msg, file=sys.stderr, flush=True)
+            print(
+                f"yt-dlp error: {_media_error_detail(str(msg))}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def emit_progress(stage: str, progress_pct: int) -> None:
@@ -310,7 +314,15 @@ def validate_youtube_url(url: str) -> str:
         vid = (qs.get("v") or [""])[0]
         if not YOUTUBE_ID_RE.match(vid):
             raise ValidationError("YouTube watch URL is missing a valid 'v' parameter")
-        return url
+        # Drop playlist/radio params such as list/index so yt-dlp handles this
+        # strictly as a single video even if noplaylist is ever overridden.
+        return urllib.parse.urlunsplit((
+            parsed.scheme.lower(),
+            parsed.netloc,
+            parsed.path,
+            urllib.parse.urlencode({"v": vid}),
+            "",
+        ))
 
     if first in ("shorts", "live", "embed", "v"):
         if len(path_parts) < 2 or not YOUTUBE_ID_RE.match(path_parts[1]):
@@ -610,6 +622,66 @@ def pick_hls_segments(
     return picked, trim_offset
 
 
+_HTTP_ERROR_STATUS_RE = re.compile(
+    r"\b(?:HTTP(?:\s+Error|\s+error)?\s+|status(?:\s+code)?\s*[:=]?\s*)([1-5]\d\d)\b",
+    re.IGNORECASE,
+)
+
+
+def _http_status_from_text(text: str) -> int | None:
+    match = _HTTP_ERROR_STATUS_RE.search(text)
+    if not match:
+        return None
+    code = int(match.group(1))
+    return code if 100 <= code <= 599 else None
+
+
+def _find_http_status(error: BaseException) -> int | None:
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        code = getattr(cur, "code", None)
+        if isinstance(code, int) and 100 <= code <= 599:
+            return code
+        found = _http_status_from_text(str(cur))
+        if found is not None:
+            return found
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
+def _media_error_detail(error: BaseException | str | None) -> str:
+    """Return only an actionable error type and HTTP status, never URLs or hosts."""
+    if error is None:
+        return "unknown error"
+    if isinstance(error, str):
+        status = _http_status_from_text(error)
+        if status is not None:
+            return f"HTTP {status}"
+        lowered = error.lower()
+        if "timed out" in lowered or "timeout" in lowered:
+            return "timeout"
+        return "download error"
+
+    status = _find_http_status(error)
+    if status is not None:
+        return f"HTTP {status}"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, urllib.error.URLError):
+        reason = error.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower() or "timeout" in str(reason).lower():
+            return "timeout"
+        return "network error"
+    lowered = str(error).lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        return "timeout"
+    if isinstance(error, (ConnectionError, OSError, http.client.HTTPException)):
+        return "network error"
+    return "download error"
+
+
 def _http_get_bytes(
     url: str,
     headers: dict[str, str] | None = None,
@@ -635,7 +707,8 @@ def _http_get_bytes(
                 break
         time.sleep(0.5 * (2 ** attempt))
 
-    raise MediaError(f"Failed to fetch {url}: {last_err}") from last_err
+    detail = _media_error_detail(last_err)
+    raise MediaError(f"Failed to fetch media: {detail}") from None
 
 
 def is_packaged_app() -> bool:
@@ -678,6 +751,7 @@ def build_ytdl_base_options() -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "noplaylist": True,
         "remote_components": [],
         "logger": _QuietYdlLogger(),
     }
@@ -859,8 +933,11 @@ def _download_direct_to_wav(
         "format": fmt_id,
         "outtmpl": out_tmpl,
     })
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        raise MediaError(f"Media download failed: {_media_error_detail(exc)}") from None
 
     downloaded = [
         p for p in sorted(tmp_dir.iterdir())
@@ -914,6 +991,22 @@ def _model_file_is_valid(path: Path, spec: ModelFileSpec) -> bool:
 
 def is_model_cache_complete(model_dir: Path) -> bool:
     return all(_model_file_is_valid(model_dir / spec.name, spec) for spec in BASE_EN_FILES)
+
+
+def _cleanup_stale_model_parts(model_dir: Path) -> None:
+    """Remove only leftover temp parts for pinned model files with a random suffix."""
+    for spec in BASE_EN_FILES:
+        prefix = f"{spec.name}.part-"
+        for path in model_dir.glob(f"{prefix}*"):
+            suffix = path.name[len(prefix):]
+            if not re.fullmatch(r"[a-z0-9_]{8}", suffix):
+                continue
+            if not path.is_file():
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
 
 def _model_progress_pct(done_bytes: int, total_bytes: int) -> int:
@@ -980,11 +1073,14 @@ def _download_model_file(
                 if isinstance(exc, (PermissionError, FileNotFoundError)) or getattr(exc, "errno", None) in (errno.ENOSPC, errno.EROFS):
                     raise MediaError(f"Cannot write {spec.name} to the model cache: {exc}") from exc
                 if isinstance(exc, urllib.error.HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
-                    raise MediaError(f"Failed to download {spec.name}: {exc}") from exc
+                    raise MediaError(
+                        f"Failed to download {spec.name}: HTTP {exc.code}"
+                    ) from None
                 if attempt >= retries:
                     raise MediaError(
-                        f"Failed to download {spec.name} after {attempt + 1} attempts: {exc}"
-                    ) from exc
+                        f"Failed to download {spec.name} after {attempt + 1} attempts: "
+                        f"{_media_error_detail(exc)}"
+                    ) from None
                 sleep(retry_delay * (2 ** attempt))
         if _sha256_file(part).lower() != spec.sha256.lower():
             raise MediaError(f"Model file {spec.name} sha256 mismatch")
@@ -1024,11 +1120,7 @@ def ensure_base_en_model(
     )
     model_dir = _base_en_model_dir(root)
     model_dir.mkdir(parents=True, exist_ok=True)
-    for stale_part in model_dir.glob("*.part-*"):
-        try:
-            stale_part.unlink()
-        except OSError:
-            pass
+    _cleanup_stale_model_parts(model_dir)
 
     total_bytes = sum(spec.size for spec in BASE_EN_FILES)
     last_pct = 35
@@ -1578,7 +1670,9 @@ def _extract_youtube_info(url: str) -> dict[str, Any]:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
-        raise MediaError(f"yt-dlp metadata extraction failed: {exc}") from exc
+        raise MediaError(
+            f"yt-dlp metadata extraction failed: {_media_error_detail(exc)}"
+        ) from None
     if not isinstance(info, dict):
         raise MediaError("yt-dlp returned empty metadata")
     return info

@@ -624,6 +624,76 @@ def verify_microphone(page, base_url: str) -> None:
     assert track_states() == ["ended"] * 8
     expect(record).to_be_enabled()
 
+    # Complete an import only after another clip is being recorded.
+    page.keyboard.press("Control+1")
+    page.get_by_test_id("toggle-import-btn").click()
+    metadata = {"video_id": "fictclip003", "title": "Background clip", "duration_sec": 90}
+    page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
+    pending = []
+    page.route("**/api/import/clip", pending.append, times=1)
+    page.get_by_test_id("yt-url-input").fill("https://www.youtube.com/watch?v=fictclip003")
+    page.get_by_test_id("yt-probe-btn").click()
+    with page.expect_request("**/api/import/clip"):
+        page.get_by_test_id("yt-import-submit-btn").click()
+    page.keyboard.press("Control+4")
+    record.click()
+    page.evaluate("testMic.grant(10)")
+    expect(record).to_contain_text("停止录音")
+    clip = {"id": "background", "title": metadata["title"]}
+    page.route("**/api/clips", lambda route: route.fulfill(json={"clips": [*CLIP_FIXTURES, clip]}), times=1)
+    pending[0].fulfill(json={"status": "done", "clip": clip})
+    expect(status).to_contain_text("已导入本地片段")
+    expect(status).to_contain_text(clip["title"])
+    assert track_states()[-1] == "live", "Import interrupted recording"
+    expect(record).to_contain_text("停止录音")
+    expect(page.locator("#topbar-clip-title")).to_have_text(CLIP_FIXTURES[1]["title"])
+    expect(page.get_by_test_id("segment-counter")).to_have_text("02/02")
+    page.screenshot(path=SHOT_DIR / "17-zh-background-import-1280.png", animations="disabled")
+
+    def hide_page():
+        page.evaluate("""() => {
+            Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+            document.dispatchEvent(new Event('visibilitychange'));
+            delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+
+    hide_page()
+    assert track_states()[-1] == "ended", "Recording continued in background"
+    expect(record).to_contain_text("录音检测")
+    record.click()
+    hide_page()
+    page.evaluate("testMic.grant(11)")
+    assert track_states()[-1] == "ended", "Late permission restarted hidden recording"
+    page.keyboard.press("Control+1")
+    expect(page.get_by_test_id("clip-item-background")).to_contain_text("Background clip")
+    page.keyboard.press("Control+4")
+
+    # Send four minutes of virtual samples in one task, crossing the cap mid-block.
+    page.evaluate("""() => {
+        window.AudioWorkletNode = class extends AudioWorkletNode {
+            constructor(...args) {
+                super(...args);
+                testMic.capture = this;
+            }
+        };
+    }""")
+    record.click()
+    page.evaluate("testMic.grant(12)")
+    expect(record).to_contain_text("停止录音")
+    with page.expect_response("**/fluency", timeout=30000) as analysis:
+        page.evaluate("""() => {
+            const node = testMic.capture;
+            const block = new Float32Array(node.context.sampleRate * 7);
+            for (let i = 0; i < 35; i++) node.port.onmessage?.({data: block});
+        }""")
+        assert track_states()[-1] == "ended", "Sample cap did not release the microphone"
+    assert analysis.value.ok
+    assert analysis.value.request.headers["x-sample-rate"] == str(SAMPLE_RATE)
+    assert analysis.value.request.sizes()["requestBodySize"] == 240 * SAMPLE_RATE * 4 < 16 * 1024**2
+    expect(record).to_be_enabled()
+    expect(page.locator("#playback-self-btn")).to_be_enabled()
+
 
 def main() -> None:
     if not HOST_BIN.exists():
