@@ -33,6 +33,7 @@ const YT_MIN_WINDOW_SEC = 10;
 const YT_MAX_WINDOW_SEC = 360;
 const YT_DEFAULT_CHAPTER_CAP_SEC = 180;
 const YT_POLL_INTERVAL_MS = 750;
+const MIC_STORAGE_KEY = 'mora.micInput';
 
 // ============================================================================
 // Domain State (Single Source of Truth)
@@ -102,6 +103,12 @@ const state = {
     gapStartTs: 0,
     gapTotalMs: 0,
     timerId: null,
+  },
+  micInput: {
+    devices: [],
+    selected: '',
+    missing: false,
+    issue: '',
   },
   recording: {
     status: 'idle', // 'idle' | 'starting' | 'recording' | 'analyzing'
@@ -767,8 +774,11 @@ class MicRecorder {
   // The audio engine has one context. Share module registration, never capture nodes.
   static workletModule = null;
 
-  constructor(onLimit) {
+  constructor(onLimit, onEnded) {
     this.onLimit = onLimit;
+    this.onEnded = onEnded;
+    this.level = 0;
+    this.nextLevelUpdate = 0;
     this.stream = null;
     this.sourceNode = null;
     this.captureNode = null;
@@ -778,20 +788,31 @@ class MicRecorder {
     this.active = false;
   }
 
-  async start() {
+  async start(deviceId) {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       throw new Error(t('status.micApiUnavailable'));
     }
     this.active = true;
+    const audioConstraints = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    };
+    if (deviceId) audioConstraints.deviceId = { exact: deviceId };
     this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
+      audio: audioConstraints,
     });
     // Permission can settle after release(), even after returning to the same sentence.
     if (!this.active) return this.release();
+
+    const [track] = this.stream.getAudioTracks();
+    const actual = track.getSettings().deviceId;
+    if (deviceId && deviceId !== actual) {
+      return this.onEnded();
+    }
+    this.track = track;
+    track.addEventListener('ended', this.onEnded);
+    if (track.readyState === 'ended') return this.onEnded();
     const ctx = audio.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume();
@@ -857,12 +878,21 @@ class MicRecorder {
     if (!this.active || !this.remainingSamples || !samples.length) return;
     const chunk = samples.length > this.remainingSamples ? samples.slice(0, this.remainingSamples) : samples;
     this.chunks.push(chunk);
+    const now = performance.now();
+    const decay = Math.exp(-chunk.length / (0.13 * this.sampleRate));
+    this.level = Math.max(this.level * decay, Math.min(1, Math.sqrt(inputRms(chunk))));
+    if (now >= this.nextLevelUpdate) {
+      this.nextLevelUpdate = now + 50;
+      updateMicInput();
+    }
     this.remainingSamples -= chunk.length;
     if (this.remainingSamples === 0) this.onLimit();
   }
 
   release() {
     this.active = false;
+    this.track?.removeEventListener('ended', this.onEnded);
+    this.track = null;
     try {
       if (this.sourceNode) this.sourceNode.disconnect();
     } catch {
@@ -906,6 +936,99 @@ class MicRecorder {
     const merged = concatFloat32(chunks);
     return resampleTo16k(merged, this.sampleRate);
   }
+}
+
+function inputRms(samples) {
+  let sum = 0;
+  let sumSq = 0;
+  for (const sample of samples) {
+    sum += sample;
+    sumSq += sample * sample;
+  }
+  const mean = sum / samples.length;
+  return Math.sqrt(Math.max(0, sumSq / samples.length - mean * mean));
+}
+
+function isPcmSilent(samples) {
+  const frame = TARGET_REC_SR * 0.005;
+  const minRms = 1e-4 / 0.16; // Same floor as internal_pauses in study-core.
+  let consecutive = 0;
+  let activeFrames = 0;
+  for (let start = 0; start + frame <= samples.length; start += frame) {
+    if (inputRms(samples.subarray(start, start + frame)) < minRms) {
+      consecutive = 0;
+      continue;
+    }
+    consecutive++;
+    if (consecutive < 3) continue;
+    activeFrames += consecutive === 3 ? 3 : 1;
+    if (activeFrames >= 8) return false;
+  }
+  return true;
+}
+
+let micRefresh;
+
+function micInputState() {
+  const { mic } = state.recording;
+  return { ...state.micInput, activeLabel: mic?.track?.label || '', level: mic?.level || 0 };
+}
+
+function selectMicInput(id) {
+  const input = state.micInput;
+  if (input.selected === id) return;
+  if (['starting', 'recording'].includes(state.recording.status)) cancelRecording();
+  input.selected = id;
+  input.missing = false;
+  input.issue = '';
+  try {
+    if (id) localStorage.setItem(MIC_STORAGE_KEY, id);
+    else localStorage.removeItem(MIC_STORAGE_KEY);
+  } catch {
+    // localStorage can throw SecurityError when persistence is disabled.
+  }
+  updateMicInput();
+}
+
+function refreshMicInputs() {
+  if (state.stage !== 4 || !navigator.mediaDevices?.enumerateDevices) return;
+  const pending = navigator.mediaDevices.enumerateDevices().then(
+    (devices) => {
+      if (pending !== micRefresh) return micRefresh;
+      if (state.stage === 4) applyMicInputs(devices);
+    },
+    () => pending !== micRefresh ? micRefresh : undefined
+  );
+  micRefresh = pending;
+  return pending;
+}
+
+function applyMicInputs(devices) {
+  const input = state.micInput;
+  const audioInputs = devices.filter((device) => device.kind === 'audioinput');
+  input.devices = audioInputs
+    .filter(({ deviceId, label }) => deviceId && label && deviceId !== 'default' && deviceId !== 'communications')
+    .map(({ deviceId, label }) => ({ id: deviceId, label }));
+  // Before permission, browsers can return a single anonymous input.
+  const wasMissing = input.missing;
+  const identified = !audioInputs.length || audioInputs.some(({ label }) => label);
+  input.missing = Boolean(input.selected && identified && !input.devices.some(({ id }) => id === input.selected));
+  if (input.missing || wasMissing) input.issue = '';
+  else if (identified && input.issue === 'offline') input.issue = 'ended';
+  if (state.recording.mic && (input.missing || !audioInputs.length)) {
+    if (!input.selected) input.issue = 'ended';
+    cancelRecording();
+  }
+  updateMicInput();
+}
+
+function initMicInput() {
+  try {
+    state.micInput.selected = localStorage.getItem(MIC_STORAGE_KEY) || '';
+  } catch {
+    state.micInput.selected = '';
+  }
+  navigator.mediaDevices?.addEventListener('devicechange', refreshMicInputs);
 }
 
 function concatFloat32(chunks) {
@@ -1177,6 +1300,7 @@ async function init() {
   setLocale(getLocale());
   applyStaticI18n();
   bindShellEvents();
+  initMicInput();
   bindGlobalKeyboard();
   requestAnimationFrame(renderFrameLoop);
 
@@ -1250,6 +1374,7 @@ function cancelRecording() {
 }
 
 function resetRecordingForSegment() {
+  state.micInput.issue = '';
   cancelRecording();
   audio.stopSelf();
   state.recording = {
@@ -1279,6 +1404,7 @@ async function setStage(nextStage) {
     stopChorusing();
     cancelRecording();
     audio.stopSelf();
+    state.micInput.issue = '';
   }
 
   // Always enforce clean Spoiler Guard reset on stage transition
@@ -1289,6 +1415,7 @@ async function setStage(nextStage) {
 
   state.stage = s;
   renderAll();
+  if (s === 4) void refreshMicInputs();
   await loadStageResources();
 
   if (s === 2) {
@@ -1774,10 +1901,18 @@ async function toggleRecording() {
     const pcm16k = rec.mic.stop();
     rec.mic = null;
     setStatus('');
-    if (!pcm16k || pcm16k.length < 800) {
+    if (!pcm16k || pcm16k.length < TARGET_REC_SR * 0.08) {
       state.recording.status = 'idle';
       updateStage4RecControls();
       setStatus(t('status.recTooShort'), 'info', 2600);
+      return;
+    }
+
+    if (isPcmSilent(pcm16k)) {
+      resetRecordingForSegment();
+      state.micInput.issue = 'silent';
+      updateStage4RecControls();
+      renderStage4Fluency();
       return;
     }
 
@@ -1821,22 +1956,46 @@ async function toggleRecording() {
 
   // Start recording
   if (rec.status !== 'idle' || document.hidden) return;
+  const input = state.micInput;
+  if (input.missing) {
+    rec.status = 'starting';
+    updateStage4RecControls();
+    await refreshMicInputs();
+    if (state.recording !== rec) return;
+    if (input.missing || state.stage !== 4 || document.hidden) {
+      cancelRecording();
+      return;
+    }
+  }
+  input.issue = '';
   stopChorusing();
   audio.stopAll(false);
   rec.status = 'starting';
   rec.mic = new MicRecorder(() => {
     if (state.recording === rec && rec.status === 'recording') toggleRecording();
+  }, () => {
+    if (state.recording !== rec) return;
+    input.issue = 'ended';
+    cancelRecording();
+    void refreshMicInputs();
   });
   updateStage4RecControls();
   try {
-    await rec.mic.start();
+    await rec.mic.start(input.selected);
     if (state.recording !== rec) return;
     rec.status = 'recording';
+    void refreshMicInputs();
     updateStage4RecControls();
     setStatus(t('status.recordingLive'), 'info', 0);
   } catch (err) {
     if (state.recording !== rec) return;
     cancelRecording();
+    if (input.selected && ['NotFoundError', 'OverconstrainedError'].includes(err.name)) {
+      input.issue = 'offline';
+      updateMicInput();
+      void refreshMicInputs();
+      return;
+    }
     setStatus(
       t('status.micUnavailable', { error: err.message || t('status.micPermissionDenied') }),
       'error',
@@ -4076,7 +4235,27 @@ function renderStage4() {
           text: t('stage4.playNative'),
         }),
       ]),
-      el('span', { className: 'mono muted-note', id: 'capture-spec-note', text: t('stage4.captureSpec') }),
+      el('div', { className: 'mic-controls' }, [
+        el('label', { for: 'mic-input', id: 'mic-label' }),
+        el('select', {
+          id: 'mic-input',
+          className: 'field-select',
+          dataset: { testid: 'mic-input' },
+          'aria-describedby': 'mic-feedback',
+          onChange: (e) => selectMicInput(e.target.value),
+        }),
+        el('div', {
+          id: 'mic-level',
+          dataset: { testid: 'mic-level' },
+          role: 'meter',
+          'aria-valuemin': '0',
+          'aria-valuemax': '100',
+        }),
+      ]),
+      el('div', { id: 'mic-feedback', className: 'muted-note', role: 'status' }, [
+        el('span', { id: 'mic-info' }),
+        el('span', { id: 'mic-issue', dataset: { testid: 'mic-issue' } }),
+      ]),
     ]),
     el('div', { className: 'envelope-grid' }, [
       el('div', { className: 'envelope-row' }, [
@@ -4120,8 +4299,6 @@ function refreshStage4I18nInPlace() {
   if (gapRatio) gapRatio.textContent = t('stage4.chorusingGapRatio');
   const playNative = document.getElementById('play-native-btn');
   if (playNative) playNative.textContent = t('stage4.playNative');
-  const specNote = document.getElementById('capture-spec-note');
-  if (specNote) specNote.textContent = t('stage4.captureSpec');
   const envNative = document.getElementById('env-label-native');
   if (envNative) envNative.textContent = t('stage4.envNative');
   const envYours = document.getElementById('env-label-yours');
@@ -4218,7 +4395,53 @@ function updateChorusingUi() {
   updateShellHeaderAndTelemetry();
 }
 
+function updateMicInput() {
+  const input = document.getElementById('mic-input');
+  if (!input) return;
+
+  const { devices, selected, missing, activeLabel, level, issue } = micInputState();
+  const meter = document.getElementById('mic-level');
+  const percent = String(Math.round(level * 100));
+  if (meter.getAttribute('aria-valuenow') !== percent) {
+    meter.setAttribute('aria-valuenow', percent);
+    meter.style.setProperty('--level', percent + '%');
+  }
+
+  const choices = [{ id: '', label: t('stage4.micDefault') }, ...devices];
+  if (selected && !devices.some((device) => device.id === selected)) {
+    choices.push({ id: selected, label: t(missing ? 'stage4.micOffline' : 'stage4.micSaved') });
+  }
+  const options = input.options;
+  if (
+    options.length !== choices.length ||
+    choices.some(({ id, label }, i) => options[i].value !== id || options[i].textContent !== label)
+  ) {
+    input.replaceChildren(...choices.map(({ id, label }) => new Option(label, id)));
+  }
+  if (input.value !== selected) input.value = selected;
+  const title = input.selectedOptions[0].textContent;
+  if (input.title !== title) input.title = title;
+
+  const problem = issue || (missing ? 'offline' : '');
+  let info = '';
+  if (activeLabel) info = t('stage4.micActive', { device: activeLabel });
+  else if (!problem && !devices.length) info = t('stage4.micPermission');
+  const infoEl = document.getElementById('mic-info');
+  const issueEl = document.getElementById('mic-issue');
+  const message = problem ? t(`stage4.micIssue.${problem}`) : '';
+  if (infoEl.textContent !== info) infoEl.textContent = info;
+  if (issueEl.textContent !== message) issueEl.textContent = message;
+}
+
 function updateStage4RecControls() {
+  const micLabel = document.getElementById('mic-label');
+  const meter = document.getElementById('mic-level');
+  if (micLabel) micLabel.textContent = t('stage4.micLabel');
+  if (meter) {
+    meter.title = t('stage4.micLevel');
+    meter.setAttribute('aria-label', meter.title);
+  }
+  updateMicInput();
   const recBtn = document.getElementById('record-btn');
   const playSelfBtn = document.getElementById('playback-self-btn');
   const rec = state.recording;
@@ -4736,7 +4959,10 @@ function bindShellEvents() {
   window.addEventListener('blur', () => releasePeek());
   window.addEventListener('pagehide', cancelRecording);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) return;
+    if (!document.hidden) {
+      void refreshMicInputs();
+      return;
+    }
     releasePeek();
     const { status } = state.recording;
     if (status === 'starting' || status === 'recording') cancelRecording();
@@ -4766,8 +4992,7 @@ function bindGlobalKeyboard() {
       return;
     }
 
-    // Let the native size menu handle Tab and Alt+Arrow without replaying or peeking.
-    if (e.target === dom.readingSize) {
+    if (e.target === dom.readingSize || e.target.id === 'mic-input') {
       if (e.key === 'Tab' || (e.altKey && ['Alt', 'ArrowDown', 'ArrowUp'].includes(e.key))) return;
     }
 
