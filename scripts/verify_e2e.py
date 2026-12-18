@@ -733,7 +733,6 @@ def verify_microphone(page, base_url: str) -> None:
     expect(page.get_by_test_id("clip-item-background")).to_contain_text("Background clip")
     page.keyboard.press("Control+4")
 
-    # Send four minutes of virtual samples in one task, crossing the cap mid-block.
     page.evaluate("""() => {
         window.AudioWorkletNode = class extends AudioWorkletNode {
             constructor(...args) {
@@ -744,6 +743,21 @@ def verify_microphone(page, base_url: str) -> None:
     }""")
     record.click()
     page.evaluate("testMic.grant(12)")
+    expect(record).to_contain_text("停止录音")
+    page.evaluate("""() => {
+        const node = testMic.capture;
+        const clicks = new Float32Array(node.context.sampleRate);
+        for (const fraction of [0.1, 0.3, 0.7]) {
+            const offset = Math.round(clicks.length * fraction);
+            clicks.fill(0.1, offset, offset + 10);
+        }
+        node.port.onmessage({data: clicks});
+    }""")
+    record.click()
+    expect(page.get_by_test_id("mic-issue")).to_be_visible()
+    expect(page.get_by_test_id("fluency-metrics")).to_have_count(0)
+    record.click()
+    page.evaluate("testMic.grant(13)")
     expect(record).to_contain_text("停止录音")
     with page.expect_response("**/fluency", timeout=30000) as analysis:
         page.evaluate("""() => {
@@ -771,12 +785,18 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
     calls = []
     page.on("request", lambda req: calls.append(req) if req.url.endswith("/fluency") else None)
     page.add_init_script("""(() => {
-        const mic = window.__mic = { attached: true, mismatch: false, opens: [], tracks: [], ctx: null };
-        navigator.mediaDevices.enumerateDevices = async () => !sessionStorage.grant
-            ? [{ kind: 'audioinput', deviceId: '', label: '' }]
-            : [{ kind: 'audioinput', deviceId: 'default', label: 'Default - Virtual Cable' },
-               { kind: 'audioinput', deviceId: 'cable', label: 'Virtual Cable' },
-               ...(mic.attached ? [{ kind: 'audioinput', deviceId: 'physical', label: 'Studio USB Microphone' }] : [])];
+        const mic = window.__mic = {
+            attached: true, mismatch: false, none: false, emptyId: false,
+            opens: [], tracks: [], ctx: null,
+        };
+        navigator.mediaDevices.enumerateDevices = async () => {
+            if (mic.none) return [];
+            return !sessionStorage.grant
+                ? [{ kind: 'audioinput', deviceId: '', label: '' }]
+                : [{ kind: 'audioinput', deviceId: 'default', label: 'Default - Virtual Cable' },
+                   { kind: 'audioinput', deviceId: 'cable', label: 'Virtual Cable' },
+                   ...(mic.attached ? [{ kind: 'audioinput', deviceId: 'physical', label: 'Studio USB Microphone' }] : [])];
+        };
         navigator.mediaDevices.getUserMedia = async ({ audio }) => {
             const id = audio?.deviceId?.exact ?? 'cable';
             mic.opens.push(id);
@@ -786,7 +806,7 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
             const tone = audioCtx.createOscillator(), dest = audioCtx.createMediaStreamDestination();
             if (id === 'physical') tone.connect(dest);
             tone.start();
-            const actual = mic.mismatch ? 'cable' : id;
+            const actual = mic.emptyId ? '' : mic.mismatch ? 'cable' : id;
             const track = dest.stream.getAudioTracks()[0];
             track.getSettings = () => ({ deviceId: actual });
             Object.defineProperty(track, 'label', { value: actual === 'physical' ? 'Studio USB Microphone' : 'Virtual Cable' });
@@ -881,6 +901,43 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         expect(issue).to_be_visible()
         assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "ended"
         assert len(calls) == 1
+
+        btn.click()
+        page.wait_for_selector("#record-btn.btn-danger-active")
+        assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "live"
+        page.evaluate("""() => {
+            window.__mic.none = true;
+            window.__mic.attached = false;
+            navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+        }""")
+        expect(issue).to_be_visible()
+        expect(issue).to_contain_text("离线")
+        expect(btn).to_be_enabled()
+        assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "ended"
+        assert len(calls) == 1
+        expect(metrics).to_have_count(0)
+
+        page.evaluate("""() => {
+            window.__mic.none = false;
+            window.__mic.attached = true;
+        }""")
+        page.keyboard.press("Alt+r")
+        page.wait_for_selector("#record-btn.btn-danger-active")
+        assert page.evaluate("window.__mic.opens.at(-1)") == "physical"
+        assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "live"
+        sel.select_option("cable")
+        assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "ended"
+        sel.select_option("physical")
+        assert len(calls) == 1
+
+        page.evaluate("window.__mic.emptyId = true")
+        btn.click()
+        expect(issue).to_be_visible()
+        expect(btn).to_be_enabled()
+        assert page.evaluate("window.__mic.opens.at(-1)") == "physical"
+        assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "ended"
+        assert len(calls) == 1
+        expect(metrics).to_have_count(0)
     finally:
         ctx.close()
 

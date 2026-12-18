@@ -807,8 +807,8 @@ class MicRecorder {
 
     const [track] = this.stream.getAudioTracks();
     const actual = track.getSettings().deviceId;
-    if (deviceId && actual && deviceId !== actual) {
-      throw new DOMException('Unexpected microphone', 'OverconstrainedError');
+    if (deviceId && deviceId !== actual) {
+      return this.onEnded();
     }
     this.track = track;
     track.addEventListener('ended', this.onEnded);
@@ -952,10 +952,16 @@ function inputRms(samples) {
 function isPcmSilent(samples) {
   const frame = TARGET_REC_SR * 0.02;
   const minRms = 1e-4 / 0.16; // Same floor as internal_pauses in study-core.
-  let active = 0;
+  let activeFrames = 0;
+  let signalSamples = 0;
   for (let start = 0; start + frame <= samples.length; start += frame) {
-    if (inputRms(samples.subarray(start, start + frame)) >= minRms) active++;
-    if (active >= 3) return false;
+    const block = samples.subarray(start, start + frame);
+    if (inputRms(block) < minRms) continue;
+    activeFrames++;
+    for (const value of block) {
+      if (Math.abs(value) >= minRms) signalSamples++;
+    }
+    if (activeFrames >= 3 && signalSamples >= frame) return false;
   }
   return true;
 }
@@ -970,7 +976,7 @@ function micInputState() {
 function selectMicInput(id) {
   const input = state.micInput;
   if (input.selected === id) return;
-  if (state.recording.mic) cancelRecording();
+  if (['starting', 'recording'].includes(state.recording.status)) cancelRecording();
   input.selected = id;
   input.missing = false;
   input.issue = '';
@@ -999,9 +1005,14 @@ async function refreshMicInputs() {
     .filter(({ deviceId, label }) => deviceId && label && deviceId !== 'default' && deviceId !== 'communications')
     .map(({ deviceId, label }) => ({ id: deviceId, label }));
   // Before permission, browsers can return a single anonymous input.
-  const identified = audioInputs.some(({ label }) => label);
+  const wasMissing = input.missing;
+  const identified = !audioInputs.length || audioInputs.some(({ label }) => label);
   input.missing = Boolean(input.selected && identified && !input.devices.some(({ id }) => id === input.selected));
-  if (input.missing && state.recording.mic) cancelRecording();
+  if (input.missing || wasMissing) input.issue = '';
+  if (state.recording.mic && (input.missing || !audioInputs.length)) {
+    if (!input.selected) input.issue = 'ended';
+    cancelRecording();
+  }
   updateMicInput();
 }
 
@@ -1884,7 +1895,7 @@ async function toggleRecording() {
     const pcm16k = rec.mic.stop();
     rec.mic = null;
     setStatus('');
-    if (!pcm16k || pcm16k.length < 800) {
+    if (!pcm16k || pcm16k.length < TARGET_REC_SR * 0.08) {
       state.recording.status = 'idle';
       updateStage4RecControls();
       setStatus(t('status.recTooShort'), 'info', 2600);
@@ -1941,8 +1952,14 @@ async function toggleRecording() {
   if (rec.status !== 'idle' || document.hidden) return;
   const input = state.micInput;
   if (input.missing) {
-    void refreshMicInputs();
-    return;
+    rec.status = 'starting';
+    updateStage4RecControls();
+    await refreshMicInputs();
+    if (state.recording !== rec) return;
+    if (input.missing || state.stage !== 4 || document.hidden) {
+      cancelRecording();
+      return;
+    }
   }
   input.issue = '';
   stopChorusing();
@@ -1968,8 +1985,9 @@ async function toggleRecording() {
     if (state.recording !== rec) return;
     cancelRecording();
     if (input.selected && ['NotFoundError', 'OverconstrainedError'].includes(err.name)) {
-      input.issue = 'offline';
+      input.issue = 'ended';
       updateMicInput();
+      void refreshMicInputs();
       return;
     }
     setStatus(
