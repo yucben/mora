@@ -950,23 +950,18 @@ function inputRms(samples) {
 }
 
 function isPcmSilent(samples) {
-  const frame = TARGET_REC_SR * 0.02;
+  const frame = TARGET_REC_SR * 0.005;
   const minRms = 1e-4 / 0.16; // Same floor as internal_pauses in study-core.
-  let activeFrames = 0;
-  let signalSamples = 0;
+  let activeSamples = 0;
   for (let start = 0; start + frame <= samples.length; start += frame) {
-    const block = samples.subarray(start, start + frame);
-    if (inputRms(block) < minRms) continue;
-    activeFrames++;
-    for (const value of block) {
-      if (Math.abs(value) >= minRms) signalSamples++;
-    }
-    if (activeFrames >= 3 && signalSamples >= frame) return false;
+    if (inputRms(samples.subarray(start, start + frame)) < minRms) continue;
+    activeSamples += frame;
+    if (activeSamples >= TARGET_REC_SR * 0.04) return false;
   }
   return true;
 }
 
-let micRefreshSeq = 0;
+let micRefresh;
 
 function micInputState() {
   const { mic } = state.recording;
@@ -989,16 +984,20 @@ function selectMicInput(id) {
   updateMicInput();
 }
 
-async function refreshMicInputs() {
+function refreshMicInputs() {
   if (state.stage !== 4 || !navigator.mediaDevices?.enumerateDevices) return;
-  const seq = ++micRefreshSeq;
-  let devices;
-  try {
-    devices = await navigator.mediaDevices.enumerateDevices();
-  } catch {
-    return;
-  }
-  if (seq !== micRefreshSeq || state.stage !== 4) return;
+  const pending = navigator.mediaDevices.enumerateDevices().then(
+    (devices) => {
+      if (pending !== micRefresh) return micRefresh;
+      if (state.stage === 4) applyMicInputs(devices);
+    },
+    () => pending !== micRefresh ? micRefresh : undefined
+  );
+  micRefresh = pending;
+  return pending;
+}
+
+function applyMicInputs(devices) {
   const input = state.micInput;
   const audioInputs = devices.filter((device) => device.kind === 'audioinput');
   input.devices = audioInputs
@@ -1008,7 +1007,7 @@ async function refreshMicInputs() {
   const wasMissing = input.missing;
   const identified = !audioInputs.length || audioInputs.some(({ label }) => label);
   input.missing = Boolean(input.selected && identified && !input.devices.some(({ id }) => id === input.selected));
-  if (input.missing || wasMissing) input.issue = '';
+  if (input.missing || wasMissing || (identified && input.issue === 'offline')) input.issue = '';
   if (state.recording.mic && (input.missing || !audioInputs.length)) {
     if (!input.selected) input.issue = 'ended';
     cancelRecording();
@@ -1985,7 +1984,7 @@ async function toggleRecording() {
     if (state.recording !== rec) return;
     cancelRecording();
     if (input.selected && ['NotFoundError', 'OverconstrainedError'].includes(err.name)) {
-      input.issue = 'ended';
+      input.issue = 'offline';
       updateMicInput();
       void refreshMicInputs();
       return;

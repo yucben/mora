@@ -746,7 +746,7 @@ def verify_microphone(page, base_url: str) -> None:
     expect(record).to_contain_text("停止录音")
     page.evaluate("""() => {
         const node = testMic.capture;
-        const clicks = new Float32Array(node.context.sampleRate);
+        const clicks = new Float32Array(node.context.sampleRate).fill(0.001);
         for (const fraction of [0.1, 0.3, 0.7]) {
             const offset = Math.round(clicks.length * fraction);
             clicks.fill(0.1, offset, offset + 10);
@@ -790,6 +790,7 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
             opens: [], tracks: [], ctx: null,
         };
         navigator.mediaDevices.enumerateDevices = async () => {
+            if (mic.hold) await new Promise(resolve => mic.pending.push(resolve));
             if (mic.none) return [];
             return !sessionStorage.grant
                 ? [{ kind: 'audioinput', deviceId: '', label: '' }]
@@ -920,8 +921,18 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         page.evaluate("""() => {
             window.__mic.none = false;
             window.__mic.attached = true;
+            window.__mic.pending = [];
+            window.__mic.hold = true;
         }""")
         page.keyboard.press("Alt+r")
+        page.evaluate("""async () => {
+            const mic = window.__mic;
+            navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+            mic.hold = false;
+            mic.pending[0]();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            mic.pending[1]();
+        }""")
         page.wait_for_selector("#record-btn.btn-danger-active")
         assert page.evaluate("window.__mic.opens.at(-1)") == "physical"
         assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "live"
@@ -938,6 +949,15 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "ended"
         assert len(calls) == 1
         expect(metrics).to_have_count(0)
+
+        page.evaluate("""() => {
+            sessionStorage.removeItem('grant');
+            window.__mic.attached = false;
+        }""")
+        btn.click()
+        expect(issue).to_contain_text("离线")
+        assert page.evaluate("window.__mic.opens.at(-1)") == "physical"
+        assert len(calls) == 1
     finally:
         ctx.close()
 
