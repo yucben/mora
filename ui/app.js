@@ -952,11 +952,17 @@ function inputRms(samples) {
 function isPcmSilent(samples) {
   const frame = TARGET_REC_SR * 0.005;
   const minRms = 1e-4 / 0.16; // Same floor as internal_pauses in study-core.
-  let activeSamples = 0;
+  let consecutive = 0;
+  let activeFrames = 0;
   for (let start = 0; start + frame <= samples.length; start += frame) {
-    if (inputRms(samples.subarray(start, start + frame)) < minRms) continue;
-    activeSamples += frame;
-    if (activeSamples >= TARGET_REC_SR * 0.04) return false;
+    if (inputRms(samples.subarray(start, start + frame)) < minRms) {
+      consecutive = 0;
+      continue;
+    }
+    consecutive++;
+    if (consecutive < 3) continue;
+    activeFrames += consecutive === 3 ? 3 : 1;
+    if (activeFrames >= 8) return false;
   }
   return true;
 }
@@ -1007,7 +1013,8 @@ function applyMicInputs(devices) {
   const wasMissing = input.missing;
   const identified = !audioInputs.length || audioInputs.some(({ label }) => label);
   input.missing = Boolean(input.selected && identified && !input.devices.some(({ id }) => id === input.selected));
-  if (input.missing || wasMissing || (identified && input.issue === 'offline')) input.issue = '';
+  if (input.missing || wasMissing) input.issue = '';
+  else if (identified && input.issue === 'offline') input.issue = 'ended';
   if (state.recording.mic && (input.missing || !audioInputs.length)) {
     if (!input.selected) input.issue = 'ended';
     cancelRecording();

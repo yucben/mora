@@ -746,9 +746,10 @@ def verify_microphone(page, base_url: str) -> None:
     expect(record).to_contain_text("停止录音")
     page.evaluate("""() => {
         const node = testMic.capture;
-        const clicks = new Float32Array(node.context.sampleRate).fill(0.001);
-        for (const fraction of [0.1, 0.3, 0.7]) {
-            const offset = Math.round(clicks.length * fraction);
+        const rate = node.context.sampleRate;
+        const clicks = new Float32Array(rate * 8).fill(0.001);
+        for (let i = 0; i < 8; i++) {
+            const offset = Math.round(rate * (i + 0.5)) - 5;
             clicks.fill(0.1, offset, offset + 10);
         }
         node.port.onmessage({data: clicks});
@@ -801,7 +802,9 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         navigator.mediaDevices.getUserMedia = async ({ audio }) => {
             const id = audio?.deviceId?.exact ?? 'cable';
             mic.opens.push(id);
-            if (id === 'physical' && !mic.attached) throw new DOMException('Missing', 'OverconstrainedError');
+            if (id === 'physical' && (!mic.attached || mic.cannotOpen)) {
+                throw new DOMException('Missing', 'OverconstrainedError');
+            }
             sessionStorage.grant = '1';
             const audioCtx = mic.ctx ||= new AudioContext();
             const tone = audioCtx.createOscillator(), dest = audioCtx.createMediaStreamDestination();
@@ -949,6 +952,11 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         assert page.evaluate("window.__mic.tracks.at(-1).readyState") == "ended"
         assert len(calls) == 1
         expect(metrics).to_have_count(0)
+
+        page.evaluate("window.__mic.cannotOpen = true")
+        btn.click()
+        expect(issue).to_contain_text("中断")
+        assert len(calls) == 1
 
         page.evaluate("""() => {
             sessionStorage.removeItem('grant');
