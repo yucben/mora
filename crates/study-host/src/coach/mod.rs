@@ -4,7 +4,7 @@ mod lesson;
 mod worker;
 
 use crate::router::{AppContext, HttpResponse};
-use lesson::{Explanation, Question};
+use lesson::Question;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -157,8 +157,9 @@ pub fn respond(
     if (generate || question.is_some()) && !settings.enabled {
         return HttpResponse::error(409, "Coach disabled");
     }
-    let clip = match ctx.store.load_clip(&id) {
-        Ok(c) => c,
+    let clip = match ctx.store.load_transcription_source(&id) {
+        Ok(c) if c.id == id => c,
+        Ok(_) => return HttpResponse::error(400, "Clip ID mismatch"),
         Err(e) => return HttpResponse::from_core_error(e),
     };
     let context = match clip.sentence_context(seg_id) {
@@ -170,13 +171,11 @@ pub fn respond(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let path = ctx.store.clip_dir(&id).join(format!(".lesson-{key}.json"));
-    let cached = || {
-        fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Explanation>(&bytes).ok())
+    let cache = match ctx.store.lesson_cache(&id, &key) {
+        Ok(cache) => cache,
+        Err(e) => return HttpResponse::from_core_error(e),
     };
-    let mut lesson = cached();
+    let mut lesson = cache.load().ok().flatten();
     let failed = || HttpResponse::error(502, "Coach unavailable");
     if let Some(body) = question {
         let Ok(q) = serde_json::from_slice::<Question>(body) else {
@@ -192,16 +191,16 @@ pub fn respond(
     }
     if generate && lesson.is_none() {
         let result = ctx.online.shared(&key, || {
-            if cached().is_some() {
+            if cache.load().map_err(|_| ())?.is_some() {
                 return Ok(());
             }
             let generated = lesson::generate(&settings, &context)?;
-            save(&path, &generated)
+            cache.save(seg_id, &context, generated).map_err(|_| ())
         });
         if result.is_err() {
             return failed();
         }
-        lesson = cached();
+        lesson = cache.load().ok().flatten();
         if lesson.is_none() {
             return failed();
         }
