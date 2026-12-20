@@ -1334,6 +1334,8 @@ def merge_word_overlap(
     if left == len(previous) or right == 0:
         return [*previous, *following]
 
+    left_tokens = [_clean_tok(w.text) for w in previous[left:]]
+    right_tokens = [_clean_tok(w.text) for w in following[:right]]
     matches = []
     for i, a in enumerate(previous[left:], left):
         token = _clean_tok(a.text)
@@ -1342,8 +1344,12 @@ def merge_word_overlap(
                 continue
             drift = abs(midpoint(a) - midpoint(b))
             # Separate repetitions, allowing a little jitter even for short words.
-            if drift > 0.08 and max(a.start, b.start) >= min(a.end, b.end):
-                continue
+            if max(a.start, b.start) >= min(a.end, b.end):
+                # An isolated short word can move entirely across the cut.
+                # Use a tighter tolerance when the speaker repeats it.
+                unique = left_tokens.count(token) == right_tokens.count(token) == 1
+                if drift > (0.16 if unique else 0.08):
+                    continue
             distance = abs(midpoint(a) - boundary_sec) + abs(midpoint(b) - boundary_sec)
             matches.append((distance + drift, drift, i, j))
     if matches:

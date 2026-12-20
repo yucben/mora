@@ -281,6 +281,12 @@ class TestWholeSource(unittest.TestCase):
         right = iw.WordTok("go", 179.92, 180.12)
         self.assertEqual(iw.merge_word_overlap([left], [right], 180), [left])
 
+    def test_unique_short_word_can_drift_across_the_cut_in_either_direction(self):
+        a = iw.WordTok("Go!", 180.02, 180.10)
+        b = iw.WordTok("go", 179.90, 179.98)
+        for first, second in ((a, b), (b, a)):
+            self.assertEqual(iw.merge_word_overlap([first], [second], 180), [first])
+
     def test_two_hours_use_bounded_pcm_and_absolute_times(self):
         path = self.clips.parent / "test.wav"
         with wave.open(str(path), "wb") as out:
