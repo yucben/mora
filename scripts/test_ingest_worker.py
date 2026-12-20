@@ -249,6 +249,38 @@ class TestWholeSource(unittest.TestCase):
             self.import_source()
         self.assertFalse((self.clips / "example").exists())
 
+    def test_near_boundary_words_survive_drift_in_either_direction(self):
+        path = self.clips.parent / "boundary.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", ""))
+            out.writeframes(bytes(185 * 32000))
+
+        for shift in (-0.02, 0.02):
+            with (
+                self.subTest(shift=shift),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=[
+                    [iw.WordTok("Go", 179.5, 179.7),
+                     iw.WordTok("go", 179.9 + shift, 180.1 + shift)],
+                    [iw.WordTok("Go,", 1.5, 1.7),
+                     iw.WordTok("go", 1.9 - shift, 2.1 - shift),
+                     iw.WordTok("now.", 2.2, 2.4)],
+                ]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                words, _ = iw.transcribe_recording(path, "mock")
+                self.assertEqual([word.text for word in words], ["Go", "go", "now."])
+                self.assertAlmostEqual(words[1].start, 179.9 + shift)
+                self.assertAlmostEqual(words[2].end, 180.4)
+
+    def test_overlap_distinguishes_repetitions_from_shared_words(self):
+        early = iw.WordTok("go", 179.65, 179.85)
+        late = iw.WordTok("go", 180.15, 180.35)
+        self.assertEqual(iw.merge_word_overlap([early], [late], 180), [early, late])
+        self.assertEqual(iw.merge_word_overlap([early, late], [], 180), [early, late])
+        left = iw.WordTok("Go!", 179.88, 180.08)
+        right = iw.WordTok("go", 179.92, 180.12)
+        self.assertEqual(iw.merge_word_overlap([left], [right], 180), [left])
+
     def test_two_hours_use_bounded_pcm_and_absolute_times(self):
         path = self.clips.parent / "test.wav"
         with wave.open(str(path), "wb") as out:

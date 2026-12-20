@@ -2859,7 +2859,6 @@ function buildYoutubeImportPanel() {
               className: 'import-chapter',
               dataset: { testid: `yt-chapter-item-${idx}` },
               title: `${timeLabel} · ${ch.title || ''} ${durLabel}`.trim(),
-              onClick: () => selectYoutubeChapter(ch),
             },
             [
               el('span', { className: 'import-chapter-time mono', text: timeLabel }),
@@ -3191,9 +3190,9 @@ function finalizeYoutubeImportError(job, fallbackErr = null) {
   yt.open = true;
 
   const detail = String(job?.error || fallbackErr || '').trim();
-  if (detail === 'video in Trash') {
+  if (detail === 'video in Trash' || detail === 'video no longer saved') {
     yt.probe = null;
-    yt.error = { key: 'stage1.ytInTrash' };
+    yt.error = { key: detail === 'video in Trash' ? 'stage1.ytInTrash' : 'stage1.ytMissing' };
   } else {
     yt.error = { key: 'stage1.ytErrImportFailed', params: { error: detail } };
   }
@@ -3205,7 +3204,7 @@ function finalizeYoutubeImportError(job, fallbackErr = null) {
     dom.stageViewport.querySelector('.import-error')?.scrollIntoView({ block: 'nearest' });
   } else {
     setStatus(
-      detail ? t('status.ytImportFailed', { error: detail }) : t('stage1.ytStage.failed'),
+      t(yt.error.key, yt.error.params),
       'error',
       4800
     );
@@ -3278,6 +3277,7 @@ async function handleYoutubeImportSubmit(url) {
       url: check.url,
       video_id: yt.probe.video_id,
       keep_video: yt.keepVideo,
+      reuse_only: Boolean(yt.probe.saved),
       title: clipTitle,
       kind: yt.kind || 'podcast',
     });

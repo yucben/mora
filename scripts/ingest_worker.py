@@ -1313,6 +1313,52 @@ def transcribe_wav_local(audio: Any, model_path: str) -> list[WordTok]:
     return normalize_word_tokens(raw_words)
 
 
+def merge_word_overlap(
+    previous: Sequence[WordTok],
+    following: Sequence[WordTok],
+    boundary_sec: float,
+    context_sec: float = 2.0,
+) -> list[WordTok]:
+    """Join chronological ASR batches on a shared word using absolute seconds."""
+    def midpoint(word: WordTok) -> float:
+        return (word.start + word.end) / 2
+
+    # Compare only the shared audio. Timestamps drift between runs, so choosing
+    # ownership by midpoint independently can keep a word twice or omit it.
+    left = len(previous)
+    while left and midpoint(previous[left - 1]) >= boundary_sec - context_sec:
+        left -= 1
+    right = 0
+    while right < len(following) and midpoint(following[right]) <= boundary_sec + context_sec:
+        right += 1
+    if left == len(previous) or right == 0:
+        return [*previous, *following]
+
+    matches = []
+    for i, a in enumerate(previous[left:], left):
+        token = _clean_tok(a.text)
+        for j, b in enumerate(following[:right]):
+            if not token or token != _clean_tok(b.text):
+                continue
+            drift = abs(midpoint(a) - midpoint(b))
+            # Separate repetitions, allowing a little jitter even for short words.
+            if drift > 0.08 and max(a.start, b.start) >= min(a.end, b.end):
+                continue
+            distance = abs(midpoint(a) - boundary_sec) + abs(midpoint(b) - boundary_sec)
+            matches.append((distance + drift, drift, i, j))
+    if matches:
+        _, _, i, j = min(matches)
+        return [*previous[:i + 1], *following[j + 1:]]
+
+    # No common wording. Keep the inner, better-contextualized half of each run.
+    return [
+        *previous[:left],
+        *(w for w in previous[left:] if midpoint(w) < boundary_sec),
+        *(w for w in following[:right] if midpoint(w) >= boundary_sec),
+        *following[right:],
+    ]
+
+
 def transcribe_recording(wav_path: Path, model_path: str) -> tuple[list[WordTok], Any]:
     """Bound the PCM and Whisper working set. Keep absolute timings and 10 ms RMS."""
     import numpy as np
@@ -1324,8 +1370,6 @@ def transcribe_recording(wav_path: Path, model_path: str) -> tuple[list[WordTok]
         batch = ASR_BATCH_SEC * sr
         for start in range(0, total, batch):
             end = min(start + batch, total)
-            # Include context on both sides. Only this batch owns words whose
-            # midpoint falls in [start, end), even across a sentence boundary.
             left, right = max(0, start - 2 * sr), min(total, end + 2 * sr)
             wav.setpos(left)
             frames = wav.readframes(right - left)
@@ -1335,13 +1379,13 @@ def transcribe_recording(wav_path: Path, model_path: str) -> tuple[list[WordTok]
             levels.append(_compute_frame_rms(audio[start - left:end - left], sr, 10)[0])
             if start:
                 emit_progress("transcribing", 50 + int(32 * start / total))
-            for word in transcribe_wav_local(audio, model_path):
-                midpoint = left + (word.start + word.end) * sr / 2
-                if start <= midpoint < end:
-                    words.append(WordTok(
-                        word.text, word.start + left / sr,
-                        min(word.end + left / sr, total / sr), word.prob,
-                    ))
+            current = [
+                WordTok(word.text, word.start + left / sr,
+                        min(word.end + left / sr, total / sr), word.prob)
+                for word in transcribe_wav_local(audio, model_path)
+                if word.start + left / sr < total / sr
+            ]
+            words = merge_word_overlap(words, current, start / sr)
     return words, np.concatenate(levels)
 
 

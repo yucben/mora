@@ -131,8 +131,14 @@ impl ClipStore {
             return Err(CoreError::NotFound(format!("clip '{}'", id.as_str())));
         }
         let raw = fs::read_to_string(&seg_path)?;
-        let detail: ClipDetail =
+        let mut detail: ClipDetail =
             serde_json::from_str(&raw).map_err(|e| CoreError::Parse(e.to_string()))?;
+        if let Some(source) = &mut detail.youtube {
+            // An interrupted deletion may leave just the audio and transcript.
+            // Never claim a user's unrelated file as a downloaded video.
+            source.has_video = source.has_video && self.clip_dir(id).join("video.mp4")
+                .symlink_metadata().is_ok_and(|meta| meta.is_file());
+        }
         Ok(detail)
     }
 
@@ -699,6 +705,16 @@ mod tests {
         assert!(matches!(store.youtube_source(video), Err(CoreError::AlreadyExists(_))));
         store.set_trashed(&id, false).unwrap();
         assert_eq!(store.load_clip(&id).unwrap(), detail);
+
+        // Interrupted deletion removed the MP4 but left the WAV and metadata.
+        store.set_trashed(&id, true).unwrap();
+        fs::remove_file(dir.join("full/video.mp4")).unwrap();
+        store.set_trashed(&id, false).unwrap();
+        assert!(!store.load_clip(&id).unwrap().youtube.unwrap().has_video);
+        assert!(!store.youtube_source(video).unwrap().unwrap().youtube.unwrap().has_video);
+        let list = store.list_clips().unwrap();
+        let restored = list.clips.iter().find(|c| c.id == id).unwrap();
+        assert!(!restored.youtube.as_ref().unwrap().has_video);
         store.set_trashed(&id, true).unwrap();
         store.empty_trash(confirmation(&store)).unwrap();
         assert!(store.youtube_source(video).unwrap().is_none());

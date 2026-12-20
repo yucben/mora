@@ -148,6 +148,9 @@ pub struct ImportClipRequest {
     pub video_id: Option<String>,
     #[serde(default)]
     pub keep_video: bool,
+    /// Opening a saved source must never fall back to a network import.
+    #[serde(default)]
+    pub reuse_only: bool,
     pub title: String,
     #[serde(default)]
     pub clip_id: Option<String>,
@@ -331,6 +334,7 @@ impl ImportManager {
     }
 
     pub fn start_import(&self, req: ImportClipRequest) -> Result<ImportJobSnapshot, ImportError> {
+        let reuse_only = req.reuse_only;
         let validated = validate_import_request(req)?;
         if let ImportScope::Whole { video_id, keep_video } = &validated.scope {
             if let Some(clip) = self.saved_video(video_id)? {
@@ -347,6 +351,10 @@ impl ImportManager {
                     error: None,
                 });
             }
+        }
+
+        if reuse_only {
+            return Err(ImportError::Conflict("video no longer saved".into()));
         }
 
         let initial = {
@@ -1004,6 +1012,7 @@ mod tests {
             end_sec: Some(90.0),
             video_id: None,
             keep_video: false,
+            reuse_only: false,
             title: "Sample Podcast Segment".into(),
             clip_id: None,
             kind: None,

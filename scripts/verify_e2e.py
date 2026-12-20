@@ -1528,6 +1528,8 @@ def main() -> None:
             # Chapter times are informational. The source includes all chapters.
             expect(page.get_by_test_id("yt-probe-result")).to_contain_text("1:32:41")
             expect(page.get_by_test_id("yt-chapter-item-1")).to_contain_text("8:14")
+            page.get_by_test_id("yt-chapter-item-1").click()
+            expect(page.get_by_test_id("yt-title-input")).to_have_value("Studio Session: Calm Teams and Clear Habits")
             expect(page.get_by_test_id("yt-start-input")).to_have_count(0)
             expect(page.get_by_test_id("yt-keep-video")).not_to_be_checked()
             layout_report["1280_zh_yt_import"] = check_layout_metrics(page, "1280_zh_yt_import")
@@ -1597,7 +1599,23 @@ def main() -> None:
             page.get_by_test_id("restore-" + interview_id).click()
             expect(page.get_by_test_id("clip-item-" + interview_id)).to_have_attribute("aria-current", "true")
 
+            # Keep a previously probed source open elsewhere across permanent deletion.
+            stale = browser.new_page()
+            stale.goto(base_url, wait_until="networkidle")
+            stale.get_by_test_id("toggle-import-btn").click()
+            stale.get_by_test_id("yt-url-input").fill("https://youtu.be/fictclip001?t=30")
+            stale.get_by_test_id("yt-probe-btn").click()
+            open_saved = stale.get_by_test_id("yt-import-submit-btn")
+            expect(open_saved).to_have_text("打开练习")
             verify_empty_trash(page, base_url, imported)
+            with stale.expect_response("**/api/import/clip") as missing:
+                open_saved.click()
+            assert missing.value.status == 409
+            assert missing.value.request.post_data_json["reuse_only"] is True
+            expect(stale.get_by_test_id("yt-import-error")).to_contain_text("重新解析")
+            expect(open_saved).to_have_count(0)
+            assert not (tmp_clips / imported).exists()
+            stale.close()
             browser.close()
 
         rss_kb = read_proc_rss_kb(proc.pid)
