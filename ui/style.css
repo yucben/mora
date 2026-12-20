@@ -1910,6 +1910,17 @@ button.pill:hover:not(:disabled) {
   border-bottom: 1px solid var(--line);
 }
 
+.dictionary-sources { border-top: 1px solid var(--line); padding: .75rem 1.25rem; }
+.dictionary-sources summary { cursor: pointer; color: var(--accent); }
+.word-licenses {
+  margin-top: .75rem;
+  max-height: min(16rem, 30dvh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: .8125rem;
+  color: var(--secondary);
+}
 .storage-list { display: grid; gap: 1rem; }
 .storage-confirm .btn { flex: 1; }
 .storage-confirm p { margin: 0 0 .75rem; }
@@ -2079,15 +2090,8 @@ button.pill:hover:not(:disabled) {
   font-size: var(--reading);
 }
 .word-card:popover-open, .word-more { display: grid; gap: .5rem; }
-.word-card.is-expanded {
-  inset: .75rem .75rem .75rem auto;
-  height: auto;
-  align-content: start;
-}
 .word-card .section-head strong { color: var(--accent); font-size: 1.25em; }
 .word-card .section-head-actions { margin-top: .25rem; }
 .word-card .btn { padding: .25rem .65rem; }
 .word-card [role="status"]:empty, .word-phonetics:empty { display: none; }
 .word-phonetics { display: flex; flex-wrap: wrap; gap: .5rem; }
-.word-more summary { cursor: pointer; color: var(--secondary); font-size: .875rem; }
-.word-licenses { font-size: .8125rem; white-space: pre-wrap; }

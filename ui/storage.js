@@ -6,6 +6,23 @@ function size(bytes) {
   return (bytes / 1048576).toFixed(2) + ' MiB';
 }
 
+function dictionarySources(el) {
+  const license = el('div', { className: 'word-licenses', tabindex: 0 });
+  return el('details', {
+    className: 'dictionary-sources',
+    async onToggle({ target }) {
+      if (!target.open || license.textContent) return;
+      try {
+        const response = await fetch('/assets/dictionary.txt');
+        if (!response.ok) throw new Error('Missing licenses');
+        license.textContent = await response.text();
+      } catch {
+        license.textContent = t('dictionary.sourcesError');
+      }
+    },
+  }, [el('summary', { text: t('dictionary.sources') }), license]);
+}
+
 export function showStorage(dialog, { el, apiJson, openTrash, openCoachSettings }) {
   const button = (key, onClick) => el('button', { type: 'button', className: 'btn', text: t(key), onClick });
   const list = el('div', { className: 'notes-list storage-list' });
@@ -14,7 +31,7 @@ export function showStorage(dialog, { el, apiJson, openTrash, openCoachSettings 
   dialog.replaceChildren(el('div', { className: 'section-head' }, [
     el('h2', { id: 'storage-title', className: 'section-title', text: t('storage.title') }),
     el('div', { className: 'section-head-actions' }, [button('storage.coach', openCoachSettings), close]),
-  ]), list);
+  ]), list, dictionarySources(el));
   dialog.showModal();
   refresh();
 

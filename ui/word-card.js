@@ -87,42 +87,25 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
     const line = (label, text) => el('div', {}, [
       el('span', { className: 'muted-note', text: message(label) + '　' }), text,
     ]);
-    const sources = el('details', {}, [el('summary', { text: message('sources') })]);
-    sources.addEventListener('toggle', async () => {
-      if (!sources.open || sources.childElementCount > 1) return;
-      const license = el('div', { className: 'word-licenses' });
-      sources.append(license);
-      try {
-        const response = await fetch('/assets/dictionary.txt');
-        if (!response.ok) throw new Error('Missing licenses');
-        license.textContent = await response.text();
-      } catch {
-        license.textContent = message('error');
-      }
-    });
     const inflected = lemma && lemma !== word.toLowerCase().replaceAll('’', "'");
     const more = el('div', { hidden: true, className: 'word-more' }, [
       ...senses.slice(1).map(text => el('div', { text })),
       ...(surfaceSenses.length ? [el('strong', { text: word }), ...surfaceSenses.map(text => el('div', { text }))] : []),
-      onQuestion && word ? button('question', () => {
-        card.hidePopover();
-        onQuestion({ text: word, sentence, start, end: start + word.length, example });
-      }) : null,
-      sources,
     ]);
-    const expand = button('details', () => {
+    const expand = more.childElementCount ? button('details', () => {
       more.hidden = false;
       expand.hidden = true;
-      card.classList.add('is-expanded');
-      card.style.removeProperty('left');
-      card.style.removeProperty('top');
-      close.focus();
-    });
+      place(card, hit.bounds);
+      close.focus({ preventScroll: true });
+    }) : null;
+    const question = onQuestion && word ? button('question', () => {
+      card.hidePopover();
+      onQuestion({ text: word, sentence, start, end: start + word.length, example });
+    }) : null;
     const close = el('button', {
       type: 'button', className: 'icon-mini', text: '×',
       'aria-label': message('close'), onClick: () => card.hidePopover(),
     });
-    card.classList.remove('is-expanded');
     card.replaceChildren(
       el('div', { className: 'section-head' }, [
         el('strong', { lang: 'en', text: phrase?.text || word || message('error') }), close,
@@ -135,15 +118,15 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
         ipa ? 'US /' + ipa + '/' : null,
         inflected ? line('lemma', lemma + ' /' + lemmaIpa + '/') : null,
       ]));
-      card.append(senses.length ? line('senses', senses[0]) : message('missing'));
+      card.append(senses.length ? line('senses', senses[0]) : message('missing'), more);
       card.append(el('div', { className: 'section-head-actions' }, [
         button('play', () => listen(word)),
         !example ? button('replay', () => {
           status.textContent = '';
           audio.replay();
         }) : null,
-        expand,
-      ]), status, more);
+        expand, question,
+      ]), status);
     }
     card.showPopover();
     place(card, hit.bounds);

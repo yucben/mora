@@ -48,7 +48,7 @@ def main():
         clips = Path(tmp) / 'clips'
         clip = deepcopy(CLIP_FIXTURES[0])
         clip['segments'][0]['text'] = 'I was running'
-        clip['segments'][1]['text'] = 'late for another meeting.'
+        clip['segments'][1]['text'] = 'late for an early meeting.'
         create_fictional_clip(clips, clip)
         with session(driver, clips) as page:
             page.set_viewport_size({'width': 1024, 'height': 700})
@@ -69,7 +69,7 @@ def main():
             print("Decoded", durations)
             page.keyboard.press('Control+3')
             sentence = by_id('deep-segment-text')
-            expect(sentence).to_have_text('I was running late for another meeting.')
+            expect(sentence).to_have_text('I was running late for an early meeting.')
             # A pending lookup must never reopen or speak after changing stages.
             delayed = []
             page.route("**/assets/dictionary.json", lambda route: delayed.append(route))
@@ -82,7 +82,7 @@ def main():
             card = by_id('word-card')
             expect(card).to_have_count(0)
             page.keyboard.press('Control+3')
-            expect(sentence).to_have_text('I was running late for another meeting.')
+            expect(sentence).to_have_text('I was running late for an early meeting.')
             click_word(page, sentence, 'running')
             expect(card).to_be_visible()
             expect(card).to_contain_text('running late')
@@ -97,16 +97,23 @@ def main():
             expect(card).to_contain_text('美式真人录音')
             by_id('word-replay').click()
             expect(page.locator('.transport-btn.is-playing')).to_be_visible()
+            expect(card.get_by_text('一段连续的时间')).to_be_hidden()
             by_id('word-details').click()
-            expect(card).to_contain_text('一段连续的时间')
+            expect(card.get_by_text('一段连续的时间')).to_be_visible()
             page.screenshot(path=SHOT_DIR / 'dictionary-expanded.png')
-            card.locator('summary').click()
-            expect(card).to_contain_text('CC BY-SA 3.0')
+            expect(card.locator('details')).to_have_count(0)
             page.keyboard.press('Control+2')
             expect(card).to_have_count(0)
             assert 'running' not in page.locator('body').inner_text()
             page.keyboard.press('Control+3')
-            expect(sentence).to_have_text('I was running late for another meeting.')
+            expect(sentence).to_have_text('I was running late for an early meeting.')
+            click_word(page, sentence, 'an')
+            expect(card).to_contain_text('不定冠词')
+            expect(card).to_contain_text('元音')
+            expect(by_id('word-details')).to_have_count(0)
+            expect(by_id('word-question')).to_be_visible()
+            page.screenshot(path=SHOT_DIR / 'dictionary-an.png')
+            page.keyboard.press('Escape')
             example = page.locator('[data-study-example]').last
             page.evaluate("""() => {
                 const node = document.createElement('p');
@@ -128,6 +135,18 @@ def main():
             page.keyboard.press('Control+4')
             expect(card).to_have_count(0)
             assert '打算做某事' not in page.locator('body').inner_text()
+
+            page.keyboard.press('Control+1')
+            by_id('open-settings').click()
+            sources = page.locator('#settings-dialog .dictionary-sources')
+            expect(sources.locator('summary')).to_contain_text('词典与录音')
+            expect(sources).to_have_js_property('open', False)
+            with page.expect_response('**/assets/dictionary.txt'):
+                sources.locator('summary').click()
+            expect(sources.locator('.word-licenses')).to_have_text((assets / 'dictionary.txt').read_text())
+            page.screenshot(path=SHOT_DIR / 'dictionary-sources.png')
+            sources.locator('summary').click()
+            expect(sources.locator('.word-licenses')).to_be_hidden()
     print('Dictionary verification passed.')
 
 
