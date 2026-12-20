@@ -146,7 +146,9 @@ impl LessonCache<'_> {
             }
         }
         if clip.id != *self.id
-            || clip.sentence_context(seg_id)? != *context
+            // Match the serialized lesson key. Backfilling earlier batches
+            // moves the private segment indices without changing the lesson.
+            || serde_json::json!(clip.sentence_context(seg_id)?) != serde_json::json!(context)
             || audio.modified()? != self.audio.modified()?
             || audio.created().ok() != self.audio.created().ok()
             || !explanation.valid()

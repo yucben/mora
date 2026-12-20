@@ -839,6 +839,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lesson_survives_backfill_before_its_neighbors() {
+        let (root, store) = make_temp_store("lesson-backfill");
+        seed_test_clip(&root, "sample");
+        let id = ClipId::parse("sample").unwrap();
+        let key = "b".repeat(64);
+        let cache = store.lesson_cache(&id, &key).unwrap();
+        let mut partial = store.load_clip(&id).unwrap();
+        partial.segments.remove(0);
+        let mut context = partial.sentence_context(3).unwrap();
+        assert_ne!(store.load_clip(&id).unwrap().sentence_context(3).unwrap().span, context.span);
+        context.previous = None;
+        assert!(cache.save(3, &context, example_lesson()).is_err());
+        let original = partial.sentence_context(3).unwrap();
+        cache.save(3, &original, example_lesson()).unwrap();
+        assert!(cache.load().unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn late_lesson_cannot_follow_a_deleted_or_replaced_clip() {
         let (root, store) = make_temp_store("lesson-late");
         seed_test_clip(&root, "sample");
