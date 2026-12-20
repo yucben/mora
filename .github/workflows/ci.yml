@@ -64,3 +64,4 @@ jobs:
         run: |
           uv run --with playwright python3 scripts/verify_e2e.py
           uv run --with playwright python3 scripts/verify_storage.py
+          uv run --with playwright --with numpy python3 scripts/verify_transcription.py

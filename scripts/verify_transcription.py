@@ -1,0 +1,186 @@
+"""Offline two-hour progressive import, failure and restart in a temporary library.
+
+Run with uv run --with numpy --with playwright python3 scripts/verify_transcription.py
+after building the release host. Only media acquisition and speech inference are fake.
+"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from playwright.sync_api import expect, sync_playwright
+from verify_e2e import CHROME_BIN, HOST_BIN, SHOT_DIR, UI_DIR, free_port, wait_health
+
+
+WORKER = r'''
+import ingest_worker as iw
+import json, sys, time, wave
+from pathlib import Path
+
+root = Path(__file__).parent
+info = {"id": "example0123", "title": "Two hours", "channel": "Studio", "duration": 7200,
+        "formats": [{"format_id": "140", "acodec": "aac", "vcodec": "none"}]}
+
+def download(url, fmt, tmp, keep_video):
+    path = tmp / "source"
+    path.touch()
+    return path
+
+def convert(ffmpeg, media, wav, offset, trim):
+    with wave.open(str(wav), "wb") as out:
+        out.setparams((1, 2, 16000, 0, "NONE", ""))
+        for _ in range(120):
+            out.writeframesraw(bytes(32000 * 60))
+
+def recognize(audio, model):
+    return [iw.WordTok("We", 122, 122.5), iw.WordTok("left", 122.5, 123),
+            iw.WordTok("early.", 123, 124)]
+
+def wait_for(gate):
+    deadline = time.monotonic() + 30
+    while not (root / gate).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("timeout at " + gate)
+        time.sleep(.05)
+
+emit = iw.emit_progress
+def progress(*args, **kwargs):
+    emit(*args, **kwargs)
+    count = kwargs.get("published_batches")
+    if count == 1:
+        wait_for("priority")
+    elif count == 2:
+        wait_for("practice")
+    elif count == 3:
+        raise iw.MediaError("simulated failure after publication")
+    elif count == 4:
+        wait_for("finish")
+
+if sys.argv[1] == "resume":
+    (root / "resumed").touch()
+iw.emit_progress = progress
+iw._extract_youtube_info = lambda url: info
+iw._cached_thumbnail = lambda video_id: None
+iw._download_source = download
+iw.resolve_ffmpeg_exe = lambda: "ffmpeg"
+iw._run_ffmpeg_to_wav = convert
+iw.transcribe_wav_local = recognize
+sys.exit(iw.main())
+'''
+
+
+def verify(root, page):
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    clips = root / "clips"
+    clips.mkdir()
+    executable = root / "worker"
+    executable.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(Path(__file__).parent.resolve())!r})\n" + WORKER)
+    executable.chmod(0o700)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(url + "/") else route.abort())
+
+    def host():
+        return subprocess.Popen([str(HOST_BIN), "--host", "127.0.0.1", "--port", str(port),
+                                 "--data-dir", str(clips), "--ui-dir", str(UI_DIR),
+                                 "--worker-cmd", str(executable)])
+
+    item = page.get_by_test_id
+    status = item("transcription")
+    draft = item("dictation-input")
+    count = item("stage-count")
+    mark = item("segment-complete")
+    clip_id = "yt-full-" + "example0123".encode().hex()
+    snapshot = clips / clip_id / "segments.json"
+    api = url + "/api/clips/" + clip_id
+    proc = host()
+    try:
+        wait_health(url)
+        page.goto(url, wait_until="networkidle")
+        if not item("yt-url-input").is_visible():
+            item("toggle-import-btn").click()
+        item("yt-url-input").fill("https://youtu.be/example0123")
+        item("yt-probe-btn").click()
+        item("yt-import-submit-btn").click()
+        expect(status).to_contain_text("2%", timeout=12000)
+        item("start-blind-btn").click()
+        expect(count).to_have_text("0")
+        draft.fill("opening draft")
+        item("stage-tab-1").click()
+        library = page.request.get(api).json()["library_key"]
+        request = {"library_key": library, "priority_ms": 7200000}
+        assert page.request.post(api + "/transcription", data=request).status == 400
+        item("range-start").fill("50:00")
+        with page.expect_response(api + "/transcription") as scheduled:
+            item("range-jump").click()
+        assert scheduled.value.ok
+        assert scheduled.value.request.post_data_json == {"library_key": library, "priority_ms": 3000000}
+        expect(status).to_contain_text("50:00")
+        (root / "priority").touch()
+        expect(status).to_contain_text("5%")
+        expect(draft).to_have_value("")
+        info = json.loads(snapshot.read_text())
+        assert info["transcription"]["completed"] == [0, 16]
+        target = info["segments"][1]
+        assert target["original_start_ms"] == 3000000
+        draft.fill("minute fifty")
+        with page.expect_response(api + "/progress") as progress:
+            mark.check()
+        assert progress.value.ok and progress.value.request.post_data_json["library_key"] == library
+        expect(count).to_have_text("1")
+        (root / "practice").touch()
+        expect(status).to_be_enabled()
+        expect(status).to_contain_text("7%")
+        expect(draft).to_have_value("minute fifty")
+        expect(mark).to_be_checked()
+        data = page.request.get(api).json()
+        key = data["progress"]["keys"][2]
+        assert data["progress"]["marks"][key] == ["BlindDictation"]
+        assert data["progress"]["total"] is None
+        assert page.request.get(api + f"/segments/{target['id']}/audio.wav").body()[:4] == b"RIFF"
+        page.screenshot(path=SHOT_DIR / "transcription-interrupted.png")
+        proc.terminate()
+        proc.wait(timeout=10)
+
+        # Simulate a later punctuation pass editing the stored transcript.
+        info = json.loads(snapshot.read_text())
+        assert info["segments"][-1] == target
+        info["segments"][-1:] = [
+            dict(target, text="We left.", revision=1, original_end_ms=3001000),
+            dict(target, text="Early.", revision=1, id=target["id"] + 1, original_start_ms=3001000),
+        ]
+        info["words"][-2]["text"] = "left."
+        snapshot.write_text(json.dumps(info))
+        proc = host()
+        wait_health(url)
+        page.reload(wait_until="networkidle")
+        expect(status).to_contain_text("10%", timeout=8000)
+        assert (root / "resumed").is_file()
+        expect(draft).to_have_value("minute fifty")
+        expect(mark).to_be_checked()
+        assert "We left early." not in page.locator("body").inner_text()
+        data = page.request.get(api).json()
+        assert data["clip"]["segments"][-1]["text"] == target["text"]
+        assert data["clip"]["words"][-2]["text"] == "left"
+        assert data["progress"]["keys"][-1] == key
+        (root / "finish").touch()
+        expect(status).to_be_hidden(timeout=15000)
+        expect(count).to_have_text("1/40 · 3%")
+        expect(draft).to_have_value("minute fifty")
+        expect(mark).to_be_checked()
+        assert page.request.get(api).json()["progress"]["keys"][16] == key
+        assert not errors, errors
+        print("First practice, priority at 50:00, interruption, split, restart and 40/40 batches passed")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=CHROME_BIN or None)
+        verify(Path(tmp), browser.new_page(viewport={"width": 1024, "height": 700}))
+        browser.close()

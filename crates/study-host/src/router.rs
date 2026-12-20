@@ -105,6 +105,8 @@ pub enum Route {
         seg_id: u32,
         level: u8,
     },
+    Transcribe { id: ClipId },
+    RememberPractice { id: ClipId },
     SetProgress { id: ClipId },
     GradeSegment {
         id: ClipId,
@@ -457,6 +459,12 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 level: parse_u8_range(&query, "level", 1, 1, 4)?,
             })
         }
+        (HttpMethod::Post, ["api", "clips", id, "transcription"]) => Ok(Route::Transcribe {
+            id: parse_clip_id(id)?,
+        }),
+        (HttpMethod::Put, ["api", "clips", id, "practice"]) => Ok(Route::RememberPractice {
+            id: parse_clip_id(id)?,
+        }),
         (HttpMethod::Put, ["api", "clips", id, "progress"]) => Ok(Route::SetProgress {
             id: parse_clip_id(id)?,
         }),
@@ -863,6 +871,41 @@ pub fn dispatch(
                 },
             )
         }
+        Route::Transcribe { id } => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request {
+                library_key: String,
+                priority_ms: Option<u32>,
+            }
+            let Ok(req) = serde_json::from_slice::<Request>(body) else {
+                return HttpResponse::error(400, "Invalid transcription request");
+            };
+            if req.library_key != ctx.store.library_key() {
+                return HttpResponse::error(409, "study library changed");
+            }
+            match ctx.importer.transcribe(id, req.priority_ms) {
+                Ok(job) => HttpResponse::json(202, &job),
+                Err(e) => HttpResponse::from_import_error(e),
+            }
+        }
+        Route::RememberPractice { id } => {
+            #[derive(Deserialize)]
+            struct Request {
+                library_key: String,
+                key: String,
+            }
+            let Ok(req) = serde_json::from_slice::<Request>(body) else {
+                return HttpResponse::error(400, "Expected a segment key");
+            };
+            if req.library_key != ctx.store.library_key() {
+                return HttpResponse::error(409, "study library changed");
+            }
+            match ctx.store.remember_practice(&id, &req.key) {
+                Ok(()) => HttpResponse::json(200, &true),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
+        }
         Route::SetProgress { id } => {
             #[derive(Deserialize)]
             struct Change {
@@ -1192,6 +1235,7 @@ print(json.dumps({
         .unwrap();
 
         let detail = ClipDetail {
+            transcription: None,
             origin: None,
             transcript_complete: true,
             youtube: None,
@@ -1281,6 +1325,20 @@ print(json.dumps({
         let current = detail(&b);
         assert_eq!(old["progress"]["keys"], current["progress"]["keys"]);
         assert_ne!(old["library_key"], current["library_key"]);
+
+        for (method, path, mut request) in [
+            (HttpMethod::Put, "/api/clips/sample-clip/practice",
+                serde_json::json!({"key": old["progress"]["keys"][0]})),
+            (HttpMethod::Post, "/api/clips/sample-clip/transcription",
+                serde_json::json!({"priority_ms": 100})),
+        ] {
+            let send = |body: &serde_json::Value| {
+                dispatch(&b, &method, path, &serde_json::to_vec(body).unwrap(), None).status
+            };
+            assert_eq!(send(&request), 400);
+            request["library_key"] = old["library_key"].clone();
+            assert_eq!(send(&request), 409);
+        }
 
         let put = |request: &serde_json::Value| {
             let body = serde_json::to_vec(request).unwrap();

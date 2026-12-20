@@ -2,12 +2,19 @@
 //! used to reach it. Keep only opaque keys and manual marks outside clip folders.
 use super::{trash, ClipDetail, ClipId, ClipStore, CoreError, File, Ordering, TMP_SEQ, TRASH_MARKER};
 use crate::model::{fnv1a64, ProgressSummary, Segment, SegmentOrigin, StudyStage};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
+#[derive(Serialize, Deserialize)]
+struct Practiced {
+    segment: Segment,
+    words: Vec<crate::model::TimedWord>,
+}
+
+const PRACTICED: &str = ".mora-practiced-v1.json";
 const MARKS: &str = ".mora-progress-v1.json";
 type Marks = BTreeMap<String, BTreeSet<StudyStage>>;
 
@@ -179,6 +186,70 @@ impl ClipStore {
         Ok(self.progress_for(clip, &self.read_marks()?))
     }
 
+    fn practiced(&self, id: &ClipId) -> Result<BTreeMap<String, Practiced>, CoreError> {
+        match fs::read(self.clip_dir(id).join(PRACTICED)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| CoreError::Parse(e.to_string())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    // A later punctuation pass can split a practiced sentence. Restore only
+    // that exact span and source, leaving new neighboring speech untouched.
+    pub(super) fn restore_practiced(&self, clip: &mut ClipDetail) -> Result<(), CoreError> {
+        let saved = self.practiced(&clip.id)?;
+        if saved.is_empty() {
+            return Ok(());
+        }
+        let origin = self.segment_origin(clip);
+        for (expected, previous) in saved {
+            let old = previous.segment;
+            let (start, end) = (old.original_start_ms, old.original_end_ms);
+            let from = clip.segments.partition_point(|s| s.original_start_ms < start);
+            let to = clip.segments.partition_point(|s| s.original_start_ms < end);
+            if from >= to || clip.segments[from].original_start_ms != start
+                || clip.segments[to - 1].original_end_ms != end
+                || (to == from + 1 && clip.segments[from] == old)
+                || key(&origin, &old) != expected
+            {
+                continue;
+            }
+            // A renumbering may have given the old number to another sentence.
+            let id = clip.segments[from].id;
+            clip.segments.splice(from..to, [Segment { id, ..old }]);
+            let a = clip.words.partition_point(|w| w.start_ms < start);
+            let b = clip.words.partition_point(|w| w.start_ms < end);
+            clip.words.splice(a..b, previous.words);
+        }
+        Ok(())
+    }
+
+    pub fn remember_practice(&self, id: &ClipId, expected: &str) -> Result<(), CoreError> {
+        let lock = self.trash_lock_file()?;
+        lock.lock()?;
+        let clip = self.load_clip(id)?;
+        self.pin_practice(&clip, id, &self.segment_origin(&clip), expected)
+    }
+
+    fn pin_practice(
+        &self, clip: &ClipDetail, id: &ClipId, origin: &SegmentOrigin, expected: &str,
+    ) -> Result<(), CoreError> {
+        let segment = clip.segments.iter().find(|s| clip.id == *id && key(origin, s) == expected)
+            .ok_or_else(|| CoreError::InvalidParameter("segment changed".into()))?;
+        if clip.transcription.is_none() {
+            return Ok(());
+        }
+        let mut saved = self.practiced(id)?;
+        if saved.contains_key(expected) {
+            return Ok(());
+        }
+        let words = clip.words.iter().filter(|w| w.start_ms >= segment.original_start_ms
+            && w.start_ms < segment.original_end_ms).cloned().collect();
+        saved.insert(expected.to_owned(), Practiced { segment: segment.clone(), words });
+        let bytes = serde_json::to_vec(&saved).map_err(|e| CoreError::Parse(e.to_string()))?;
+        self.write_progress_file(&self.clip_dir(id).join(PRACTICED), &bytes)
+    }
+
     pub fn set_complete(
         &self,
         id: &ClipId,
@@ -194,9 +265,7 @@ impl ClipStore {
         lock.lock()?;
         let clip = self.load_clip(id)?;
         let origin = self.segment_origin(&clip);
-        if clip.id != *id || !clip.segments.iter().any(|s| key(&origin, s) == expected) {
-            return Err(CoreError::InvalidParameter("segment changed".into()));
-        }
+        self.pin_practice(&clip, id, &origin, expected)?;
         let mut marks = self.read_marks()?;
         let stages = marks.entry(expected.to_owned()).or_default();
         let changed = if complete {

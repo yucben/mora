@@ -281,6 +281,9 @@ kbd {
 
 .clip-badge:hover .clip-badge-title { color: var(--accent); }
 .clip-badge-seg { flex-shrink: 0; font-size: .9375rem; color: var(--secondary); }
+#transcription { flex-shrink: 0; margin-left: auto; font-size: .875rem; }
+#transcription:disabled { opacity: 1; color: var(--secondary); cursor: default; }
+#transcription:enabled { color: var(--accent); }
 .seg-nav-group { gap: .125rem; flex-shrink: 0; }
 #study-progress {
   display: flex;

@@ -272,9 +272,9 @@ class _QuietYdlLogger:
             )
 
 
-def emit_progress(stage: str, progress_pct: int) -> None:
+def emit_progress(stage: str, progress_pct: int, **extra: int) -> None:
     payload = json.dumps(
-        {"stage": stage, "progress_pct": int(progress_pct)},
+        {"stage": stage, "progress_pct": int(progress_pct), **extra},
         separators=(",", ":"),
     )
     print(f"PROGRESS:{payload}", file=sys.stderr, flush=True)
@@ -1723,6 +1723,7 @@ def write_clip_atomic(
     youtube: dict[str, Any] | None = None,
     video_path: Path | None = None,
     origin: dict[str, Any] | None = None,
+    transcription: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     validate_clip_id(clip_id)
     clean_title = title.strip()
@@ -1753,6 +1754,9 @@ def write_clip_atomic(
     if origin:
         clip_detail["origin"] = origin
         clip_detail["transcript_complete"] = True
+    if transcription:
+        clip_detail["transcription"] = transcription
+        clip_detail["transcript_complete"] = len(transcription["completed"]) * transcription["batch_ms"] >= duration_ms
     if youtube:
         clip_detail["youtube"] = youtube
     if words:
@@ -1830,6 +1834,179 @@ def _cached_thumbnail(video_id: str) -> str | None:
     except (OSError, http.client.HTTPException):
         pass
     return None
+
+
+def _transcribe_batch(
+    wav_path: Path, model_path: str, start_ms: int, end_ms: int, detail: dict[str, Any],
+) -> tuple[list[WordTok], list[ClipSegment]]:
+    """Use two seconds of context without revising any published sentence."""
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wav:
+        left = max(0, start_ms - 2000)
+        right = min(detail["duration_ms"], end_ms + 2000)
+        wav.setpos(left * 16)
+        frames = wav.readframes((right - left) * 16)
+        if len(frames) != (right - left) * 32:
+            raise MediaError("Incomplete WAV audio")
+    audio = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    offset = left / 1000
+    words = [
+        WordTok(w.text, w.start + offset, min(right / 1000, w.end + offset), w.prob)
+        for w in transcribe_wav_local(audio, model_path)
+        if w.start + offset < right / 1000
+    ]
+    # Claim a short word that straddles the cut on the first pass even
+    # if its midpoint drifts up to 160 ms across it. For the reverse order
+    # (a priority jump), the first published word on the right stays fixed.
+    jitter = 0.16
+    start, end = start_ms / 1000, end_ms / 1000
+    # Anchor to the nearest already published word on each side of this gap.
+    before, after = None, None
+    for item in detail.get("words", []):
+        if item["start_ms"] > end_ms + 2000:
+            break
+        if item["end_ms"] < start_ms - 2000:
+            continue
+        w = WordTok(item["text"], item["start_ms"] / 1000, item["end_ms"] / 1000)
+        midpoint = (w.start + w.end) / 2
+        if midpoint <= start + jitter:
+            before = w
+        elif midpoint >= end - jitter and after is None:
+            after = w
+    if before:
+        anchor = (before.start + before.end) / 2
+        words = [w for w in words if (w.start + w.end) / 2 >= anchor - jitter]
+        cut = max(start, anchor + 0.001)
+        words = merge_word_overlap([before], words, cut)[1:]
+    if after:
+        anchor = (after.start + after.end) / 2
+        earlier = [w for w in words if (w.start + w.end) / 2 < anchor - jitter]
+        edge = [w for w in words if abs((w.start + w.end) / 2 - anchor) <= jitter]
+        joined = merge_word_overlap(edge, [after], min(end, anchor))
+        # The join can keep the new copy of the matching word. In either
+        # case the last word belongs to the previously published batch.
+        words = earlier + joined[:-1]
+
+    owned = []
+    for w in words:
+        if not start - jitter <= (w.start + w.end) / 2 < end + jitter:
+            continue
+        a = max(before.end, w.start) if before else w.start
+        b = min(after.start, w.end) if after else w.end
+        if b > a:
+            owned.append(WordTok(w.text, a, b, w.prob))
+    local = [WordTok(w.text, w.start - offset, w.end - offset, w.prob) for w in owned]
+    segments = segment_words_strategy_d(audio, local, duration_ms=right - left)
+    # Reserve an ID range for each batch, independent of its arrival order.
+    absolute = [
+        ClipSegment(start_ms + s.id, left + s.original_start_ms, left + s.original_end_ms,
+                    left + s.padded_start_ms, left + s.padded_end_ms, s.text)
+        for s in segments
+    ]
+    return owned, absolute
+
+
+def _publish_snapshot(target: Path, detail: dict[str, Any]) -> None:
+    output = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", delete=False, dir=target, prefix=".transcribing-",
+    )
+    temporary = Path(output.name)
+    try:
+        with output:
+            json.dump(detail, output, ensure_ascii=False)
+            output.flush()
+            os.fsync(output.fileno())
+        if (target / ".mora-trashed-v1").exists():
+            raise MediaError("Video moved to Trash")
+        temporary.replace(target / "segments.json")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def transcribe_source(
+    clips_dir: Path, detail: dict[str, Any], wav_path: Path, model_path: str,
+    video_path: Path | None = None,
+) -> dict[str, Any]:
+    """Publish media with the first playable batch, then commit one JSON per batch."""
+    target = clips_dir / detail["id"]
+    published = "transcription" in detail
+    schedule = detail.setdefault("transcription", {"batch_ms": ASR_BATCH_SEC * 1000, "completed": []})
+    step = schedule["batch_ms"]
+    duration = detail["duration_ms"]
+    if not isinstance(step, int) or step <= 0 or step > ASR_BATCH_SEC * 1000:
+        raise ValidationError("Invalid transcription batch size")
+    pending = set(range(math.ceil(duration / step)))
+    finished = set(schedule["completed"])
+    if not finished.issubset(pending):
+        raise ValidationError("Invalid transcription checkpoint")
+    pending -= finished
+    while pending:
+        if (target / ".mora-trashed-v1").exists():
+            raise MediaError("Video moved to Trash")
+        try:
+            priority = int((target / ".transcribe-ms").read_text(encoding="ascii")) // step
+        except (FileNotFoundError, ValueError):
+            priority = None
+        index = priority if priority in pending else min(pending)
+        start = index * step
+        end = min(duration, start + step)
+        words, segments = _transcribe_batch(wav_path, model_path, start, end, detail)
+        pending.remove(index)
+        finished.add(index)
+        schedule["completed"] = sorted(finished)
+        detail["transcript_complete"] = not pending
+        percent = 50 + 49 * len(finished) // (len(finished) + len(pending))
+        if not published and not segments:
+            emit_progress("transcribing", percent)
+            continue
+
+        if not published:
+            write_clip_atomic(
+                clips_dir=clips_dir, clip_id=detail["id"], title=detail["title"],
+                source=detail["source"], kind=detail["kind"], duration_ms=duration,
+                proper_nouns=extract_proper_nouns(segments, detail["title"], detail["youtube"]["channel"]),
+                segments=segments, wav_src_path=wav_path, words=words, youtube=detail["youtube"],
+                video_path=video_path, origin=detail["origin"], transcription=schedule,
+            )
+            detail = json.loads((target / "segments.json").read_text(encoding="utf-8"))
+            schedule = detail["transcription"]
+            published = True
+            wav_path = target / "audio.wav"
+        else:
+            detail["words"].extend(
+                {"text": w.text, "start_ms": round(w.start * 1000), "end_ms": round(w.end * 1000)}
+                for w in words
+            )
+            detail["words"].sort(key=lambda w: w["start_ms"])
+            detail["segments"].extend(asdict(s) for s in segments)
+            detail["segments"].sort(key=lambda s: s["original_start_ms"])
+            nouns = extract_proper_nouns(segments, detail["title"], detail["youtube"]["channel"])
+            detail["proper_nouns"] = sorted(set(detail["proper_nouns"]).union(nouns))
+            _publish_snapshot(target, detail)
+        emit_progress("transcribing", percent, published_batches=len(finished))
+
+    if not published:
+        raise MediaError("No speech detected in the audio")
+    return {
+        **{key: detail[key] for key in ("id", "title", "source", "kind", "duration_ms", "youtube")},
+        "segment_count": len(detail["segments"]), "blindspot_count": 0,
+    }
+
+
+def cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
+    clips_dir = Path(args.clips_dir)
+    target = clips_dir / validate_clip_id(args.clip_id)
+    detail = json.loads((target / "segments.json").read_text(encoding="utf-8"))
+    wav_path = target / "audio.wav"
+    if (detail["id"] != args.clip_id or not detail.get("youtube") or not detail.get("transcription")
+            or verify_wav_16k_mono(wav_path) != detail["duration_ms"]):
+        raise ValidationError("Invalid transcription checkpoint")
+    if packaged_model_requested():
+        model = ensure_base_en_model(progress=lambda pct: emit_progress("model", pct))
+    else:
+        model = resolve_whisper_model()
+    return transcribe_source(clips_dir, detail, wav_path, model)
 
 
 def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
@@ -1927,6 +2104,12 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
         emit_progress("transcribing", 50)
         if model_path is None:
             model_path = resolve_whisper_model(args.whisper_model)
+        if youtube and duration_ms > ASR_BATCH_SEC * 1000:
+            return transcribe_source(clips_dir, {
+                "id": clip_id, "title": title, "source": f"YouTube · {channel}", "kind": kind,
+                "duration_ms": duration_ms, "youtube": youtube,
+                "origin": {"source_id": f"youtube:{info['id']}", "offset_ms": 0},
+            }, wav_path, model_path, video_path)
         words, rms = transcribe_recording(wav_path, model_path)
         if not words:
             raise MediaError("No speech detected in the audio")
@@ -2041,6 +2224,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--kind", default="podcast", help="Clip kind (default: podcast)")
     p_import.add_argument("--whisper-model", default=None, help="Override Whisper model path/name")
 
+    resume = sub.add_parser("resume", help="Continue local transcription from the last published batch")
+    resume.add_argument("--clip-id", required=True)
+    resume.add_argument("--clips-dir", required=True)
+
     p_self = sub.add_parser(
         "self-test",
         help="Transcribe a controlled WAV with the real model and emit JSON text + measurements",
@@ -2058,6 +2245,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = cmd_probe(args)
         elif args.command == "import":
             result = cmd_import(args)
+        elif args.command == "resume":
+            result = cmd_resume(args)
         elif args.command == "self-test":
             result = cmd_self_test(args)
         else:
