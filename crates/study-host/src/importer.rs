@@ -72,13 +72,6 @@ impl WorkerProcess {
     }
 }
 
-// Resource preparation must end with the host just like a running import.
-pub(crate) fn run_helper(cmd: &mut Command) -> std::io::Result<bool> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut worker = WorkerProcess::spawn(cmd)?;
-    worker.wait().map(|status| status.success())
-}
-
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         self.tree.close();
@@ -105,7 +98,6 @@ pub struct ImportConfig {
     pub worker_cmd: Option<PathBuf>,
     pub desktop_data: Option<PathBuf>,
     pub desktop_scratch: Option<PathBuf>,
-    pub tools: Option<crate::tools::Tools>,
     pub probe_timeout: Duration,
     pub import_timeout: Duration,
 }
@@ -117,7 +109,6 @@ impl Default for ImportConfig {
             worker_cmd: None,
             desktop_data: None,
             desktop_scratch: None,
-            tools: None,
             probe_timeout: Duration::from_secs(DEFAULT_PROBE_TIMEOUT_SECS),
             import_timeout: Duration::from_secs(DEFAULT_IMPORT_TIMEOUT_SECS),
         }
@@ -125,17 +116,6 @@ impl Default for ImportConfig {
 }
 
 impl ImportConfig {
-    fn ready(&self) -> Result<Self, ImportError> {
-        let mut config = self.clone();
-        let Some(tools) = &self.tools else { return Ok(config) };
-        let fail = || ImportError::WorkerFailed(
-            "Import tools unavailable. Retry or place the matching mora-worker.tar.xz in Downloads.".into());
-        let data = self.desktop_data.as_deref().ok_or_else(fail)?;
-        let scratch = self.desktop_scratch.as_deref().ok_or_else(fail)?;
-        config.worker_cmd = Some(tools.prepare(data, scratch).map_err(|_| fail())?);
-        Ok(config)
-    }
-
     pub fn from_worker_settings(worker_script: PathBuf, worker_cmd: Option<PathBuf>) -> Self {
         Self {
             worker_script,
@@ -261,11 +241,7 @@ impl ImportManager {
     }
 
     pub(crate) fn storage(&self) -> std::io::Result<crate::storage::Usage> {
-        let mut usage = crate::storage::usage(&self.store, self.config.desktop_data.as_deref())?;
-        if let (Some(data), Some(tools)) = (&self.config.desktop_data, &self.config.tools) {
-            usage.tools = tools.installed(data, false).ok();
-        }
-        Ok(usage)
+        crate::storage::usage(&self.store, self.config.desktop_data.as_deref())
     }
 
     pub(crate) fn clean_storage(&self, target: crate::storage::Target) -> Result<(), ImportError> {
@@ -277,12 +253,6 @@ impl ImportManager {
         let jobs = self.jobs.try_lock().map_err(|_| busy())?;
         if jobs.values().any(|job| job.status == ImportJobStatus::Running) {
             return Err(busy());
-        }
-        if matches!(target, crate::storage::Target::Tools) {
-            let tools = self.config.tools.as_ref().ok_or_else(||
-                ImportError::BadRequest("The bundled worker cannot be removed".into()))?;
-            return tools.installed(data, true).map(|_| ()).map_err(|_|
-                ImportError::Conflict("Cannot verify the installed tools".into()));
         }
         crate::storage::clean(data, target).map_err(|_| ImportError::Conflict("Storage changed or unavailable".into()))
     }
@@ -320,10 +290,7 @@ impl ImportManager {
         let _slot = self.probe_slot.try_lock().map_err(|_| {
             ImportError::Busy("A video lookup is in progress. Try again shortly.".into())
         })?;
-        // Preparation may include a large first download. It has its own
-        // deadline and must finish before the lookup clock starts.
-        let ready = self.config.ready()?;
-        let mut cmd = build_probe_command(&ready, &url);
+        let mut cmd = build_probe_command(&self.config, &url);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -482,13 +449,6 @@ fn run_import_job(
         return;
     }
 
-    let config = match config.ready() {
-        Ok(config) => config,
-        Err(e) => {
-            mark_job_error(&jobs, &job_id, e.to_string());
-            return;
-        }
-    };
     let mut cmd = build_import_command(&config, &req, store.clips_root());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
