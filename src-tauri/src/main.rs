@@ -54,6 +54,12 @@ fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> HttpResponse {
             let mime = match path.rsplit('.').next() {
                 Some("js") => "text/javascript; charset=utf-8",
                 Some("css") => "text/css; charset=utf-8",
+                Some("json" | "txt" | "ogg") => {
+                    let Some(mime) = study_host::router::dictionary_asset_type(&path[1..]) else {
+                        return HttpResponse::error(404, "Asset not found");
+                    };
+                    mime
+                }
                 Some("woff2") => "font/woff2",
                 Some("png") => "image/png",
                 Some("svg") => "image/svg+xml",
@@ -98,6 +104,12 @@ fn main() {
                 .resource_dir()?
                 .join("worker")
                 .join("mora-worker.exe");
+            let manifest = include_str!(concat!(env!("OUT_DIR"), "/worker.json"));
+            let tools = (!manifest.is_empty()).then(|| study_host::tools::Tools {
+                manifest,
+                source: std::env::var("MORA_WORKER_SOURCE").ok()
+                    .or_else(|| option_env!("MORA_WORKER_MIRROR").map(str::to_owned)),
+            });
             let clips = data.join("clips");
             std::fs::create_dir_all(&clips)?;
             let lock = std::fs::File::options()
@@ -117,6 +129,7 @@ fn main() {
                 PathBuf::new(),
                 ImportConfig {
                     worker_cmd: Some(worker),
+                    tools,
                     desktop_data: Some(data),
                     desktop_scratch,
                     ..ImportConfig::default()

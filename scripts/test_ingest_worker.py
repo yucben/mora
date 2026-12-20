@@ -308,6 +308,48 @@ class TestWholeSource(unittest.TestCase):
         self.assertEqual(words[-1].start, 119 * 60)
 
 
+class TestProgressiveSource(unittest.TestCase):
+    def test_both_publication_orders_keep_drifting_words_and_repetitions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "short.wav"
+            _write_test_wav(path, duration_sec=10)
+            for shift in (-0.06, 0.06):
+                runs = [
+                    [iw.WordTok("Go", 4.55, 4.75),
+                     iw.WordTok("go", 4.96 + shift, 5.04 + shift)],
+                    [iw.WordTok("Go,", 1.55, 1.75),
+                     iw.WordTok("go", 1.96 - shift, 2.04 - shift),
+                     iw.WordTok("now.", 2.2, 2.4)],
+                ]
+                for order in ((0, 1), (1, 0)):
+                    detail = {"duration_ms": 10000, "words": []}
+                    for index in order:
+                        with mock.patch.object(iw, "transcribe_wav_local", return_value=runs[index]):
+                            words, segments = iw._transcribe_batch(
+                                path, "mock", index * 5000, (index + 1) * 5000, detail)
+                        detail["words"].extend({
+                            "text": w.text, "start_ms": round(w.start * 1000),
+                            "end_ms": round(w.end * 1000),
+                        } for w in words)
+                        for segment in segments:
+                            self.assertGreaterEqual(segment.original_start_ms, 0)
+                            self.assertLessEqual(segment.original_end_ms, 10000)
+                    result = sorted(detail["words"], key=lambda w: w["start_ms"])
+                    self.assertEqual([w["text"] for w in result], ["Go", "go", "now."])
+
+    def test_interrupted_snapshot_keeps_published_text_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "clip"
+            target.mkdir()
+            old = {"transcription": {"completed": [0]}, "segments": [{"text": "Still here."}]}
+            iw._publish_snapshot(target, old)
+            with mock.patch.object(Path, "replace", side_effect=OSError("out of space")):
+                with self.assertRaises(OSError):
+                    iw._publish_snapshot(target, {"transcription": {"completed": [0, 1]}})
+            self.assertEqual(json.loads((target / "segments.json").read_text()), old)
+            self.assertEqual(list(target.parent.glob(".transcribing-*")), [])
+
+
 class TestAudioTrackSelection(unittest.TestCase):
     def test_prefers_original_english_hls_over_higher_bitrate_foreign_dubs(self) -> None:
         formats = [

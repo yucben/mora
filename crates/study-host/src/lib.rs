@@ -3,5 +3,6 @@
 pub mod importer;
 pub mod router;
 pub mod scratch;
+pub mod tools;
 mod storage;
 mod coach;
