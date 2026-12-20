@@ -20,6 +20,12 @@ test('dictionary entries resolve to a usable headword with American IPA', async 
   assert.deepEqual((await read('constructorz', 'constructorz')).senses, []);
 });
 
+test('articles explain their use in Chinese, including when to use an', async () => {
+  assert.match((await read('An hour', 'An')).senses[0], /不定冠词.*一个.*元音.*an hour/);
+  assert.match((await read('a book', 'a')).senses[0], /不定冠词.*辅音/);
+  assert.match((await read('the book', 'the')).senses[0], /^定冠词/);
+});
+
 test('phrases match the clicked occurrence across speech boundaries but stop at punctuation', async () => {
   const word = await read('I was running', 'running', { next: 'late for work.' });
   assert.equal(word.lemma, 'run');
