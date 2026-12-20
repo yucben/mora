@@ -38,7 +38,7 @@ fn ordinary(meta: &fs::Metadata) -> bool {
     !meta.is_symlink()
 }
 
-fn directory(path: &Path) -> Result<bool, CoreError> {
+pub(super) fn directory(path: &Path) -> Result<bool, CoreError> {
     match path.symlink_metadata() {
         Ok(meta) if ordinary(&meta) && meta.is_dir() => Ok(true),
         Ok(_) => Err(unexpected()),

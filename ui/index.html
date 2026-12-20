@@ -95,6 +95,13 @@
           <span class="clip-badge-seg mono" id="topbar-seg-counter" data-testid="segment-counter">--/--</span>
         </button>
         <div class="seg-nav-group">
+          <div id="study-progress" hidden>
+            <label class="icon-mini">
+              <input type="checkbox" id="segment-complete" data-testid="segment-complete">
+              <span id="completion-label"></span>
+            </label>
+            <span class="mono" id="stage-count" data-testid="stage-count" aria-live="polite"></span>
+          </div>
           <button type="button" class="icon-mini mono" id="prev-seg-btn" data-testid="prev-seg-btn" title="上一句段 (Alt+←)" aria-label="上一句段"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg></button>
           <button type="button" class="icon-mini mono" id="next-seg-btn" data-testid="next-seg-btn" title="下一句段 (Alt+→)" aria-label="下一句段"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg></button>
         </div>

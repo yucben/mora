@@ -544,6 +544,55 @@ def verify_draft_after_list_failure(browser, base_url: str) -> None:
         page.close()
 
 
+def verify_progress(browser, base_url: str) -> None:
+    page = browser.new_page(viewport={"width": 1024, "height": 768})
+    try:
+        page.goto(base_url, wait_until="networkidle")
+        check = page.get_by_test_id("segment-complete")
+        count = page.get_by_test_id("stage-count")
+        expect(check).to_be_hidden()
+        for stage in (2, 3, 4):
+            page.keyboard.press(f"Control+{stage}")
+            expect(check).not_to_be_checked()
+            expect(count).to_have_text("0/4 · 0%")
+            check.check()
+            expect(count).to_have_text("1/4 · 25%")
+        page.screenshot(path=SHOT_DIR / "progress-recite.png")
+
+        page.reload(wait_until="networkidle")
+        expect(check).to_be_checked()
+        page.get_by_test_id("locale-toggle").click()
+        expect(page.get_by_text("Segment complete", exact=True)).to_be_visible()
+        page.get_by_test_id("next-seg-btn").click()
+        expect(check).not_to_be_checked()
+        expect(count).to_have_text("1/4 · 25%")
+        page.get_by_test_id("prev-seg-btn").click()
+        expect(check).to_be_checked()
+        page.keyboard.press("Control+1")
+        row = page.get_by_test_id("clip-item-" + CLIP_FIXTURES[0]["id"])
+        expect(row.locator(".clip-progress")).to_have_text(
+            "Blind 1/4 · 25% Deep 1/4 · 25% Recite 1/4 · 25%"
+        )
+        page.screenshot(path=SHOT_DIR / "progress-library.png")
+
+        # A failed write must leave the confirmed state intact.
+        page.keyboard.press("Control+2")
+        page.route("**/progress", lambda r: r.fulfill(status=503), times=1)
+        check.click()
+        expect(page.get_by_test_id("status-message")).to_contain_text("Couldn’t save progress")
+        for stage in (2, 3, 4):
+            page.keyboard.press(f"Control+{stage}")
+            expect(check).to_be_checked()
+            check.uncheck()
+            expect(count).to_have_text("0/4 · 0%")
+        page.keyboard.press("Control+1")
+        expect(row.locator(".clip-progress")).to_have_text(
+            "Blind 0/4 · 0% Deep 0/4 · 0% Recite 0/4 · 0%"
+        )
+    finally:
+        page.close()
+
+
 def verify_slice_during_import(page, base_url: str) -> None:
     original, imported = CLIP_FIXTURES
     metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
@@ -823,6 +872,7 @@ def verify_microphone(page, base_url: str) -> None:
     assert analysis.value.request.sizes()["requestBodySize"] == 240 * SAMPLE_RATE * 4 < 16 * 1024**2
     expect(record).to_be_enabled()
     expect(page.locator("#playback-self-btn")).to_be_enabled()
+    expect(page.get_by_test_id("segment-complete")).not_to_be_checked()
 
 
 def verify_microphone_input(browser, base_url: str, console_errors: list[str], page_errors: list[str]) -> None:
@@ -1202,7 +1252,7 @@ def main() -> None:
             descriptor = tmp_clips / CLIP_FIXTURES[1]["id"] / "segments.json"
             saved = descriptor.read_bytes()
             descriptor.write_bytes(b'{"segments":[')
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(base_url, wait_until="domcontentloaded")
             expect(page.get_by_test_id("unreadable-clips")).to_contain_text(CLIP_FIXTURES[1]["id"])
             expect(page.get_by_test_id(f"clip-item-{interview_id}")).to_have_attribute("aria-current", "true")
             page.screenshot(path=str(SHOT_DIR / "library-recovery.png"))
@@ -1211,6 +1261,7 @@ def main() -> None:
             expect(page.get_by_test_id("unreadable-clips")).to_have_count(0)
             expect(page.get_by_test_id("clip-item-" + CLIP_FIXTURES[1]["id"])).to_be_visible()
 
+            verify_progress(browser, base_url)
             verify_draft_after_list_failure(browser, base_url)
             verify_slice_during_import(page, base_url)
             clear_study_session(page)
@@ -1400,6 +1451,9 @@ def main() -> None:
                 assert notes_file.read_bytes() == original_notes
             expect(page.get_by_test_id("status-message")).to_contain_text("听写通过")
 
+            expect(page.get_by_test_id("segment-complete")).not_to_be_checked()
+            expect(page.get_by_test_id("stage-count")).to_have_text("0/4 · 0%")
+
             # Soft-gate unlock resets on Alt+ArrowRight
             page.keyboard.press("Alt+u")
             page.wait_for_function(
@@ -1425,6 +1479,7 @@ def main() -> None:
                 "() => (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('习语') || (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('语速')",
                 timeout=3000,
             )
+            expect(page.get_by_test_id("segment-complete")).not_to_be_checked()
             expect(page.locator(".deep-active-text")).to_have_css("font-size", "29px")
             expect(page.locator(".weak-form-note").first).to_have_css("font-size", "16px")
             wf_cards = page.locator('[data-testid="coach-weak-forms"] .weak-form-phrase').all_inner_texts()

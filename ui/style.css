@@ -282,6 +282,17 @@ kbd {
 .clip-badge:hover .clip-badge-title { color: var(--accent); }
 .clip-badge-seg { flex-shrink: 0; font-size: .9375rem; color: var(--secondary); }
 .seg-nav-group { gap: .125rem; flex-shrink: 0; }
+#study-progress {
+  display: flex;
+  align-items: center;
+  margin-right: .5rem;
+  gap: .375rem;
+  color: var(--secondary);
+  font-size: .875rem;
+}
+#study-progress label, #segment-complete { cursor: pointer; }
+#segment-complete { width: 1rem; height: 1rem; margin: 0 .125rem 0 0; }
+#study-progress:has(:checked) label { color: var(--accent); }
 .seg-nav-group svg { width: 1.25rem; height: 1.25rem; }
 
 .waveform-inner {
@@ -505,6 +516,9 @@ button.pill:hover:not(:disabled) {
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
+
+.clip-progress { font-size: .875rem; color: var(--accent); font-variant-numeric: tabular-nums; }
+.clip-progress:empty { display: none; }
 
 .clip-row-source {
   font-size: .9375rem;
@@ -1965,6 +1979,9 @@ button.pill:hover:not(:disabled) {
 }
 
 @media (max-width: 35rem) {
+  .track-heading:has(#study-progress:not([hidden])) { flex-wrap: wrap; gap: 0; }
+  .seg-nav-group:has(#study-progress:not([hidden])) { width: 100%; }
+  #study-progress { margin-right: auto; }
   .topbar { padding-inline: .75rem; }
   .brand-lockup { font-size: 1rem; }
   .stage-tab, .is-bilingual .stage-tab { padding-inline: .5rem; }

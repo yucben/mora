@@ -103,6 +103,7 @@ pub enum Route {
         seg_id: u32,
         level: u8,
     },
+    SetProgress { id: ClipId },
     GradeSegment {
         id: ClipId,
         seg_id: u32,
@@ -452,6 +453,9 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 level: parse_u8_range(&query, "level", 1, 1, 4)?,
             })
         }
+        (HttpMethod::Put, ["api", "clips", id, "progress"]) => Ok(Route::SetProgress {
+            id: parse_clip_id(id)?,
+        }),
         (HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "grade"]) => {
             Ok(Route::GradeSegment {
                 id: parse_clip_id(id)?,
@@ -594,6 +598,7 @@ struct ClipsListResponse {
 
 #[derive(Serialize)]
 struct ClipDetailResponse {
+    progress: Option<study_core::store::ClipProgress>,
     library_key: String,
     clip: ClipDetail,
     waveform_peaks: Vec<f32>,
@@ -768,6 +773,7 @@ pub fn dispatch(
             HttpResponse::json(
                 200,
                 &ClipDetailResponse {
+                    progress: ctx.store.progress(&clip).ok(),
                     library_key: ctx.store.library_key(),
                     clip,
                     waveform_peaks,
@@ -839,6 +845,26 @@ pub fn dispatch(
                     word_count: count_words(&seg.text),
                 },
             )
+        }
+        Route::SetProgress { id } => {
+            #[derive(Deserialize)]
+            struct Change {
+                library_key: String,
+                key: String,
+                stage: study_core::model::StudyStage,
+                complete: bool,
+            }
+            let req: Change = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            if req.library_key != ctx.store.library_key() {
+                return HttpResponse::error(409, "study library changed");
+            }
+            match ctx.store.set_complete(&id, &req.key, req.stage, req.complete) {
+                Ok(progress) => HttpResponse::json(200, &progress),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
         }
         Route::GradeSegment { id, seg_id } => {
             let req: GradeRequest = match serde_json::from_slice(body) {
@@ -1149,6 +1175,8 @@ print(json.dumps({
         .unwrap();
 
         let detail = ClipDetail {
+            origin: None,
+            transcript_complete: true,
             id: ClipId::parse("sample-clip").unwrap(),
             title: "Sample Clip".into(),
             source: "Test Feed".into(),
@@ -1157,6 +1185,7 @@ print(json.dumps({
             proper_nouns: vec!["Robin".into()],
             segments: vec![
                 Segment {
+                    revision: 0,
                     id: 1,
                     original_start_ms: 0,
                     original_end_ms: 1500,
@@ -1165,6 +1194,7 @@ print(json.dumps({
                     text: "for having me.".into(),
                 },
                 Segment {
+                    revision: 0,
                     id: 2,
                     original_start_ms: 2000,
                     original_end_ms: 4200,
@@ -1218,6 +1248,48 @@ print(json.dumps({
         assert_eq!(dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None).status, 200);
         assert_eq!(fs::read(marker.join("extra")).unwrap(), b"keep");
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn progress_rejects_marks_and_undo_from_another_library_with_the_same_clip() {
+        let (base_a, a) = setup_fixture("progress-a");
+        let (base_b, b) = setup_fixture("progress-b");
+        let detail = |ctx: &AppContext| {
+            let response = dispatch(ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None);
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+        };
+        let old = detail(&a);
+        let current = detail(&b);
+        assert_eq!(old["progress"]["keys"], current["progress"]["keys"]);
+        assert_ne!(old["library_key"], current["library_key"]);
+
+        let put = |request: &serde_json::Value| {
+            let body = serde_json::to_vec(request).unwrap();
+            dispatch(&b, &HttpMethod::Put, "/api/clips/sample-clip/progress", &body, None).status
+        };
+        let path = b.store.clips_root().join(".mora-progress-v1.json");
+        let mut request = serde_json::json!({
+            "key": old["progress"]["keys"][0], "stage": "BlindDictation", "complete": true
+        });
+        request["library_key"] = old["library_key"].clone();
+        assert_eq!(put(&request), 409);
+        request.as_object_mut().unwrap().remove("library_key");
+        assert_eq!(put(&request), 400);
+        assert!(!path.exists());
+
+        request["library_key"] = current["library_key"].clone();
+        assert_eq!(put(&request), 200);
+        let before = fs::read(&path).unwrap();
+        request["library_key"] = old["library_key"].clone();
+        request["complete"] = false.into();
+        assert_eq!(put(&request), 409);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        request["complete"] = true.into();
+        request["key"] = old["progress"]["keys"][1].clone();
+        assert_eq!(put(&request), 409);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(base_a).unwrap();
+        fs::remove_dir_all(base_b).unwrap();
     }
 
     #[test]
