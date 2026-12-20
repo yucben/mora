@@ -60,6 +60,9 @@ jobs:
       - name: Install Playwright Chromium
         run: uv run --with playwright playwright install --with-deps --only-shell chromium
 
+      - name: Verify resumable transcription in an isolated library
+        run: uv run --with playwright python3 scripts/verify_transcription.py
+
       - name: Run browser verification
         run: |
           uv run --with playwright python3 scripts/verify_e2e.py
