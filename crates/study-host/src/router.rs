@@ -1202,11 +1202,12 @@ print(json.dumps({
         assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
         assert!(clip.join(".mora-trashed-v1").is_dir());
         assert_eq!(get("/api/clips/sample-clip").status, 404);
-        // Even a complete frame is insufficient if a sentence starts beyond
-        // the available audio. The second sentence starts at frame 32,000.
-        for data_size in [0, 2, 64_000, before[0].len() as u32] {
+        // The second sentence occupies 2000..4200 ms at 16 kHz.
+        let start = 2000 * 16;
+        let end = 4200 * 16;
+        for frames in [0, 1, start, start + 1, end - 1, before[0].len() as u32 / 2] {
             let mut invalid = before[0].clone();
-            invalid[40..44].copy_from_slice(&data_size.to_le_bytes());
+            invalid[40..44].copy_from_slice(&(frames * 2).to_le_bytes());
             fs::write(&audio, invalid).unwrap();
             assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
             assert!(clip.join(".mora-trashed-v1").is_dir());
@@ -1220,9 +1221,12 @@ print(json.dumps({
             assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
             assert!(clip.join(".mora-trashed-v1").is_dir());
         }
-        // A one-frame difference from the metadata duration is harmless.
-        fs::write(&audio, &streamed[..streamed.len() - 2]).unwrap();
+        // Trailing silence is optional. Saving a note needs the full sentence.
+        fs::write(&audio, &streamed[..44 + end as usize * 2]).unwrap();
         assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        let notes = "/api/clips/sample-clip/segments/2/notes";
+        let body = br#"{"selected_text":"so demoralizing"}"#;
+        assert_eq!(dispatch(&restarted, &HttpMethod::Post, notes, body, None).status, 201);
         assert_eq!(request(&restarted, HttpMethod::Put, url).status, 200);
         fs::write(audio, &before[0]).unwrap();
         for _ in 0..2 {

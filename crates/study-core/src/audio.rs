@@ -113,21 +113,26 @@ impl<R: Read + Seek> PcmReader<R> {
         Ok(WavAudio { sample_rate: self.sample_rate, samples })
     }
 
-    fn frame_at(&self, ms: u32) -> u64 {
-        (ms as u64 * self.sample_rate as u64 / 1000).min(self.frames)
-    }
-
     fn window(&mut self, win: LoopWindow) -> Result<WavAudio, CoreError> {
-        self.read(self.frame_at(win.start_ms), self.frame_at(win.end_ms))
+        let frame = |ms: u32| (ms as u64 * self.sample_rate as u64 / 1000).min(self.frames);
+        self.read(frame(win.start_ms), frame(win.end_ms))
     }
+}
+
+fn pcm_duration_ms(frames: u64, sample_rate: u32) -> u32 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    (frames * 1000 / sample_rate as u64) as u32
 }
 
 impl WavAudio {
     /// Restoration requires a complete, playable file. Normal reads can still
     /// use the available frames of a partial recording.
-    pub(crate) fn validate_file(path: impl AsRef<Path>, last_start_ms: u32) -> Result<(), CoreError> {
+    pub(crate) fn validate_file(path: impl AsRef<Path>, last_end_ms: u32) -> Result<(), CoreError> {
         let reader = PcmReader::open(File::open(path)?)?;
-        if reader.truncated || reader.frame_at(last_start_ms) == reader.frames {
+        let duration = pcm_duration_ms(reader.frames, reader.sample_rate);
+        if reader.truncated || reader.frames == 0 || last_end_ms > duration {
             return Err(CoreError::Parse("invalid or incomplete WAV".into()));
         }
         Ok(())
@@ -152,16 +157,13 @@ impl WavAudio {
         select: impl FnOnce(u32) -> LoopWindow,
     ) -> Result<(LoopWindow, Self), CoreError> {
         let mut reader = PcmReader::open(File::open(path)?)?;
-        let duration = (reader.frames * 1000 / reader.sample_rate as u64) as u32;
+        let duration = pcm_duration_ms(reader.frames, reader.sample_rate);
         let win = select(duration);
         Ok((win, reader.window(win)?))
     }
 
     pub fn duration_ms(&self) -> u32 {
-        if self.sample_rate == 0 {
-            return 0;
-        }
-        ((self.samples.len() as u64 * 1000) / (self.sample_rate as u64)) as u32
+        pcm_duration_ms(self.samples.len() as u64, self.sample_rate)
     }
 }
 

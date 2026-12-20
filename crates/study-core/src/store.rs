@@ -97,8 +97,8 @@ impl ClipStore {
             fs::create_dir(marker)?;
         } else {
             // Keep the marker if the clip would break the active library.
-            let last_start_ms = clip.segments.iter().map(|s| s.original_start_ms).max().unwrap_or(0);
-            WavAudio::validate_file(self.audio_path(id)?, last_start_ms)?;
+            let last_end_ms = clip.segments.iter().map(|s| s.original_end_ms).max().unwrap_or(0);
+            WavAudio::validate_file(self.audio_path(id)?, last_end_ms)?;
             let notes = dir.join("blindspots.md");
             if notes.try_exists()? {
                 fs::read_to_string(notes)?;
