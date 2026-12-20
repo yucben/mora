@@ -509,6 +509,41 @@ def verify_model_download(page, tmp_dir: Path) -> None:
     expect(error).to_have_count(0)
 
 
+def clear_study_session(page) -> None:
+    page.evaluate("""() => {
+        for (const key of Object.keys(localStorage)) {
+            if (key.startsWith('mora.study.')) localStorage.removeItem(key);
+        }
+    }""")
+
+
+def verify_draft_after_list_failure(browser, base_url: str) -> None:
+    # Start with no cached library identity. Both the startup and post-import lists fail.
+    page = browser.new_page()
+    try:
+        imported = CLIP_FIXTURES[1]
+        metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
+        page.route("**/api/clips", lambda route: route.fulfill(status=503, json={"error": "unavailable"}), times=2)
+        page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
+        page.route("**/api/import/clip", lambda route: route.fulfill(json={"status": "done", "clip": imported}), times=1)
+        page.goto(base_url, wait_until="networkidle")
+        page.get_by_test_id("toggle-import-btn").click()
+        page.get_by_test_id("yt-url-input").fill("https://www.youtube.com/watch?v=fictclip004")
+        page.get_by_test_id("yt-probe-btn").click()
+        with page.expect_response("**/api/clips") as refresh:
+            page.get_by_test_id("yt-import-submit-btn").click()
+        assert refresh.value.status == 503
+        expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        page.get_by_test_id("start-blind-btn").click()
+        draft = page.get_by_test_id("dictation-input")
+        draft.fill("check my draft")
+        page.reload(wait_until="networkidle")
+        expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        expect(draft).to_have_value("check my draft")
+    finally:
+        page.close()
+
+
 def verify_slice_during_import(page, base_url: str) -> None:
     original, imported = CLIP_FIXTURES
     metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
@@ -1061,16 +1096,13 @@ def main() -> None:
             expect(page.get_by_test_id("unreadable-clips")).to_have_count(0)
             expect(page.get_by_test_id("clip-item-" + CLIP_FIXTURES[1]["id"])).to_be_visible()
 
+            verify_draft_after_list_failure(browser, base_url)
             verify_slice_during_import(page, base_url)
+            clear_study_session(page)
             verify_microphone(page, base_url)
             verify_microphone_input(browser, base_url, console_errors, page_errors)
 
-            # Separate the fresh-profile assertions from prior microphone practice.
-            page.evaluate("""() => {
-                for (const key of Object.keys(localStorage)) {
-                    if (key.startsWith('mora.study.')) localStorage.removeItem(key);
-                }
-            }""")
+            clear_study_session(page)
             # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)
             page.goto(base_url, wait_until="networkidle")
             page.wait_for_selector('[data-testid="locale-toggle"]')

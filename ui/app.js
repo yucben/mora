@@ -475,13 +475,7 @@ const api = {
   async listClips() {
     const data = await apiJson('/api/clips');
     state.unreadableClips = Array.isArray(data.unreadable) ? data.unreadable : [];
-    // A refresh after importing may be the first successful library request.
-    if (data.library_key && state.libraryKey !== data.library_key) {
-      state.libraryKey = data.library_key;
-      state.session = studySession(state.libraryKey, () => {
-        setStatus(t('status.sessionOnly'), 'error', 6000);
-      });
-    }
+    useStudyLibrary(data.library_key);
     return data;
   },
   getClip: (id) => apiJson(`/api/clips/${enc(id)}`),
@@ -1349,6 +1343,14 @@ async function init() {
   }
 }
 
+function useStudyLibrary(key) {
+  if (!key || state.libraryKey === key) return;
+  state.libraryKey = key;
+  state.session = studySession(key, () => {
+    setStatus(t('status.sessionOnly'), 'error', 6000);
+  });
+}
+
 function rememberPosition() {
   state.session.remember(state.clip, currentSegment(), state.stage);
 }
@@ -1366,6 +1368,8 @@ async function selectClip(clipId, opts = {}) {
     if (data?.clip?.id !== clipId || !Array.isArray(data.clip.segments)) {
       throw new Error(t('status.invalidClip'));
     }
+    // An imported clip can open even when both library list requests failed.
+    useStudyLibrary(data.library_key);
     if (opts.fromImport) state.stage1RevealText = false;
     state.activeClipId = clipId;
     state.clip = data.clip;

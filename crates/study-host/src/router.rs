@@ -574,6 +574,7 @@ struct ClipsListResponse {
 
 #[derive(Serialize)]
 struct ClipDetailResponse {
+    library_key: String,
     clip: ClipDetail,
     waveform_peaks: Vec<f32>,
     blindspots: Vec<BlindSpot>,
@@ -729,6 +730,7 @@ pub fn dispatch(
             HttpResponse::json(
                 200,
                 &ClipDetailResponse {
+                    library_key: ctx.store.library_key(),
                     clip,
                     waveform_peaks,
                     blindspots,
@@ -1275,6 +1277,7 @@ print(json.dumps({
         let detail = dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None);
         assert_eq!(detail.status, 200);
         let dv: serde_json::Value = serde_json::from_slice(&detail.body).unwrap();
+        assert_eq!(dv["library_key"], key);
         assert_eq!(dv["waveform_peaks"].as_array().unwrap().len(), 240);
 
         // 3. Segment WAV at 1.0x and 0.8x WSOLA
