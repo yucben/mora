@@ -1052,6 +1052,67 @@ def verify_trash_during_playback(page, clip_id):
     page.wait_for_function("window.audioStarts === 1")
 
 
+def verify_empty_trash(page, base_url, clip_id):
+    toggle = page.get_by_test_id("toggle-trash")
+    empty = page.get_by_test_id("empty-trash")
+    confirm = page.get_by_test_id("confirm-empty-trash")
+    cancel = page.get_by_test_id("cancel-empty-trash")
+    restore = page.get_by_test_id("restore-" + clip_id)
+    trash = base_url + "/api/trash"
+
+    page.get_by_test_id("clip-item-" + clip_id).click()
+    expect(page.get_by_test_id("clip-item-" + clip_id)).to_have_attribute("aria-current", "true")
+    page.keyboard.press("Control+2")
+    page.get_by_test_id("dictation-input").fill("draft in Trash")
+    page.keyboard.press("Control+1")
+    page.get_by_test_id("trash-" + clip_id).click()
+    expect(restore).to_be_visible()
+    before = page.request.get(trash).json()
+    assert [item["id"] for item in before] == [clip_id]
+
+    empty.press("Enter")
+    expect(cancel).to_be_focused()
+    expect(page.get_by_test_id("trash-list")).to_contain_text("永久清空回收站 (1)")
+    cancel.press("Enter")
+    expect(empty).to_be_focused()
+    empty.dblclick()
+    expect(confirm).to_be_visible()
+    page.reload(wait_until="networkidle")
+    toggle.click()
+    expect(empty).to_be_visible()
+    expect(confirm).to_be_hidden()
+    assert page.request.get(trash).json() == before
+
+    # A mismatched response cannot prove deletion. Keep the draft and ask again.
+    def has_draft():
+        return page.evaluate("""() => Object.values(localStorage).includes(JSON.stringify("draft in Trash"))""")
+
+    page.route(trash, lambda route: route.fulfill(json={"deleted": ["unexpected"]}), times=1)
+    empty.click()
+    confirm.click()
+    expect(page.locator("#status-message.is-error")).to_be_visible()
+    expect(confirm).to_be_hidden()
+    expect(restore).to_be_enabled()
+    assert has_draft()
+
+    # Hold the real DELETE while the user presses the button twice.
+    pending = []
+    page.route(trash, pending.append)
+    empty.click()
+    with page.expect_request(trash):
+        confirm.evaluate("button => { button.click(); button.click(); }")
+    expect(empty).to_be_disabled()
+    expect(restore).to_be_disabled()
+    assert pending[0].request.method == "DELETE"
+    assert pending[0].request.post_data_json == {"items": [{"id": clip_id, "token": before[0]["token"]}]}
+    pending[0].continue_()
+    expect(page.get_by_test_id("trash-list")).to_contain_text("回收站为空")
+    assert len(pending) == 1
+    expect(empty).to_have_count(0)
+    assert page.request.get(trash).json() == []
+    assert not has_draft()
+
+
 def main() -> None:
     if not HOST_BIN.exists():
         raise FileNotFoundError(f"Release binary missing: {HOST_BIN}. Run `cargo build --workspace --release` first.")
@@ -1491,6 +1552,7 @@ def main() -> None:
             page.get_by_test_id("restore-" + interview_id).click()
             expect(page.get_by_test_id("clip-item-" + interview_id)).to_have_attribute("aria-current", "true")
 
+            verify_empty_trash(page, base_url, imported)
             browser.close()
 
         rss_kb = read_proc_rss_kb(proc.pid)

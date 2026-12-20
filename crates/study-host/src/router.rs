@@ -12,7 +12,7 @@ use study_core::audio::{
 use study_core::cues::{build_recall_cues, count_words, hint_for_level, DeepCoach, OfflineHeuristicCoach};
 use study_core::diff::grade_dictation;
 use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport, LoopWindow};
-use study_core::store::ClipStore;
+use study_core::store::{ClipStore, TrashItem};
 use study_core::notes::{ReviewStatus, StudyNote};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -79,6 +79,7 @@ pub enum Route {
     Health,
     ListClips,
     ListTrash,
+    EmptyTrash,
     SetTrashed { id: ClipId, trashed: bool },
     GetClip {
         id: ClipId,
@@ -188,6 +189,9 @@ impl HttpResponse {
             | CoreError::InvalidRange { .. } => 400,
             CoreError::NotFound(_) | CoreError::InvalidSegmentId(_) => 404,
             CoreError::AlreadyExists(_) => 409,
+            CoreError::PartialDeletion { deleted, reason } => {
+                return Self::json(500, &serde_json::json!({ "error": reason, "deleted": deleted }));
+            }
             CoreError::Parse(_) | CoreError::Io(_) => 500,
         };
         Self::error(status, err.to_string())
@@ -413,6 +417,7 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
 
     match (method, parts.as_slice()) {
         (HttpMethod::Get, ["api", "trash"]) => Ok(Route::ListTrash),
+        (HttpMethod::Delete, ["api", "trash"]) => Ok(Route::EmptyTrash),
         (HttpMethod::Put | HttpMethod::Delete, ["api", "trash", id]) => Ok(Route::SetTrashed {
             id: parse_clip_id(id)?,
             trashed: *method == HttpMethod::Put,
@@ -517,6 +522,12 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
         }
         _ => Err(HttpResponse::error(404, format!("route not found: {path}"))),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyTrashRequest {
+    items: Vec<TrashItem>,
 }
 
 #[derive(Deserialize)]
@@ -711,6 +722,16 @@ pub fn dispatch(
             Ok(items) => HttpResponse::json(200, &items),
             Err(e) => HttpResponse::from_core_error(e),
         },
+        Route::EmptyTrash => {
+            let req: EmptyTrashRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            match ctx.store.empty_trash(req.items) {
+                Ok(deleted) => HttpResponse::json(200, &serde_json::json!({ "deleted": deleted })),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
+        }
         Route::SetTrashed { id, trashed } => match ctx.store.set_trashed(&id, trashed) {
             Ok(()) => HttpResponse::json(200, &serde_json::json!({ "trashed": trashed })),
             Err(e) => HttpResponse::from_core_error(e),
@@ -1653,8 +1674,32 @@ print(json.dumps({
         assert_eq!(note["status"], "pending");
         let url = format!("/api/notes/{}", note["id"].as_str().unwrap());
         let audio_url = format!("{url}/audio.wav");
+        let move_clip = |method| dispatch(&ctx, &method, "/api/trash/sample-clip", &[], None);
+        let confirmation = || {
+            let response = dispatch(&ctx, &HttpMethod::Get, "/api/trash", &[], None);
+            let trash: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert!(trash[0]["token"].is_string());
+            serde_json::to_vec(&serde_json::json!({
+                "items": [{"id": trash[0]["id"], "token": trash[0]["token"]}]
+            })).unwrap()
+        };
+        let empty = |body: &[u8]| dispatch(&ctx, &HttpMethod::Delete, "/api/trash", body, None);
+        assert_eq!(move_clip(HttpMethod::Put).status, 200);
+        let stale = confirmation();
+        assert_eq!(move_clip(HttpMethod::Delete).status, 200);
+        assert_eq!(empty(&stale).status, 409);
+        assert_eq!(move_clip(HttpMethod::Put).status, 200);
+        assert_eq!(empty(b"").status, 400);
+        assert_eq!(empty(br#"{"items":[{"id":"sample-clip"}]}"#).status, 400);
+        assert_eq!(empty(br#"{"items":[]}"#).status, 409);
+        assert_eq!(empty(&stale).status, 409);
+        let current = confirmation();
+        let result = empty(&current);
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body, br#"{"deleted":["sample-clip"]}"#);
+        assert!(!base.join("data/clips/sample-clip").exists());
+        assert_eq!(empty(&current).status, 409);
         drop(ctx);
-        fs::remove_dir_all(base.join("data/clips/sample-clip")).unwrap();
 
         let ctx = AppContext::new(base.join("data/clips"), base.join("ui"));
         let get = |url| dispatch(&ctx, &HttpMethod::Get, url, &[], None);

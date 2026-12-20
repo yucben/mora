@@ -498,6 +498,15 @@ const api = {
   getSegmentCoach: (clipId, segId) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/coach`),
   listTrash: () => apiJson('/api/trash'),
+  async emptyTrash(items) {
+    // Even a failed batch can report clips already deleted.
+    const response = await fetch('/api/trash', {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items }),
+    });
+    const { deleted } = await response.json();
+    return { ok: response.ok, deleted };
+  },
   setTrashed: (id, trashed) => apiJson('/api/trash/' + enc(id), {
     method: trashed ? 'PUT' : 'DELETE',
   }),
@@ -1691,11 +1700,11 @@ async function requestPeek(level) {
 
   try {
     const data = await api.getSegmentHint(state.activeClipId, seg.id, clamped);
-    state.hintCache.set(cacheKey, data);
     // Strict async race guard: NEVER write into DOM if Alt was already released or segment changed!
     if (seq !== state.peekSeq || !state.altHeld || state.stage !== 2 || state.spoiler.mode !== 'peeking') {
       return;
     }
+    state.hintCache.set(cacheKey, data);
     state.spoiler = { mode: 'peeking', level: clamped, text: data.hint_text || '', loading: false };
     updateStage2SpoilerDom();
   } catch (err) {
@@ -2375,8 +2384,12 @@ async function toggleTrash() {
   }
 }
 
+function trashActionDisabled() {
+  return state.trashBusy || isYtImportRunning() || state.ytImport.submitting;
+}
+
 async function changeTrash(id, trashed) {
-  if (state.trashBusy || isYtImportRunning() || state.ytImport.submitting) return;
+  if (trashActionDisabled()) return;
   state.trashBusy = true;
   let committed = false;
   try {
@@ -2436,18 +2449,86 @@ function trashAction(clip, trashed) {
     type: 'button', className: 'btn btn-ghost',
     text: label, 'aria-label': label + ' · ' + (clip.title || clip.id),
     dataset: { testid: (trashed ? 'trash-' : 'restore-') + clip.id },
-    disabled: state.trashBusy || isYtImportRunning() || state.ytImport.submitting,
+    disabled: trashActionDisabled(),
     onClick: () => changeTrash(clip.id, trashed),
   });
+}
+
+async function emptyTrash(snapshot) {
+  if (trashActionDisabled() || state.trash !== snapshot) return;
+  state.trashBusy = true;
+  renderStageContent();
+  try {
+    const items = snapshot.map(({ id, token }) => ({ id, token }));
+    const { ok, deleted } = await api.emptyTrash(items);
+    const expected = new Set(items.map(item => item.id));
+    if (!Array.isArray(deleted) || !deleted.every(id => expected.has(id))) {
+      throw new Error('Unexpected trash response');
+    }
+    const ids = new Set(deleted);
+    if (ids.size !== deleted.length || (ok && ids.size !== expected.size)) {
+      throw new Error('Unexpected trash response');
+    }
+    state.session.forgetClips(ids);
+    // Re-importing the same clip ID must not reuse old segment data.
+    for (const cache of [state.passedSegments, state.hintCache, audio.cache]) {
+      for (const key of cache.keys()) {
+        if (ids.has(key.split(':', 1)[0])) cache.delete(key);
+      }
+    }
+    if (!ok) throw new Error('Incomplete trash deletion');
+    state.trash = [];
+    setStatus(t('stage1.trashEmpty'), 'ok');
+  } catch {
+    // Another window may have changed the list. Require a fresh confirmation.
+    state.trash = await api.listTrash().catch(() => null);
+    setStatus(t('stage1.trashFailed'), 'error', 6000);
+  } finally {
+    state.trashBusy = false;
+    if (state.stage === 1) renderStageContent();
+  }
 }
 
 function renderTrash() {
   const panel = el('div', { className: 'clip-list', dataset: { testid: 'trash-list' } });
   const bytes = state.trash.reduce((sum, c) => sum + c.bytes, 0);
-  panel.appendChild(el('div', {
-    className: 'trash-summary muted-note',
-    text: state.trash.length ? t('stage1.trashSize', { mb: (bytes / 1048576).toFixed(2) }) : t('stage1.trashEmpty'),
-  }));
+  if (!state.trash.length) {
+    panel.appendChild(el('div', { className: 'trash-summary muted-note', text: t('stage1.trashEmpty') }));
+    return panel;
+  }
+  const snapshot = state.trash;
+  const empty = el('button', {
+    type: 'button', className: 'btn btn-ghost', text: t('stage1.emptyTrash'),
+    dataset: { testid: 'empty-trash' }, disabled: trashActionDisabled(),
+    onClick: () => showPrompt(true),
+  });
+  const cancel = el('button', {
+    type: 'button', className: 'btn', text: t('notes.cancel'),
+    dataset: { testid: 'cancel-empty-trash' }, onClick: () => showPrompt(false),
+  });
+  const confirm = el('button', {
+    type: 'button', className: 'btn btn-danger-active', text: t('notes.deleteNow'),
+    dataset: { testid: 'confirm-empty-trash' },
+    onClick: () => {
+      if (prompt.isConnected && !prompt.hidden) emptyTrash(snapshot);
+    },
+  });
+  const prompt = el('div', { className: 'section-head', hidden: true }, [
+    t('stage1.confirmEmptyTrash', { count: snapshot.length }),
+    el('div', { className: 'section-head-actions' }, [cancel, confirm]),
+  ]);
+  function showPrompt(show) {
+    // Keep the confirmation away from a second click on the original button.
+    empty.disabled = show;
+    prompt.hidden = !show;
+    (show ? cancel : empty).focus();
+  }
+  panel.appendChild(el('div', { className: 'trash-summary muted-note' }, [
+    el('div', { className: 'section-head' }, [
+      t('stage1.trashSize', { mb: (bytes / 1048576).toFixed(2) }), empty,
+    ]),
+    prompt,
+  ]));
   for (const clip of state.trash) {
     panel.appendChild(el('div', { className: 'trash-item' }, [
       el('span', { className: 'clip-row-title', text: clip.title || clip.id }),

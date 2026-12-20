@@ -15,6 +15,11 @@ export function studySession(libraryKey, onWriteFailure) {
     }
   }
 
+  function warnOnce() {
+    if (!warned) onWriteFailure?.();
+    warned = true;
+  }
+
   function write(name, value) {
     memory.set(name, value);
     if (!prefix) return;
@@ -22,8 +27,7 @@ export function studySession(libraryKey, onWriteFailure) {
       if (value === null) localStorage.removeItem(prefix + name);
       else localStorage.setItem(prefix + name, JSON.stringify(value));
     } catch {
-      if (!warned) onWriteFailure();
-      warned = true;
+      warnOnce();
     }
   }
 
@@ -48,6 +52,33 @@ export function studySession(libraryKey, onWriteFailure) {
       if (!clip || !seg) return;
       write('position.' + clip.id, { anchor: anchor(clip, seg), stage });
       write('active', clip.id);
+    },
+    forgetClips(removed) {
+      if (removed.has(read('active'))) write('active', null);
+      for (const id of removed) write('position.' + id, null);
+
+      // Earlier transcript revisions can have drafts outside the current session.
+      const names = new Set(memory.keys());
+      if (prefix) {
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (key?.startsWith(prefix + 'draft.')) names.add(key.slice(prefix.length));
+          }
+        } catch {
+          warnOnce();
+        }
+      }
+      for (const name of names) {
+        if (!name.startsWith('draft.')) continue;
+        let anchor;
+        try {
+          anchor = JSON.parse(name.slice('draft.'.length));
+        } catch {
+          continue;
+        }
+        if (Array.isArray(anchor) && removed.has(anchor[0])) write(name, null);
+      }
     },
     draft(clip, seg) {
       if (!clip || !seg) return '';
