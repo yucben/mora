@@ -2509,8 +2509,9 @@ async function refreshTranscript(watch) {
     restoreEditableFocus(saved);
     dom.stageViewport.scrollTop = scroll;
     if (list) document.querySelector('.seg-preview-list')?.scrollTo(0, list);
-  } else if (state.stage === 3 && headingChanged && !contextChanged) {
-    renderStage3Context();
+  } else if (state.stage === 3 && !contextChanged) {
+    if (headingChanged) renderStage3Context();
+    onlineCoach.prepare(false, true);
   }
   if (clip.transcript_complete) setStatus(t('transcription.finished'), 'ok');
 }
@@ -4465,6 +4466,7 @@ function currentLesson() {
 
 function onTranscriptContextChanged() {
   hideTranslation();
+  document.querySelector('.word-card:popover-open')?.hidePopover();
   state.coach = { key: null, data: null, loading: false, error: null };
   if (state.stage !== 3) return;
   audio.stopNative(true);

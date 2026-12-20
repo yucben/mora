@@ -1,0 +1,95 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createCoach } from '../ui/coach.js';
+
+test('lookahead stops at a missing batch and drops stale picks on navigation', async () => {
+  globalThis.document = { getElementById: () => null };
+  const segments = [0, 1000, 2000, 3000000].map((start, id) => ({
+    id, original_start_ms: start, original_end_ms: start + 900,
+  }));
+  const report = { coach_enabled: true, lesson_key: 'active', ai_ready: false };
+  const state = {
+    activeClipId: 'fixture', stage: 3, segmentIdx: 1, coach: { data: report },
+    clip: { segments, transcription: { batch_ms: 180000, completed: [0, 16] } },
+  };
+  const ids = [];
+  let resume;
+  const gate = new Promise(resolve => { resume = resolve; });
+  const controller = createCoach({
+    state, currentLesson: () => state.coach.data, update() {},
+    async apiJson(path) {
+      ids.push(Number(path.split('/').at(-2)));
+      if (ids.length === 1) await gate;
+      return { lesson_key: ids.length === 1 ? 'active' : 'other', explanations: ['new'] };
+    },
+  });
+  controller.prepare();
+  resume();
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [1, 2]);
+  assert.notEqual(state.coach.data, report);
+  assert.equal(report.ai_ready, false);
+  ids.length = 0;
+  state.coach.data = report;
+  state.segmentIdx = 0;
+  controller.prepare();
+  state.segmentIdx = 3;
+  controller.prepare();
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [0, 3]);
+});
+
+test('a failed stale request leaves the new queue intact and newly available speech can be prepared', async () => {
+  globalThis.document = { getElementById: () => null };
+  const segments = [0, 3000000, 3240000].map((start, id) => ({
+    id, original_start_ms: start, original_end_ms: start + 900,
+  }));
+  const data = { coach_enabled: true, lesson_key: 'active', ai_ready: false };
+  const state = {
+    activeClipId: 'fixture', stage: 3, segmentIdx: 0, coach: { data },
+    clip: { segments, transcription: { batch_ms: 180000, completed: [0, 16, 18] } },
+  };
+  const ids = [];
+  const controller = createCoach({
+    state, currentLesson: () => state.coach.data, update() {},
+    async apiJson(path) {
+      const id = Number(path.split('/').at(-2));
+      ids.push(id);
+      if (id === 0) throw new Error('stale');
+      return { lesson_key: id === 1 ? 'next' : 'other' };
+    },
+  });
+  controller.prepare();
+  state.segmentIdx = 1;
+  state.coach.data = { ...data, lesson_key: 'next' };
+  controller.prepare();
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [0, 1]);
+  state.clip.transcript_complete = true;
+  controller.prepare(false, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [0, 1, 2]);
+});
+
+test('a background refresh during an unsuccessful paid call never retries it', async () => {
+  globalThis.document = { getElementById: () => null };
+  const state = {
+    activeClipId: 'fixture', stage: 3, segmentIdx: 0,
+    clip: { segments: [{ id: 1, original_start_ms: 0, original_end_ms: 900 }] },
+  };
+  const data = { coach_enabled: true, lesson_key: 'same', ai_ready: false };
+  let calls = 0;
+  const controller = createCoach({
+    state, currentLesson: () => data,
+    async apiJson() { calls++; throw new Error('offline'); },
+  });
+  controller.prepare();
+  controller.prepare(false, true);
+  await new Promise(setImmediate);
+  controller.prepare(false, true);
+  await new Promise(setImmediate);
+  assert.equal(calls, 1);
+  controller.prepare();
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
+});
