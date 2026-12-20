@@ -1763,6 +1763,7 @@ print(json.dumps({
             worker_cmd: Some(worker_path),
             desktop_data: None,
             desktop_scratch: None,
+            tools: None,
             probe_timeout,
             import_timeout,
         };
