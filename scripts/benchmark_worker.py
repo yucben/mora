@@ -72,7 +72,12 @@ def measure_resume(exe, env, clip, duration_ms):
     snapshot = clip / "segments.json"
     snapshot.write_text(json.dumps({
         "id": clip.name, "title": "JFK", "source": "Sample", "kind": "podcast",
-        "youtube": {"channel": "Sample"}, "duration_ms": duration_ms,
+        "youtube": {
+            "video_id": "fixture0001", "url": "https://youtu.be/fixture0001",
+            "title": "JFK", "channel": "Sample", "has_video": False,
+            "duration_sec": (duration_ms + 999) // 1000,
+        },
+        "duration_ms": duration_ms, "transcript_complete": False,
         "words": [], "segments": [], "proper_nouns": [],
         "transcription": {"batch_ms": duration_ms, "completed": []},
     }), encoding="utf-8")
@@ -84,7 +89,7 @@ def measure_resume(exe, env, clip, duration_ms):
     first = segments[0]
     if not 0 <= first["padded_start_ms"] < first["padded_end_ms"] <= duration_ms:
         raise ValueError("First sentence audio outside sample")
-    print("Local WAV to first playable sentence including model download", json.dumps(stats))
+    print("Local WAV to first published sentence including model download", json.dumps(stats))
 
 
 def benchmark(exe):
