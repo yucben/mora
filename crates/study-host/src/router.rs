@@ -54,6 +54,7 @@ impl AppContext {
 pub enum HttpMethod {
     Get,
     Post,
+    Put,
     Delete,
     Options,
     Other(String),
@@ -64,6 +65,7 @@ impl HttpMethod {
         match raw.to_ascii_uppercase().as_str() {
             "GET" => Self::Get,
             "POST" => Self::Post,
+            "PUT" => Self::Put,
             "DELETE" => Self::Delete,
             "OPTIONS" => Self::Options,
             other => Self::Other(other.to_string()),
@@ -76,6 +78,8 @@ pub enum Route {
     StaticAsset(String),
     Health,
     ListClips,
+    ListTrash,
+    SetTrashed { id: ClipId, trashed: bool },
     GetClip {
         id: ClipId,
     },
@@ -408,6 +412,11 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
     let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
 
     match (method, parts.as_slice()) {
+        (HttpMethod::Get, ["api", "trash"]) => Ok(Route::ListTrash),
+        (HttpMethod::Put | HttpMethod::Delete, ["api", "trash", id]) => Ok(Route::SetTrashed {
+            id: parse_clip_id(id)?,
+            trashed: *method == HttpMethod::Put,
+        }),
         (HttpMethod::Get, ["api", "health"]) => Ok(Route::Health),
         (HttpMethod::Get, ["api", "clips"]) => Ok(Route::ListClips),
         (HttpMethod::Get, ["api", "clips", id]) => Ok(Route::GetClip {
@@ -698,6 +707,14 @@ pub fn dispatch(
                 Err(_) => HttpResponse::error(404, format!("static asset '{rel_path}' not found")),
             }
         }
+        Route::ListTrash => match ctx.store.list_trash() {
+            Ok(items) => HttpResponse::json(200, &items),
+            Err(e) => HttpResponse::from_core_error(e),
+        },
+        Route::SetTrashed { id, trashed } => match ctx.store.set_trashed(&id, trashed) {
+            Ok(()) => HttpResponse::json(200, &serde_json::json!({ "trashed": trashed })),
+            Err(e) => HttpResponse::from_core_error(e),
+        },
         Route::Health => HttpResponse::json(
             200,
             &HealthResponse {
@@ -1149,6 +1166,85 @@ print(json.dumps({
 
         let ctx = AppContext::new(data_dir, ui_dir);
         (base, ctx)
+    }
+
+    #[test]
+    fn trash_survives_restart_without_rewriting_study_files() {
+        let (base, ctx) = setup_fixture("trash");
+        let root = ctx.store.clips_root().to_owned();
+        let clip = root.join("sample-clip");
+        let snapshot = || ["audio.wav", "segments.json", "blindspots.md"]
+            .map(|name| fs::read(clip.join(name)).unwrap());
+        let before = snapshot();
+        let url = "/api/trash/sample-clip";
+        let request = |ctx: &AppContext, method: HttpMethod, url: &str| dispatch(ctx, &method, url, &[], None);
+        assert_eq!(request(&ctx, HttpMethod::Put, "/api/trash/..").status, 400);
+        assert_eq!(request(&ctx, HttpMethod::Put, "/api/trash/missing").status, 404);
+        for _ in 0..2 {
+            assert_eq!(request(&ctx, HttpMethod::Put, url).status, 200);
+        }
+        let restarted = AppContext::new(root, ctx.ui_dir.clone());
+        let get = |url| request(&restarted, HttpMethod::Get, url);
+        let list = || serde_json::from_slice::<serde_json::Value>(&get("/api/clips").body).unwrap();
+        assert_eq!(list()["clips"], serde_json::json!([]));
+        assert_eq!(get("/api/clips/sample-clip").status, 404);
+        let trash: serde_json::Value = serde_json::from_slice(&get("/api/trash").body).unwrap();
+        assert_eq!(trash[0]["id"], "sample-clip");
+        assert_eq!(trash[0]["bytes"], before.iter().map(Vec::len).sum::<usize>());
+        assert_eq!(snapshot(), before);
+        let descriptor = clip.join("segments.json");
+        fs::write(&descriptor, b"{").unwrap();
+        assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        assert_eq!(list()["clips"], serde_json::json!([]));
+        assert_eq!(get("/api/trash").status, 200);
+        assert!(clip.join(".mora-trashed-v1").is_dir());
+        fs::write(descriptor, &before[1]).unwrap();
+        let audio = clip.join("audio.wav");
+        fs::write(&audio, &before[0][..100]).unwrap();
+        assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        assert!(clip.join(".mora-trashed-v1").is_dir());
+        // Valid RIFF envelope, but the detail and audio readers require PCM.
+        let mut invalid = before[0].clone();
+        invalid[20..22].copy_from_slice(&0u16.to_le_bytes());
+        fs::write(&audio, invalid).unwrap();
+        assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        assert!(clip.join(".mora-trashed-v1").is_dir());
+        assert_eq!(get("/api/clips/sample-clip").status, 404);
+        // The second sentence occupies 2000..4200 ms at 16 kHz.
+        let start = 2000 * 16;
+        let end = 4200 * 16;
+        for frames in [0, 1, start, start + 1, end - 1, before[0].len() as u32 / 2] {
+            let mut invalid = before[0].clone();
+            invalid[40..44].copy_from_slice(&(frames * 2).to_le_bytes());
+            fs::write(&audio, invalid).unwrap();
+            assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+            assert!(clip.join(".mora-trashed-v1").is_dir());
+        }
+        // Streamed WAVs can have unknown lengths, but must end on a frame.
+        let mut streamed = before[0].clone();
+        streamed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        streamed[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        for size in [47, streamed.len() - 1] {
+            fs::write(&audio, &streamed[..size]).unwrap();
+            assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+            assert!(clip.join(".mora-trashed-v1").is_dir());
+        }
+        // Trailing silence is optional. Saving a note needs the full sentence.
+        fs::write(&audio, &streamed[..44 + end as usize * 2]).unwrap();
+        assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        let notes = "/api/clips/sample-clip/segments/2/notes";
+        let body = br#"{"selected_text":"so demoralizing"}"#;
+        assert_eq!(dispatch(&restarted, &HttpMethod::Post, notes, body, None).status, 201);
+        assert_eq!(request(&restarted, HttpMethod::Put, url).status, 200);
+        fs::write(audio, &before[0]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        }
+        assert_eq!(get("/api/trash").body, b"[]");
+        assert_eq!(get("/api/clips/sample-clip").status, 200);
+        assert_eq!(list()["clips"][0]["id"], "sample-clip");
+        assert_eq!(snapshot(), before);
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

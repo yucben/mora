@@ -45,6 +45,9 @@ const state = {
   unreadableClips: [],
   clipLoadState: 'loading', // 'loading' | 'ready' | 'empty' | 'offline'
   activeClipId: null,
+  trash: null,
+  trashBusy: false,
+  selection: null,
   clip: null,
   clipWaveformPeaks: [],
   segmentIdx: 0,
@@ -494,6 +497,10 @@ const api = {
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/cues`),
   getSegmentCoach: (clipId, segId) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/coach`),
+  listTrash: () => apiJson('/api/trash'),
+  setTrashed: (id, trashed) => apiJson('/api/trash/' + enc(id), {
+    method: trashed ? 'PUT' : 'DELETE',
+  }),
   getBlindspots: (clipId) => apiJson(`/api/clips/${enc(clipId)}/blindspots`),
   addBlindspot: (clipId, payload) =>
     apiJson(`/api/clips/${enc(clipId)}/blindspots`, {
@@ -561,7 +568,7 @@ class AudioEngine {
     this.startedAtCtxTime = 0;
     this.startOffsetSec = 0;
     this.pausedOffsetSec = 0;
-    this.loadSeq = 0;
+    this.playSeq = 0;
     this.onNaturalEnded = null;
   }
 
@@ -590,16 +597,14 @@ class AudioEngine {
     if (this.activeKey === key && this.activeBuffer) {
       return this.activeBuffer;
     }
-    const seq = ++this.loadSeq;
+    const seq = this.playSeq;
     const ctx = this.ensureContext();
     let buffer = this.cache.get(key);
     if (!buffer) {
       const raw = await api.getSegmentAudio(clipId, segId, speed);
       buffer = await ctx.decodeAudioData(raw.slice(0));
+      if (seq !== this.playSeq) return null;
       this.cachePut(key, buffer);
-    }
-    if (seq !== this.loadSeq) {
-      return null;
     }
     this.activeKey = key;
     this.activeBuffer = buffer;
@@ -607,6 +612,8 @@ class AudioEngine {
   }
 
   stopNative(resetOffset = false) {
+    // A play request may still be resuming the context, fetching or decoding.
+    this.playSeq++;
     if (this.source) {
       const s = this.source;
       this.source = null;
@@ -627,6 +634,8 @@ class AudioEngine {
     }
     this.isPlaying = false;
     if (resetOffset) {
+      this.activeKey = null;
+      this.activeBuffer = null;
       this.pausedOffsetSec = 0;
       this.startOffsetSec = 0;
     }
@@ -682,18 +691,21 @@ class AudioEngine {
     if (!state.activeClipId || !seg) return;
     this.stopSelf();
     this.stopNative(false);
+    const seq = this.playSeq;
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
+    if (seq !== this.playSeq) return;
     let buffer;
     try {
       buffer = await this.ensureSegmentLoaded(state.activeClipId, seg.id, state.speed);
     } catch (err) {
+      if (seq !== this.playSeq) return;
       setStatus(t('status.audioError', { error: err.message }), 'error');
       return;
     }
-    if (!buffer || dom.notesDialog.open) return;
+    if (seq !== this.playSeq || !buffer || dom.notesDialog.open) return;
 
     const clamped = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.02), offsetSec));
     const src = ctx.createBufferSource();
@@ -720,6 +732,7 @@ class AudioEngine {
 
     src.start(0, clamped);
     syncTransportUi();
+    return true;
   }
 
   pause() {
@@ -764,10 +777,12 @@ class AudioEngine {
     cancelChorusingTimer();
     this.stopNative(false);
     this.stopSelf();
+    const seq = this.playSeq;
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
+    if (seq !== this.playSeq || state.stage !== 4 || buffer !== state.recording.buffer) return;
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(ctx.destination);
@@ -1356,6 +1371,9 @@ function rememberPosition() {
 }
 
 async function selectClip(clipId, opts = {}) {
+  if (opts.fromImport && !state.ytImport.autoSelect) return;
+  const selection = { clipId };
+  state.selection = selection;
   if (!opts.fromImport) state.ytImport.autoSelect = false;
   cancelRecording();
   stopChorusing();
@@ -1364,6 +1382,7 @@ async function selectClip(clipId, opts = {}) {
 
   try {
     const data = await api.getClip(clipId);
+    if (selection !== state.selection) return;
     if (opts.fromImport && !state.ytImport.autoSelect) return;
     if (data?.clip?.id !== clipId || !Array.isArray(data.clip.segments)) {
       throw new Error(t('status.invalidClip'));
@@ -1371,6 +1390,8 @@ async function selectClip(clipId, opts = {}) {
     // An imported clip can open even when both library list requests failed.
     useStudyLibrary(data.library_key);
     if (opts.fromImport) state.stage1RevealText = false;
+    // Playback of the previous clip can start while its replacement loads.
+    audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
@@ -1530,7 +1551,7 @@ async function onActiveSegmentChanged(opts = {}) {
 
   await loadStageResources();
 
-  if (opts.autoPlay) {
+  if (opts.autoPlay && seg === currentSegment()) {
     await audio.replay();
   }
 }
@@ -1630,7 +1651,7 @@ async function setSpeed(nextSpeed) {
   setStatus(t('status.speedSet', { speed: state.speed.toFixed(1) }), 'info', 1400);
 
   if (wasPlaying) {
-    await audio.playFrom(0);
+    if (!await audio.playFrom(0)) return;
     const newDur = audio.getDuration();
     if (ratio > 0.02 && ratio < 0.96 && newDur > 0) {
       await audio.playFrom(ratio * newDur);
@@ -2341,6 +2362,101 @@ function isYtImportRunning() {
   return state.ytImport.job?.status === 'running';
 }
 
+async function toggleTrash() {
+  if (state.trashBusy) return;
+  state.trashBusy = true;
+  try {
+    state.trash = state.trash ? null : await api.listTrash();
+  } catch {
+    setStatus(t('stage1.trashRefreshFailed'), 'error');
+  } finally {
+    state.trashBusy = false;
+    if (state.stage === 1) renderStageContent();
+  }
+}
+
+async function changeTrash(id, trashed) {
+  if (state.trashBusy || isYtImportRunning() || state.ytImport.submitting) return;
+  state.trashBusy = true;
+  let committed = false;
+  try {
+    const result = await api.setTrashed(id, trashed);
+    if (result?.trashed !== trashed) throw new Error('Unexpected trash response');
+    committed = true;
+    if (trashed) {
+      state.clips = state.clips.filter(c => c.id !== id);
+      state.clipLoadState = state.clips.length ? 'ready' : 'empty';
+      if (state.selection?.clipId === id) state.selection = null;
+      if (state.activeClipId === id) {
+        stopChorusing();
+        audio.stopAll(true);
+        resetRecordingForSegment();
+        releasePeek(true);
+        state.activeClipId = null;
+        state.clip = null;
+        state.clipWaveformPeaks = [];
+        state.segmentWaveform = null;
+        state.blindspots = [];
+        state.blindspotsMarkdown = '';
+        state.showRawMarkdown = false;
+        state.lastGrade = null;
+        state.clozeHint = null;
+        state.coach = { key: null, data: null, loading: false, error: null };
+        state.cues = { key: null, data: null, loading: false, error: null };
+        state.stage = 1;
+        if (state.clips.length) await selectClip(state.clips[0].id);
+      }
+    } else {
+      state.trash = state.trash.filter(c => c.id !== id);
+      const list = await api.listClips();
+      if (!list.clips?.some(c => c.id === id)) throw new Error('Clip unavailable');
+      state.clips = list.clips;
+      state.clipLoadState = 'ready';
+      if (state.stage === 1) {
+        await selectClip(id);
+        // Preserve the open error or the user's newer selection.
+        if (state.activeClipId !== id) return;
+      }
+    }
+    if (trashed && state.trash) state.trash = await api.listTrash();
+    setStatus(t(trashed ? 'stage1.moved' : 'stage1.restored'), 'ok');
+  } catch {
+    if (committed) state.trash = null;
+    const message = committed ? 'stage1.trashRefreshFailed' : trashed ? 'stage1.trashFailed' : 'stage1.restoreFailed';
+    setStatus(t(message), 'error', 6000);
+  } finally {
+    state.trashBusy = false;
+    if (state.stage === 1) renderAll();
+  }
+}
+
+function trashAction(clip, trashed) {
+  const label = t(trashed ? 'stage1.move' : 'stage1.restore');
+  return el('button', {
+    type: 'button', className: 'btn btn-ghost',
+    text: label, 'aria-label': label + ' · ' + (clip.title || clip.id),
+    dataset: { testid: (trashed ? 'trash-' : 'restore-') + clip.id },
+    disabled: state.trashBusy || isYtImportRunning() || state.ytImport.submitting,
+    onClick: () => changeTrash(clip.id, trashed),
+  });
+}
+
+function renderTrash() {
+  const panel = el('div', { className: 'clip-list', dataset: { testid: 'trash-list' } });
+  const bytes = state.trash.reduce((sum, c) => sum + c.bytes, 0);
+  panel.appendChild(el('div', {
+    className: 'trash-summary muted-note',
+    text: state.trash.length ? t('stage1.trashSize', { mb: (bytes / 1048576).toFixed(2) }) : t('stage1.trashEmpty'),
+  }));
+  for (const clip of state.trash) {
+    panel.appendChild(el('div', { className: 'trash-item' }, [
+      el('span', { className: 'clip-row-title', text: clip.title || clip.id }),
+      trashAction(clip, false),
+    ]));
+  }
+  return panel;
+}
+
 function renderStage1() {
   const root = el('section', {
     className: 'stage-container',
@@ -2352,6 +2468,12 @@ function renderStage1() {
   const head = el('div', { className: 'section-head' }, [
     el('h2', { className: 'section-title', text: t('stage1.clipsHeading', { count: state.clips.length }) }),
     el('div', { className: 'section-head-actions' }, [
+      el('button', {
+        type: 'button', className: 'btn btn-ghost',
+        text: t('stage1.trash'), onClick: toggleTrash,
+        'aria-expanded': String(Boolean(state.trash)),
+        dataset: { testid: 'toggle-trash' },
+      }),
       el('button', {
         type: 'button',
         className: `btn${showImportPanel ? ' is-active' : ''}`,
@@ -2391,7 +2513,8 @@ function renderStage1() {
   } else {
     for (const c of state.clips) {
       const isSelected = c.id === state.activeClipId;
-      clipList.appendChild(
+      const row = el('div', { className: 'clip-entry' });
+      row.appendChild(
         el(
           'button',
           {
@@ -2416,10 +2539,13 @@ function renderStage1() {
           ]
         )
       );
+      row.appendChild(trashAction(c, true));
+      clipList.appendChild(row);
     }
   }
 
   root.appendChild(head);
+  if (state.trash) root.appendChild(renderTrash());
   if (showImportPanel) {
     root.appendChild(buildYoutubeImportPanel());
   }
@@ -2580,9 +2706,10 @@ function renderStage1() {
 }
 
 async function startBlindOnActiveClip() {
-  if (!state.clip) return;
+  const seg = currentSegment();
+  if (!seg) return;
   await setStage(2);
-  audio.replay();
+  if (state.stage === 2 && seg === currentSegment()) audio.replay();
 }
 
 async function handleCreateSlice() {
@@ -4253,12 +4380,14 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
   }
 
   try {
-    const res = await api.addBlindspot(state.activeClipId, {
+    const clipId = state.activeClipId;
+    const res = await api.addBlindspot(clipId, {
       segment_id: seg.id,
       kind: kindSelect.value,
       phrase,
       note,
     });
+    if (state.activeClipId !== clipId) return;
     if (Array.isArray(res.blindspots)) {
       state.blindspots = res.blindspots;
       updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
@@ -4280,7 +4409,9 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
 async function handleDeleteBlindspot(bsId) {
   if (!state.activeClipId || !bsId) return;
   try {
-    const res = await api.deleteBlindspot(state.activeClipId, bsId);
+    const clipId = state.activeClipId;
+    const res = await api.deleteBlindspot(clipId, bsId);
+    if (state.activeClipId !== clipId) return;
     if (Array.isArray(res.blindspots)) {
       state.blindspots = res.blindspots;
       updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
@@ -5342,6 +5473,7 @@ function bindGlobalKeyboard() {
       ) {
         return;
       }
+      if (e.key === 'Enter' && e.target?.closest?.('button')) return;
       if (e.key === 'Enter' && state.clip) {
         e.preventDefault();
         startBlindOnActiveClip();

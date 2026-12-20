@@ -1019,6 +1019,39 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         ctx.close()
 
 
+def verify_trash_during_playback(page, clip_id):
+    # Hold a real, playable response until the clip has left the library.
+    page.evaluate("""() => {
+        window.audioStarts = 0;
+        const decode = AudioContext.prototype.decodeAudioData;
+        AudioContext.prototype.decodeAudioData = async function (...args) {
+            const buffer = await decode.apply(this, args);
+            window.audioDecoded = true;
+            return buffer;
+        };
+        const start = AudioBufferSourceNode.prototype.start;
+        AudioBufferSourceNode.prototype.start = function (...args) {
+            window.audioStarts++;
+            return start.apply(this, args);
+        };
+    }""")
+    pending = []
+    url = f"**/api/clips/{clip_id}/segments/1/audio.wav*"
+    page.route(url, pending.append, times=1)
+    with page.expect_request(url):
+        page.get_by_test_id("play-toggle-btn").click()
+    response = pending[0].fetch()
+    assert response.ok
+    page.get_by_test_id("trash-" + clip_id).press("Enter")
+    expect(page.get_by_test_id("clip-item-" + clip_id)).to_have_count(0)
+    with page.expect_response(url):
+        pending[0].fulfill(response=response)
+    page.wait_for_function("window.audioDecoded")
+    assert page.evaluate("window.audioStarts") == 0, "Trashed clip started playing"
+    page.get_by_test_id("play-toggle-btn").click()
+    page.wait_for_function("window.audioStarts === 1")
+
+
 def main() -> None:
     if not HOST_BIN.exists():
         raise FileNotFoundError(f"Release binary missing: {HOST_BIN}. Run `cargo build --workspace --release` first.")
@@ -1425,6 +1458,38 @@ def main() -> None:
             page.wait_for_selector('[data-testid="dictation-input"]', timeout=3000)
             vp_imported_html = page.locator("#stage-viewport").inner_html().lower()
             assert "workshop" not in vp_imported_html, "SPOILER LEAK on freshly imported YouTube clip!"
+
+            # Move the imported clip to Trash, reopen the app and restore it.
+            imported = "yt-fictclip001-0000-0254"
+            files = [tmp_clips / imported / name for name in ("audio.wav", "segments.json", "blindspots.md")]
+            before = [file.read_bytes() for file in files]
+            page.keyboard.press("Control+1")
+            verify_trash_during_playback(page, imported)
+            page.reload(wait_until="networkidle")
+            expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
+            page.get_by_test_id("toggle-trash").press("Enter")
+            expect(page.get_by_test_id("trash-list")).to_contain_text("MiB")
+            page.screenshot(path=str(SHOT_DIR / "trash.png"))
+            page.get_by_test_id("restore-" + imported).press("Enter")
+            expect(page.get_by_test_id("clip-item-" + imported)).to_have_attribute("aria-current", "true")
+            expect(page.get_by_test_id("restore-" + imported)).to_have_count(0)
+            assert [file.read_bytes() for file in files] == before
+
+            # A delayed detail response must not reactivate a trashed clip.
+            pending = []
+            detail = f"{base_url}/api/clips/{interview_id}"
+            saved_detail = page.request.get(detail).json()
+            page.route(detail, pending.append, times=1)
+            with page.expect_request(detail):
+                page.get_by_test_id("clip-item-" + interview_id).click()
+            page.get_by_test_id("trash-" + interview_id).click()
+            expect(page.get_by_test_id("restore-" + interview_id)).to_be_visible()
+            with page.expect_response(detail):
+                pending[0].fulfill(json=saved_detail)
+            page.wait_for_load_state("networkidle")
+            expect(page.get_by_test_id("clip-item-" + imported)).to_have_attribute("aria-current", "true")
+            page.get_by_test_id("restore-" + interview_id).click()
+            expect(page.get_by_test_id("clip-item-" + interview_id)).to_have_attribute("aria-current", "true")
 
             browser.close()
 
