@@ -159,7 +159,7 @@ def verify_ranges(page, base):
     expect(highlighted).to_have_count(2)
     item("slice-end-select").select_option(index=0)
     expect(highlighted).to_have_count(1)
-    expect(highlighted).to_contain_text("Fictional phrase number 61")
+    expect(highlighted).to_contain_text("#01")
     item("range-start").fill("12:00")
     item("range-end").fill("20:00")
     item("range-practice").click()
