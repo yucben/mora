@@ -517,7 +517,7 @@ def verify_slice_during_import(page, base_url: str) -> None:
     title = page.get_by_test_id("slice-title-input")
     # Each edit must cancel auto-selection on its own. Use real, loadable clip
     # details so a mistaken switch cannot be masked by a failed clip request.
-    for edit in ("start", "end", "title", "late-title", "empty"):
+    for edit in ("start", "end", "title", "late-title", "empty", "stale-list", "bad-detail"):
         clips = [] if edit == "empty" else [original]
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         page.goto(base_url)
@@ -539,7 +539,11 @@ def verify_slice_during_import(page, base_url: str) -> None:
         elif edit == "empty":
             expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
 
-        clips.append(imported)
+        if edit != "stale-list":
+            clips.append(imported)
+        if edit == "bad-detail":
+            page.route(f"**/api/clips/{imported['id']}", lambda route: route.fulfill(
+                json={}), times=1)
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         done = {"status": "done", "clip": imported}
         if edit == "late-title":
@@ -559,7 +563,16 @@ def verify_slice_during_import(page, base_url: str) -> None:
         expect(page.locator("#status-message")).to_contain_text(imported["title"])
         expect(page.get_by_test_id("yt-import-progress")).to_have_count(0)
         expect(page.get_by_test_id(f"clip-item-{imported['id']}")).to_be_visible()
-        if edit == "empty":
+        if edit == "bad-detail":
+            expect(page.locator("#status-message")).to_contain_text("打开失败")
+            expect(page.locator("#topbar-clip-title")).to_have_text(original["title"])
+            page.get_by_test_id(f"clip-item-{imported['id']}").click()
+            expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        elif edit == "stale-list":
+            expect(page.locator("#status-message")).to_contain_text("列表可能不完整")
+            expect(page.get_by_test_id(f"clip-item-{original['id']}")).to_be_visible()
+            expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        elif edit == "empty":
             expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
             page.get_by_test_id("start-blind-btn").click()
             expect(page.get_by_test_id("dictation-input")).to_be_visible()
