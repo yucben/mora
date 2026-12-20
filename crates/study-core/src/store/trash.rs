@@ -27,7 +27,7 @@ fn unexpected() -> CoreError {
 }
 
 // symlink_metadata doesn't follow symlinks. Also reject Windows junctions.
-fn ordinary(meta: &fs::Metadata) -> bool {
+pub(super) fn ordinary(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

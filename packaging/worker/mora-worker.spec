@@ -38,7 +38,9 @@ for package in (
     "yt_dlp",
     "yt_dlp_ejs",
 ):
-    pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
+    # PYZ already contains the modules. Collect assets and lazy imports
+    # without shipping a second, uncompressed copy of their Python sources.
+    pkg_datas, pkg_binaries, pkg_hidden = collect_all(package, include_py_files=False)
     datas += pkg_datas
     binaries += pkg_binaries
     hiddenimports += pkg_hidden

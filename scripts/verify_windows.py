@@ -1,9 +1,5 @@
 """Install the NSIS build and exercise the actual WebView2 app on a clean CI user."""
 
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import threading
-import shutil
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -81,48 +77,11 @@ def connect(playwright, app, profile):
     raise TimeoutError(f"WebView2 debugging endpoint unavailable: {last_error}")
 
 
-@contextmanager
-def local_mirror(archive):
-    """Cut the first download short. Reject further requests after a successful retry."""
-    hits = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            hits.append(self.path)
-            if len(hits) > 2:
-                self.send_error(503)
-                return
-            self.send_response(200)
-            self.send_header("Content-Length", str(archive.stat().st_size))
-            self.end_headers()
-            with archive.open("rb") as src:
-                if len(hits) == 1:
-                    self.wfile.write(src.read(4096))
-                    return
-                shutil.copyfileobj(src, self.wfile)
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}/worker", hits
-        finally:
-            server.shutdown()
-            thread.join()
-
-
-PROBE = """() => fetch('/api/import/probe', {method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({url:'https://www.youtube.com/watch?v=vl6jn-DdafM'})
-}).then(res => res.status)"""
-
-
-def exercise(playwright, exe, profile, restart, mirror):
+def exercise(playwright, exe, profile, restart):
     profile = profile.resolve()
     (profile / "EBWebView/DevToolsActivePort").unlink(missing_ok=True)
     env = dict(
         os.environ,
-        MORA_WORKER_SOURCE=mirror,
         WEBVIEW2_USER_DATA_FOLDER=str(profile),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
             "--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 "
@@ -227,30 +186,33 @@ def exercise(playwright, exe, profile, restart, mirror):
                 record.click()
                 expect(test("mic-issue")).to_be_visible(timeout=10000)
                 expect(test("fluency-metrics")).to_have_count(0)
-            # Exercise the packaged binary, independently of video availability.
+            # Exercise the installed Rust-to-worker route without depending on
+            # a public video remaining available in CI. No probe result is needed.
             if not restart:
-                assert page.evaluate(PROBE) == 502, "Interrupted package should fail before probe"
-                expect(test("stage-tab-4")).to_have_attribute("aria-pressed", "true")
-            started = time.monotonic()
-            page.evaluate("() => { (" + PROBE + ")().catch(() => {}); }")
-            deadline = started + 180
-            while time.monotonic() < deadline:
-                workers = [
-                    p for p in psutil.Process(app.pid).children()
-                    if p.name().lower() == "mora-worker.exe"
-                ]
-                if workers:
-                    break
-                time.sleep(0.05)
-            assert workers, "App did not start its verified worker"
-            print("Preparation seconds", "cached" if restart else "fresh", time.monotonic() - started)
+                page.evaluate("""() => {
+                    fetch('/api/import/probe', {method: 'POST',
+                      headers: {'Content-Type': 'application/json'},
+                      body: JSON.stringify({url:'https://www.youtube.com/watch?v=vl6jn-DdafM'})
+                    }).catch(() => {});
+                }""")
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    workers = [
+                        p for p in psutil.Process(app.pid).children()
+                        if p.name().lower() == "mora-worker.exe"
+                    ]
+                    if workers:
+                        break
+                    time.sleep(0.05)
+                assert workers, "Installed app did not start its worker"
             assert not errors, errors
             close_window(app.pid)
             app.wait(timeout=15)
             assert app.returncode == 0
-            _, alive = psutil.wait_procs(workers, timeout=5)
-            assert not alive, "Import worker survived window close"
-            print("Desktop worker stopped on window close")
+            if not restart:
+                _, alive = psutil.wait_procs(workers, timeout=5)
+                assert not alive, "Import worker survived window close"
+                print("Desktop worker stopped on window close")
         finally:
             if app.poll() is None:
                 close_window(app.pid)
@@ -278,32 +240,22 @@ def main():
         dest = Path(tmp) / "Mora 测试"
         # NSIS requires an unquoted /D argument at the end of the command line.
         subprocess.run(f'"{installer}" /S /D={dest}', check=True, timeout=180)
-        assert not (dest / "worker/mora-worker.exe").exists()
-        archive = ROOT / "src-tauri/worker-package/mora-worker.tar.xz"
-        app_size = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
-        print("Installed app bytes", app_size)
-        assert installer.stat().st_size <= 15_000_000
-        create_fictional_clip(data / "clips", CLIP_FIXTURES[0])
-        with local_mirror(archive) as (mirror, hits), sync_playwright() as playwright:
-            for restart in (False, True):
-                if restart:
-                    # Reinstall the UI with a now unavailable mirror.
-                    subprocess.run(f'"{installer}" /S /D={dest}', check=True, timeout=180)
-                exercise(playwright, dest / "mora.exe", Path(tmp) / "profile", restart, mirror)
-                assert hits == ["/worker", "/worker"], hits
-        (worker,) = data.glob(".mora-tools-*/mora-worker.exe")
+        worker = dest / "worker/mora-worker.exe"
         subprocess.run([worker, "--help"], check=True, timeout=30)
         subprocess.run([worker.parent / "_internal/ffmpeg.exe", "-version"], check=True, timeout=15)
         subprocess.run([worker.parent / "_internal/deno.exe", "--version"], check=True, timeout=15)
-        installed = sum(p.stat().st_size for p in worker.parent.rglob("*") if p.is_file())
-        print("Tools bytes", archive.stat().st_size, "installed", installed)
+        installed = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
+        print("Installed bytes", installed)
+        print("Worker bytes", sum(p.stat().st_size for p in worker.parent.rglob("*") if p.is_file()))
+        create_fictional_clip(data / "clips", CLIP_FIXTURES[0])
+        with sync_playwright() as playwright:
+            for restart in (False, True):
+                exercise(playwright, dest / "mora.exe", Path(tmp) / "profile", restart)
         assert not (data / "clips" / CLIP_FIXTURES[0]["id"]).exists()
         from benchmark_worker import benchmark
         model = benchmark(worker)
-        print("First use download bytes excluding media",
-              installer.stat().st_size + archive.stat().st_size + model)
-        print("Installed bytes excluding media", app_size + installed + model)
-        print("UI-only update bytes", installer.stat().st_size, "tools transferred", 0)
+        print("First use download bytes excluding media", installer.stat().st_size + model)
+        print("Installed bytes including model", installed + model)
         print("PASS installed app, synthetic microphone, playback and restart")
 
 

@@ -11,7 +11,7 @@ Mora 是一款在本机运行的英语精听工具。选一小段英文访谈，
 ## Windows 10/11 x64 预览版
 
 1. 登录 GitHub，打开 [Windows 构建记录](https://github.com/yucben/mora/actions/workflows/windows.yml)。选项目分支上构建成功的记录，在 **Artifacts** 下下载 **Mora-windows-x64**，解压 ZIP。
-2. 预览版安装包尚未签名。核对构建来源和随附的 SHA-256 校验值后，双击 `Mora_*_x64-setup.exe`。需要导入新视频时，从同一次构建的 **Mora-import-tools-windows-x64** 解压出 `mora-worker.tar.xz` 放进「下载」文件夹。保留这个压缩文件，首次解析时 Mora 会校验并准备工具。如果电脑缺少 WebView2，安装程序会联网补齐。
+2. 预览版安装包尚未签名。核对构建来源和随附的 SHA-256 校验值后，双击 `Mora_*_x64-setup.exe`。安装包已包含 Python、FFmpeg 和转写程序。安装包已包含视频导入和转写工具。如果电脑缺少 WebView2，安装程序会联网补齐。
 3. 从开始菜单打开 **Mora**，直接开始选片。使用 Mora 无需登录。第一次导入会从 Hugging Face 下载约 141 MiB 的英文语音模型。如果下载中断，恢复网络后点 **重试导入**，本次输入会保留。
 4. 已保存的片段可以离线练习。录音时请允许麦克风访问。卸载前请备份 `%LOCALAPPDATA%\com.yucben.mora\clips`，同级的 `models` 目录存放模型缓存。
 

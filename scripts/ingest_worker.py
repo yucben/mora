@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1907,6 +1908,15 @@ def _transcribe_batch(
     return owned, absolute
 
 
+def _validate_source(target: Path) -> None:
+    # lstat also exposes Windows junctions and other reparse points.
+    for path in (target.parent, target, target / "segments.json", target / "audio.wav"):
+        meta = path.lstat()
+        expected = stat.S_ISDIR if path in (target.parent, target) else stat.S_ISREG
+        if not expected(meta.st_mode) or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValidationError("Invalid transcription source")
+
+
 def _publish_snapshot(target: Path, detail: dict[str, Any]) -> None:
     output = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", delete=False, dir=target.parent, prefix=".transcribing-",
@@ -1919,6 +1929,7 @@ def _publish_snapshot(target: Path, detail: dict[str, Any]) -> None:
             os.fsync(output.fileno())
         if (target / ".mora-trashed-v1").exists():
             raise MediaError("Video moved to Trash")
+        _validate_source(target)
         temporary.replace(target / "segments.json")
     finally:
         temporary.unlink(missing_ok=True)
@@ -1942,6 +1953,8 @@ def transcribe_source(
         raise ValidationError("Invalid transcription checkpoint")
     pending -= finished
     while pending:
+        if published:
+            _validate_source(target)
         if (target / ".mora-trashed-v1").exists():
             raise MediaError("Video moved to Trash")
         try:
@@ -2000,6 +2013,7 @@ def transcribe_source(
 def cmd_resume(args: argparse.Namespace) -> dict[str, Any]:
     clips_dir = Path(args.clips_dir)
     target = clips_dir / validate_clip_id(args.clip_id)
+    _validate_source(target)
     detail = json.loads((target / "segments.json").read_text(encoding="utf-8"))
     wav_path = target / "audio.wav"
     if (detail["id"] != args.clip_id or not detail.get("youtube") or not detail.get("transcription")
