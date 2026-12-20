@@ -80,7 +80,9 @@ impl<R: Read + Seek> PcmReader<R> {
             return Err(CoreError::Parse("invalid WAV fmt chunk (zero channels or sample rate)".into()));
         }
         let (offset, size) = data.ok_or_else(|| CoreError::Parse("missing WAV data chunk".into()))?;
-        let frames = size / (channels as u64 * 2);
+        let stride = channels as u64 * 2;
+        let frames = size / stride;
+        truncated |= size % stride != 0;
         Ok(Self { stream, sample_rate, channels, offset, frames, truncated })
     }
 
@@ -111,18 +113,21 @@ impl<R: Read + Seek> PcmReader<R> {
         Ok(WavAudio { sample_rate: self.sample_rate, samples })
     }
 
+    fn frame_at(&self, ms: u32) -> u64 {
+        (ms as u64 * self.sample_rate as u64 / 1000).min(self.frames)
+    }
+
     fn window(&mut self, win: LoopWindow) -> Result<WavAudio, CoreError> {
-        let frame = |ms: u32| (ms as u64 * self.sample_rate as u64 / 1000).min(self.frames);
-        self.read(frame(win.start_ms), frame(win.end_ms))
+        self.read(self.frame_at(win.start_ms), self.frame_at(win.end_ms))
     }
 }
 
 impl WavAudio {
     /// Restoration requires a complete, playable file. Normal reads can still
     /// use the available frames of a partial recording.
-    pub(crate) fn validate_file(path: impl AsRef<Path>) -> Result<(), CoreError> {
+    pub(crate) fn validate_file(path: impl AsRef<Path>, last_start_ms: u32) -> Result<(), CoreError> {
         let reader = PcmReader::open(File::open(path)?)?;
-        if reader.truncated || reader.frames == 0 {
+        if reader.truncated || reader.frame_at(last_start_ms) == reader.frames {
             return Err(CoreError::Parse("invalid or incomplete WAV".into()));
         }
         Ok(())

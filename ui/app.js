@@ -626,6 +626,8 @@ class AudioEngine {
     }
     this.isPlaying = false;
     if (resetOffset) {
+      this.activeKey = null;
+      this.activeBuffer = null;
       this.pausedOffsetSec = 0;
       this.startOffsetSec = 0;
     }

@@ -89,14 +89,16 @@ impl ClipStore {
         if present == trashed {
             return Ok(());
         }
-        if self.read_clip(id)?.id != *id {
+        let clip = self.read_clip(id)?;
+        if clip.id != *id {
             return Err(CoreError::InvalidParameter("clip ID mismatch".into()));
         }
         if trashed {
             fs::create_dir(marker)?;
         } else {
             // Keep the marker if the clip would break the active library.
-            WavAudio::validate_file(self.audio_path(id)?)?;
+            let last_start_ms = clip.segments.iter().map(|s| s.original_start_ms).max().unwrap_or(0);
+            WavAudio::validate_file(self.audio_path(id)?, last_start_ms)?;
             let notes = dir.join("blindspots.md");
             if notes.try_exists()? {
                 fs::read_to_string(notes)?;

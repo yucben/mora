@@ -1202,13 +1202,28 @@ print(json.dumps({
         assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
         assert!(clip.join(".mora-trashed-v1").is_dir());
         assert_eq!(get("/api/clips/sample-clip").status, 404);
-        for data_size in [0, before[0].len() as u32] {
+        // Even a complete frame is insufficient if a sentence starts beyond
+        // the available audio. The second sentence starts at frame 32,000.
+        for data_size in [0, 2, 64_000, before[0].len() as u32] {
             let mut invalid = before[0].clone();
             invalid[40..44].copy_from_slice(&data_size.to_le_bytes());
             fs::write(&audio, invalid).unwrap();
             assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
             assert!(clip.join(".mora-trashed-v1").is_dir());
         }
+        // Streamed WAVs can have unknown lengths, but must end on a frame.
+        let mut streamed = before[0].clone();
+        streamed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        streamed[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        for size in [47, streamed.len() - 1] {
+            fs::write(&audio, &streamed[..size]).unwrap();
+            assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+            assert!(clip.join(".mora-trashed-v1").is_dir());
+        }
+        // A one-frame difference from the metadata duration is harmless.
+        fs::write(&audio, &streamed[..streamed.len() - 2]).unwrap();
+        assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        assert_eq!(request(&restarted, HttpMethod::Put, url).status, 200);
         fs::write(audio, &before[0]).unwrap();
         for _ in 0..2 {
             assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
