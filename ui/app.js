@@ -3,7 +3,7 @@ import { showStorage } from './storage.js';
 // Mora — Minimalist Geek Single-Window UI
 // Vanilla ES2022, zero external dependencies, 100% offline local.
 
-import { lessonSelection, selectionWindow } from './context.js';
+import { lessonSelection, selectionWindow, neighborSource, inSentence } from './context.js';
 import { questionPanel } from './questions.js';
 import { attachDictionary, stopWord } from './word-card.js';
 import { showStudyNotes } from './notes.js';
@@ -524,6 +524,7 @@ class AudioEngine {
       if (seq !== this.playSeq) return null;
     }
     const passage = state.stage === 3 ? this.passage || currentLesson()?.context : null;
+    segId = passage?.id ?? segId;
     const key = `${clipId}:${segId}:${speed.toFixed(1)}` +
       (passage ? `:${passage.start_ms}-${passage.end_ms}` : '');
     if (this.activeKey === key && this.activeBuffer) {
@@ -4358,7 +4359,17 @@ function renderStage3() {
 
   const questions = questionPanel({
     el, includeOption, selection: noteSelection,
-    ask: payload => api.ask(state.activeClipId, currentSegment().id, payload),
+    async ask(payload) {
+      const clipId = state.activeClipId;
+      const source = payload.selection?.source;
+      if (!source) return api.ask(clipId, currentSegment().id, payload);
+      const lesson = await api.getSegmentCoach(clipId, source.id);
+      if (!root.isConnected || currentLesson()?.lesson_key !== payload.lesson_key) throw new Error('HTTP 409');
+      return api.ask(clipId, source.id, {
+        ...payload, lesson_key: lesson.lesson_key,
+        selection: inSentence(payload.selection, lesson.context, state.clip.segments),
+      });
+    },
     pin: span => {
       const options = document.getElementById('note-options');
       if (!options) return;
@@ -4501,28 +4512,35 @@ async function saveStudyNote() {
     setStatus(t('notes.selectWithin'), 'error');
     return;
   }
+  const source = selection?.source;
+  const clip = state.clip;
   const coach = currentLesson();
   const options = document.getElementById('note-options');
   const chosen = name => Array.from(options.querySelectorAll(`[name="${name}"]:checked`));
-  const comment = options.querySelector('textarea');
-  const translation = coach?.translation || seg.translation;
   const card = document.getElementById('deep-context-card');
   card.saving = true;
   button.setAttribute('aria-busy', 'true');
   button.disabled = true;
   options.inert = true;
   try {
-    await api.saveNote(state.activeClipId, seg.id, {
+    // Snapshot the marked items before looking up a neighboring sentence.
+    const draft = {
       selected_text: selection?.text || seg.text,
       whole_sentence: !selection,
       sentence: selection?.example ? selection.sentence : coach?.context?.sentence,
       example: Boolean(selection?.example),
-      translation: selection?.example ? null : translation?.trim() || null,
-      omit_translation: Boolean(translation && !chosen('translation').length),
+      translation: selection?.example ? null : (coach?.translation || seg.translation)?.trim() || null,
+      omit_translation: Boolean(options.querySelector('[name=translation]') && !chosen('translation').length),
       explanations: chosen('explanation').map(input => input.value),
       answers: chosen('answer').map(input => input.reply ?? coach.answers[input.value]),
-      comment: comment.value,
-    });
+      comment: options.querySelector('textarea').value,
+    };
+    if (source) {
+      const lesson = await api.getSegmentCoach(clip.id, source.id);
+      draft.sentence = inSentence(selection, lesson.context, clip.segments).sentence;
+      draft.translation = lesson.translation || null;
+    }
+    await api.saveNote(clip.id, source?.id ?? seg.id, draft);
     const saved = card.querySelector('#note-options') ?? card.draft ?? options;
     saved.querySelector('textarea').value = '';
     saved.savedRange = null;
@@ -4607,12 +4625,16 @@ function renderStage3Context() {
   const sentence = context?.sentence || seg.text;
   const translation = coach?.translation || seg.translation;
   const phrases = [...(coach?.weak_forms || []), ...(coach?.contractions || [])];
-  const neighbor = (side, text, boundary) => el('div', {
-    className: 'context-neighbor', lang: text ? 'en' : null,
-    dataset: { testid: 'deep-context-' + side, studyText: text ? true : null },
-    text: text || (boundary && state.clip.transcript_complete !== false
-      ? t(side === 'prev' ? 'stage3.clipStart' : 'stage3.clipEnd') : ''),
-  });
+  const neighbor = (side, text, boundary) => {
+    const block = el('div', {
+      className: 'context-neighbor', lang: text ? 'en' : null,
+      dataset: { testid: 'deep-context-' + side, studyText: text ? true : null },
+      text: text || (boundary && state.clip.transcript_complete !== false
+        ? t(side === 'prev' ? 'stage3.clipStart' : 'stage3.clipEnd') : ''),
+    });
+    if (text) block.studySource = neighborSource(state.clip.segments, context, side);
+    return block;
+  };
   const keepSelection = event => event.preventDefault();
   card.append(
     el('div', { className: 'section-head' }, [
@@ -4662,7 +4684,12 @@ function renderStage3Context() {
     options.open = draft.open;
     if (draft.sentence === sentence) {
       const range = draft.savedRange;
-      if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
+      if (range?.source) {
+        const blocks = card.querySelectorAll('.context-neighbor');
+        if ([...blocks].some(b => b.studySource?.id === range.source.id && b.textContent === range.sentence)) {
+          options.savedRange = range;
+        }
+      } else if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
       const translated = options.querySelector('[name=translation]');
       if (translated) translated.checked = draft.querySelector('[name=translation]')?.checked ?? true;
       if (coach) options.querySelector('.note-extras').replaceWith(draft.querySelector('.note-extras'));
@@ -4840,7 +4867,8 @@ function renderStage3Coach() {
     };
     const checked = new Set();
     extras.querySelectorAll('input').forEach((input, i) => {
-      if (input.checked) checked.add(choice(input, i, extras.report));
+      // The questions panel reattaches its own checked reply nodes after this refresh.
+      if (input.checked && !input.reply) checked.add(choice(input, i, extras.report));
     });
     extras.replaceChildren(
       ...[...explanations, ...weakExplanations].map(text => includeOption('explanation', text, text)),

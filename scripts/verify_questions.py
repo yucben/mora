@@ -4,6 +4,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
+from verify_dictionary import click_word
 from verify_e2e import CLIP_FIXTURES, SHOT_DIR, create_fictional_clip
 from verify_notes import select_text, session
 
@@ -33,7 +34,7 @@ def main():
                 lesson.update(
                     lesson_key=url.split("/")[-2], coach_enabled=enabled,
                     language="zh", ai_ready=ready, examples=[EXAMPLE],
-                    explanations=["Try another example."],
+                    explanations=["Meaning", "Culture", "Structure", "Try another example.", "Stress"],
                     translation=TRANSLATION if ready else None,
                 )
                 route.fulfill(json=lesson)
@@ -97,6 +98,7 @@ def main():
             expect(field).to_be_visible()
             by_id("note-options").click()
             by_id("new-note-comment").fill("private note")
+            by_id("coach-section-3").locator("summary").click()
             select_text(page.locator("[data-study-example]").first, "meant to")
             expect(by_id("question-selection")).to_contain_text("meant to")
             expect(by_id("play-selection")).to_be_hidden()
@@ -117,6 +119,9 @@ def main():
                                       history=[dict(question=replies[0]["question"], answer=ANSWER)])
             assert not page.request.get(page.url + "api/notes").json().get("notes")
             by_id("include-answer").last.check()
+            by_id("locale-toggle").click()
+            expect(by_id("include-answer").last).to_be_checked()
+            expect(by_id("question-selection")).to_contain_text("meant to")
             page.locator(".lesson-questions").evaluate("panel => panel.scrollIntoView({block: 'center'})")
             assert by_id("ask-submit").evaluate("el => el.clientHeight < 50")
             page.screenshot(path=SHOT_DIR / "questions.png")
@@ -127,6 +132,7 @@ def main():
             assert note["selected_text"] == "meant to"
             assert note["answers"] == [dict(question=replies[1]["question"], answer=ANSWER)]
             assert note["comment"] == "private note"
+            by_id("locale-toggle").click()
             select_text(by_id("question-answer").last, "expresses intent")
             by_id("ask-grammar").click()
             expect(by_id("question-answer")).to_have_count(3)
@@ -145,9 +151,14 @@ def main():
             by_id("ask-sound").click()
             expect(by_id("question-answer")).to_have_count(1)
             assert not replies[-1]["selection"]["example"] and not replies[-1]["history"]
-            by_id("stage-view-3").evaluate("(root, span) => root.onQuestion(span)", span)
+            by_id("question-selection").click()
+            block = by_id("deep-segment-text")
+            block.scroll_into_view_if_needed()
+            click_word(page, block, "keep")
+            by_id("word-details").click()
+            by_id("word-question").click()
             expect(field).to_be_focused()
-            expect(by_id("question-selection")).to_contain_text("meant to")
+            expect(by_id("question-selection")).to_contain_text("keep")
             assert len(replies) == 5
             pending = []
             page.route("**/segments/2/ask", pending.append, times=1)
