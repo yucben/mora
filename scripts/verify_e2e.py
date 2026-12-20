@@ -517,7 +517,7 @@ def verify_slice_during_import(page, base_url: str) -> None:
     title = page.get_by_test_id("slice-title-input")
     # Each edit must cancel auto-selection on its own. Use real, loadable clip
     # details so a mistaken switch cannot be masked by a failed clip request.
-    for edit in ("start", "end", "title", "late-title", "empty"):
+    for edit in ("start", "end", "title", "late-title", "empty", "stale-list", "bad-detail"):
         clips = [] if edit == "empty" else [original]
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         page.goto(base_url)
@@ -539,7 +539,11 @@ def verify_slice_during_import(page, base_url: str) -> None:
         elif edit == "empty":
             expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
 
-        clips.append(imported)
+        if edit != "stale-list":
+            clips.append(imported)
+        if edit == "bad-detail":
+            page.route(f"**/api/clips/{imported['id']}", lambda route: route.fulfill(
+                json={}), times=1)
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         done = {"status": "done", "clip": imported}
         if edit == "late-title":
@@ -559,7 +563,16 @@ def verify_slice_during_import(page, base_url: str) -> None:
         expect(page.locator("#status-message")).to_contain_text(imported["title"])
         expect(page.get_by_test_id("yt-import-progress")).to_have_count(0)
         expect(page.get_by_test_id(f"clip-item-{imported['id']}")).to_be_visible()
-        if edit == "empty":
+        if edit == "bad-detail":
+            expect(page.locator("#status-message")).to_contain_text("打开失败")
+            expect(page.locator("#topbar-clip-title")).to_have_text(original["title"])
+            page.get_by_test_id(f"clip-item-{imported['id']}").click()
+            expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        elif edit == "stale-list":
+            expect(page.locator("#status-message")).to_contain_text("列表可能不完整")
+            expect(page.get_by_test_id(f"clip-item-{original['id']}")).to_be_visible()
+            expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        elif edit == "empty":
             expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
             page.get_by_test_id("start-blind-btn").click()
             expect(page.get_by_test_id("dictation-input")).to_be_visible()
@@ -1215,6 +1228,8 @@ def main() -> None:
             inp.click()
             words = seg2["text"].split()
             flawed_hyp = " ".join(w for idx, w in enumerate(words) if idx not in (1, len(words) // 2))
+            notes_file = tmp_clips / interview_id / "blindspots.md"
+            original_notes = notes_file.read_bytes()
             inp.fill(flawed_hyp)
             page.keyboard.press("Tab")
             page.wait_for_timeout(120)
@@ -1224,6 +1239,19 @@ def main() -> None:
             diff_text = page.locator('[data-testid="diff-output"]').inner_text()
             assert "+something" in diff_text and "+Nora's" in diff_text, f"Inline diff missed +something/+Nora's: {diff_text}"
             page.screenshot(path=str(SHOT_DIR / "03-zh-diff-1280.png"))
+
+            # Feedback is per attempt. Neither repeating an error nor fixing it saves a note.
+            assert notes_file.read_bytes() == original_notes
+            expect(page.get_by_test_id("status-message")).to_contain_text("本次听写")
+            expect(page.get_by_test_id("diff-output")).not_to_contain_text("盲点")
+            for attempt in (flawed_hyp, seg2["text"]):
+                inp.fill(attempt)
+                with page.expect_response(lambda r: r.url.endswith("/segments/2/grade")) as response:
+                    inp.press("Enter")
+                result = response.value.json()
+                assert result["report"]["passed"] == (attempt == seg2["text"])
+                assert notes_file.read_bytes() == original_notes
+            expect(page.get_by_test_id("status-message")).to_contain_text("听写通过")
 
             # Soft-gate unlock resets on Alt+ArrowRight
             page.keyboard.press("Alt+u")

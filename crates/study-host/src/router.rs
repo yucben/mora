@@ -7,12 +7,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use study_core::audio::{
-    analyze_fluency_with_rates, extract_waveform_peaks, render_segment_wav, slice_raw_ms,
+    analyze_fluency_with_rates, extract_waveform_peaks, render_loop_wav,
 };
 use study_core::cues::{build_recall_cues, count_words, hint_for_level, DeepCoach, OfflineHeuristicCoach};
 use study_core::diff::grade_dictation;
-use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport};
+use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport, LoopWindow};
 use study_core::store::ClipStore;
+use study_core::notes::{ReviewStatus, StudyNote};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -109,6 +110,14 @@ pub enum Route {
         id: ClipId,
         seg_id: u32,
     },
+    ListNotes,
+    CreateNote {
+        id: ClipId,
+        seg_id: u32,
+    },
+    UpdateNote(String),
+    DeleteNote(String),
+    NoteAudio(String),
     ListBlindSpots {
         id: ClipId,
     },
@@ -447,6 +456,16 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 seg_id: parse_seg_id(seg_id)?,
             })
         }
+        (HttpMethod::Get, ["api", "notes"]) => Ok(Route::ListNotes),
+        (HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "notes"]) => {
+            Ok(Route::CreateNote {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+            })
+        }
+        (HttpMethod::Post, ["api", "notes", id]) => Ok(Route::UpdateNote((*id).into())),
+        (HttpMethod::Delete, ["api", "notes", id]) => Ok(Route::DeleteNote((*id).into())),
+        (HttpMethod::Get, ["api", "notes", id, "audio.wav"]) => Ok(Route::NoteAudio((*id).into())),
         (HttpMethod::Get, ["api", "clips", id, "blindspots"]) => Ok(Route::ListBlindSpots {
             id: parse_clip_id(id)?,
         }),
@@ -496,6 +515,25 @@ struct GradeRequest {
     hypothesis: String,
     #[serde(default)]
     auto_record_blindspots: bool,
+}
+
+#[derive(Deserialize)]
+struct CreateNoteRequest {
+    selected_text: String,
+    #[serde(default)]
+    whole_sentence: bool,
+    translation: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateNoteRequest {
+    comment: Option<String>,
+    status: Option<ReviewStatus>,
+}
+
+#[derive(Serialize)]
+struct NotesResponse {
+    notes: Vec<StudyNote>,
 }
 
 #[derive(Deserialize)]
@@ -680,7 +718,7 @@ pub fn dispatch(
                 Ok(c) => c,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let audio = match ctx.store.load_audio(&id) {
+            let waveform_peaks = match ctx.store.overview(&id, 240) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
@@ -688,7 +726,6 @@ pub fn dispatch(
                 Ok(b) => b,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let waveform_peaks = extract_waveform_peaks(&audio.samples, 240);
             HttpResponse::json(
                 200,
                 &ClipDetailResponse {
@@ -705,25 +742,14 @@ pub fn dispatch(
             pad_start_ms,
             pad_end_ms,
         } => {
-            let clip = match ctx.store.load_clip(&id) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let idx = match clip.segment_index(seg_id) {
-                Ok(i) => i,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let audio = match ctx.store.load_audio(&id) {
+            let audio = match ctx.store.load_segment_audio(&id, seg_id, pad_start_ms, pad_end_ms) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            match render_segment_wav(&audio, &clip.segments, idx, speed, pad_start_ms, pad_end_ms) {
-                Some(wav) => HttpResponse {
-                    status: 200,
-                    content_type: "audio/wav",
-                    body: wav,
-                },
-                None => HttpResponse::error(404, format!("segment {seg_id} not found")),
+            HttpResponse {
+                status: 200,
+                content_type: "audio/wav",
+                body: render_loop_wav(&audio.samples, speed, audio.sample_rate),
             }
         }
         Route::SegmentWaveform {
@@ -741,12 +767,11 @@ pub fn dispatch(
                 Ok(w) => w,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let audio = match ctx.store.load_audio(&id) {
+            let audio = match ctx.store.load_window(&id, win) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let slice = slice_raw_ms(&audio.samples, audio.sample_rate, win.start_ms, win.end_ms);
-            let peaks = extract_waveform_peaks(slice, bars);
+            let peaks = extract_waveform_peaks(&audio.samples, bars);
             HttpResponse::json(
                 200,
                 &SegmentWaveformResponse {
@@ -825,6 +850,39 @@ pub fn dispatch(
             };
             HttpResponse::json(200, &ctx.coach.analyze_segment(seg))
         }
+        Route::ListNotes => match ctx.store.list_notes() {
+            Ok(notes) => HttpResponse::json(200, &NotesResponse { notes }),
+            Err(e) => HttpResponse::from_core_error(e),
+        },
+        Route::CreateNote { id, seg_id } => {
+            let req: CreateNoteRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            let selection = (!req.whole_sentence).then_some(req.selected_text.as_str());
+            match ctx.store.create_note(&id, seg_id, selection, req.translation.as_deref()) {
+                Ok(note) => HttpResponse::json(201, &note),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
+        }
+        Route::UpdateNote(id) => {
+            let req: UpdateNoteRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            match ctx.store.update_note(&id, req.comment.as_deref(), req.status) {
+                Ok(note) => HttpResponse::json(200, &note),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
+        }
+        Route::DeleteNote(id) => match ctx.store.delete_note(&id) {
+            Ok(()) => HttpResponse::json(200, &serde_json::json!({ "deleted": true })),
+            Err(e) => HttpResponse::from_core_error(e),
+        },
+        Route::NoteAudio(id) => match ctx.store.note_audio(&id) {
+            Ok(body) => HttpResponse { status: 200, content_type: "audio/wav", body },
+            Err(e) => HttpResponse::from_core_error(e),
+        },
         Route::ListBlindSpots { id } => match ctx.store.load_blindspots(&id) {
             Ok((blindspots, markdown)) => {
                 HttpResponse::json(200, &BlindSpotsMarkdownResponse { blindspots, markdown })
@@ -869,17 +927,12 @@ pub fn dispatch(
                 Ok(s) => s,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let audio = match ctx.store.load_audio(&id) {
+            let win = LoopWindow { start_ms: seg.original_start_ms, end_ms: seg.original_end_ms };
+            let audio = match ctx.store.load_window(&id, win) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let ref_pcm = slice_raw_ms(
-                &audio.samples,
-                audio.sample_rate,
-                seg.original_start_ms,
-                seg.original_end_ms,
-            );
-            let report = analyze_fluency_with_rates(ref_pcm, audio.sample_rate, &hyp_pcm, hyp_sr);
+            let report = analyze_fluency_with_rates(&audio.samples, audio.sample_rate, &hyp_pcm, hyp_sr);
             HttpResponse::json(200, &report)
         }
         Route::SliceClip { id } => {
@@ -1486,6 +1539,52 @@ print(json.dumps({
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn notes_api_survives_removing_the_clip_and_restarting() {
+        let (base, ctx) = setup_fixture("study-notes");
+        let create = "/api/clips/sample-clip/segments/2/notes";
+        let post = |body: &[u8]| dispatch(&ctx, &HttpMethod::Post, create, body, None);
+        assert_eq!(post(br#"{}"#).status, 400);
+        let res = post(r#"{"selected_text":"so demoralizing","translation":"真让人泄气"}"#.as_bytes());
+        assert_eq!(res.status, 201);
+        let note: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(note["translation"], "真让人泄气");
+        assert_eq!(note["status"], "pending");
+        let url = format!("/api/notes/{}", note["id"].as_str().unwrap());
+        let audio_url = format!("{url}/audio.wav");
+        drop(ctx);
+        fs::remove_dir_all(base.join("data/clips/sample-clip")).unwrap();
+
+        let ctx = AppContext::new(base.join("data/clips"), base.join("ui"));
+        let get = |url| dispatch(&ctx, &HttpMethod::Get, url, &[], None);
+        let update = |body: &[u8]| dispatch(&ctx, &HttpMethod::Post, &url, body, None);
+        let delete = |url| dispatch(&ctx, &HttpMethod::Delete, url, &[], None);
+        let library: serde_json::Value = serde_json::from_slice(&get("/api/clips").body).unwrap();
+        assert_eq!(library["clips"], serde_json::json!([]));
+        assert_eq!(get("/api/notes/../audio.wav").status, 400);
+        assert_eq!(delete("/api/notes/..%2Fsample-clip").status, 400);
+        assert_eq!(update(br#"{"comment":"x","status":"unknown"}"#).status, 400);
+        let list: serde_json::Value = serde_json::from_slice(&get("/api/notes").body).unwrap();
+        assert_eq!(list["notes"][0], note);
+        let audio = get(&audio_url);
+        assert_eq!((audio.status, audio.content_type), (200, "audio/wav"));
+        assert!(audio.body.starts_with(b"RIFF"));
+        assert_eq!(update(br#"{}"#).status, 400);
+        assert_eq!(update(br#"{"comment":"stress"}"#).status, 200);
+        let edited = update(br#"{"status":"reviewing"}"#);
+        assert_eq!(edited.status, 200);
+        let mut expected = note;
+        expected["status"] = "reviewing".into();
+        expected["comment"] = "stress".into();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&edited.body).unwrap(), expected);
+        assert_eq!(get(&audio_url).body, audio.body);
+        assert_eq!(delete(&url).status, 200);
+        assert_eq!(get(&audio_url).status, 404);
+        assert_eq!(delete(&url).status, 404);
+        assert_eq!(get("/api/notes").body, br#"{"notes":[]}"#);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

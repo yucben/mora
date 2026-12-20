@@ -3,10 +3,10 @@
 //! Zero global shared mutable lock: each clip owns its own directory (`segments.json`,
 //! `audio.wav`, `blindspots.md`) and commits mutations atomically via temp file + rename.
 
-use crate::audio::{encode_wav_16bit, slice_loop_with_fade, WavAudio};
+use crate::audio::{apply_cosine_fade, encode_wav_16bit, WavAudio};
 use crate::model::{
     compute_loop_window, BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError,
-    DiffTier, GradeReport, Segment,
+    DiffTier, GradeReport, LoopWindow, Segment,
 };
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -95,7 +95,7 @@ impl ClipStore {
         Ok(detail)
     }
 
-    pub fn load_audio(&self, id: &ClipId) -> Result<WavAudio, CoreError> {
+    fn audio_path(&self, id: &ClipId) -> Result<PathBuf, CoreError> {
         let wav_path = self.clip_dir(id).join("audio.wav");
         if !wav_path.is_file() {
             return Err(CoreError::NotFound(format!(
@@ -103,7 +103,35 @@ impl ClipStore {
                 id.as_str()
             )));
         }
-        WavAudio::from_file(wav_path)
+        Ok(wav_path)
+    }
+
+    pub fn load_audio(&self, id: &ClipId) -> Result<WavAudio, CoreError> {
+        WavAudio::from_file(self.audio_path(id)?)
+    }
+
+    pub fn overview(&self, id: &ClipId, bars: usize) -> Result<Vec<f32>, CoreError> {
+        crate::audio::file_waveform(&self.audio_path(id)?, bars)
+    }
+
+    pub fn load_window(&self, id: &ClipId, win: LoopWindow) -> Result<WavAudio, CoreError> {
+        WavAudio::from_window(self.audio_path(id)?, win)
+    }
+
+    pub fn load_segment_audio(
+        &self,
+        id: &ClipId,
+        seg_id: u32,
+        pad_start_ms: u32,
+        pad_end_ms: u32,
+    ) -> Result<WavAudio, CoreError> {
+        let clip = self.load_clip(id)?;
+        let idx = clip.segment_index(seg_id)?;
+        let (_, audio) = WavAudio::from_selection(self.audio_path(id)?, |duration| {
+            compute_loop_window(&clip.segments, idx, duration, pad_start_ms, pad_end_ms)
+                .expect("segment index was checked above")
+        })?;
+        Ok(audio)
     }
 
     pub fn load_blindspots(&self, id: &ClipId) -> Result<(Vec<BlindSpot>, String), CoreError> {
@@ -248,7 +276,6 @@ impl ClipStore {
         }
 
         let parent = self.load_clip(parent_id)?;
-        let parent_audio = self.load_audio(parent_id)?;
 
         let start_idx = parent.segment_index(start_seg_id)?;
         let end_idx = parent.segment_index(end_seg_id)?;
@@ -259,26 +286,15 @@ impl ClipStore {
             });
         }
 
-        let parent_dur = parent_audio.duration_ms().max(parent.duration_ms);
-        let first_win =
-            compute_loop_window(&parent.segments, start_idx, parent_dur, 100, 180).unwrap();
-        let last_win =
-            compute_loop_window(&parent.segments, end_idx, parent_dur, 100, 180).unwrap();
-        let base_start_ms = first_win.start_ms;
-        let base_end_ms = last_win.end_ms.min(parent_dur);
-
-        let sliced_pcm = slice_loop_with_fade(
-            &parent_audio.samples,
-            parent_audio.sample_rate,
-            base_start_ms,
-            base_end_ms,
-            15,
-        );
-        let new_duration_ms = if parent_audio.sample_rate > 0 {
-            ((sliced_pcm.len() as u64 * 1000) / (parent_audio.sample_rate as u64)) as u32
-        } else {
-            base_end_ms.saturating_sub(base_start_ms)
-        };
+        let (window, mut audio) = WavAudio::from_selection(self.audio_path(parent_id)?, |duration| {
+            let parent_dur = duration.max(parent.duration_ms);
+            let first = compute_loop_window(&parent.segments, start_idx, parent_dur, 100, 180).unwrap();
+            let last = compute_loop_window(&parent.segments, end_idx, parent_dur, 100, 180).unwrap();
+            LoopWindow { start_ms: first.start_ms, end_ms: last.end_ms.min(parent_dur) }
+        })?;
+        let base_start_ms = window.start_ms;
+        apply_cosine_fade(&mut audio.samples, audio.sample_rate, 15);
+        let new_duration_ms = audio.duration_ms();
 
         let mut new_segments: Vec<Segment> = parent.segments[start_idx..=end_idx]
             .iter()
@@ -312,7 +328,7 @@ impl ClipStore {
             segments: new_segments,
         };
 
-        let wav_bytes = encode_wav_16bit(&sliced_pcm, parent_audio.sample_rate);
+        let wav_bytes = encode_wav_16bit(&audio.samples, audio.sample_rate);
         let seg_json =
             serde_json::to_string_pretty(&new_detail).map_err(|e| CoreError::Parse(e.to_string()))?;
         let blindspots_md = format_blindspots_markdown(&new_detail.title, &[]);
@@ -752,6 +768,30 @@ mod tests {
         assert_eq!(parse_blindspots_markdown(&markdown), entries);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seeked_loops_match_whole_recording_including_padding_and_speed() {
+        use crate::audio::{render_loop_wav, render_segment_wav};
+        let (base, store) = make_temp_store("window");
+        let id = ClipId::parse("speech").unwrap();
+        seed_test_clip(&base, id.as_str());
+        let clip = store.load_clip(&id).unwrap();
+        let full = store.load_audio(&id).unwrap();
+        for bars in [0, 7, 240] {
+            assert_eq!(
+                store.overview(&id, bars).unwrap(),
+                crate::audio::extract_waveform_peaks(&full.samples, bars),
+            );
+        }
+        for (idx, seg) in clip.segments.iter().enumerate() {
+            let part = store.load_segment_audio(&id, seg.id, 500, 500).unwrap();
+            for speed in [0.8, 1.0, 1.2] {
+                let expected = render_segment_wav(&full, &clip.segments, idx, speed, 500, 500);
+                assert_eq!(Some(render_loop_wav(&part.samples, speed, part.sample_rate)), expected);
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

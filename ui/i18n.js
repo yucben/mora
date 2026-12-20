@@ -214,6 +214,35 @@ const MESSAGES = {
     'stage2.diffNextBtn': '下一句段 (Enter)',
     'stage2.diffFailHint': '按 Tab 重听，或切到阶段 3 深度理解 (Ctrl+3)',
 
+    // Study Notes
+    'notes.title': '学习笔记',
+    'notes.close': '关闭',
+    'notes.saveSentence': '保存整句',
+    'notes.saveSelection': '保存选文',
+    'notes.saveHelp': '选中当前句段中的英文，或直接保存整句 (Ctrl+S)',
+    'notes.selectWithin': '请在当前句段内选取英文',
+    'notes.saved': '已保存到学习笔记',
+    'notes.loading': '正在读取学习笔记…',
+    'notes.loadFailed': '读取学习笔记失败，请重试。',
+    'notes.empty': '还没有学习笔记。在精解中选中英文保存，或直接保存整句。',
+    'notes.play': '播放原声',
+    'notes.pause': '暂停',
+    'notes.audioFailed': '原声播放失败，请重试。',
+    'notes.comment': '我的评论',
+    'notes.status': '复习状态',
+    'notes.pending': '待复习',
+    'notes.reviewing': '复习中',
+    'notes.mastered': '已掌握',
+    'notes.update': '保存更改',
+    'notes.updated': '已保存更改',
+    'notes.delete': '删除',
+    'notes.confirm': '同时删除这条笔记和原声音频？',
+    'notes.deleteNow': '确认删除',
+    'notes.cancel': '取消',
+    'notes.finishRecording': '请先结束录音，再打开学习笔记。',
+    'notes.discard': '放弃未保存的更改？',
+    'notes.discardNow': '放弃更改',
+
     // Stage 3: Deep Understanding
     'stage3.selectClipFirst': '请先选择一个精学片段。',
     'stage3.segHeading': '句段 #{id} · {start} – {end}',
@@ -333,7 +362,7 @@ const MESSAGES = {
     'status.hintUnavailable': '提示暂不可用：{error}',
     'status.typeFirst': '请先输入听到的内容，或按住 Alt 临时偷看',
     'status.gradePass': '听写通过 — 按 Enter 或 Ctrl+Enter 进入下一句段',
-    'status.gradeIssues': '发现 {count} 处听写盲点，已自动记入盲点表',
+    'status.gradeIssues': '本次听写有 {count} 处偏差，按 Tab 重听',
     'status.gradeFailed': '听写批改失败：{error}',
     'status.finalSegment': '已是最后一句 — 按 Ctrl+3 进入阶段 3 深度理解',
     'status.recTooShort': '录音过短 — 请多说一会儿再按 Alt+R 停止',
@@ -353,6 +382,9 @@ const MESSAGES = {
     'status.blindspotDeleted': '已删除盲点',
     'status.deleteFailed': '删除失败：{error}',
     'status.localeSwitched': '已切换为中文界面',
+    'status.invalidClip': '片段信息不完整',
+    'status.ytOpenFailed': '已保存“{title}”，打开失败。请在选片页重新选择。',
+    'status.ytRefreshFailed': '已保存“{title}”，片段列表可能不完整。重新打开 Mora 可刷新列表。',
     'status.ytImportDone': '已导入本地片段 “{title}”',
     'status.ytImportFailed': 'YouTube 导入失败：{error}',
   },
@@ -498,6 +530,35 @@ const MESSAGES = {
     'stage2.diffNextBtn': 'Next Segment (Enter)',
     'stage2.diffFailHint': 'Replay with Tab or inspect in Stage 3 (Ctrl+3)',
 
+    // Study Notes
+    'notes.title': 'Study Notes',
+    'notes.close': 'Close',
+    'notes.saveSentence': 'Save sentence',
+    'notes.saveSelection': 'Save selection',
+    'notes.saveHelp': 'Select English in this segment or save the whole sentence (Ctrl+S)',
+    'notes.selectWithin': 'Keep your selection within the current segment.',
+    'notes.saved': 'Saved to Study Notes',
+    'notes.loading': 'Loading study notes…',
+    'notes.loadFailed': 'Couldn’t load study notes. Try again.',
+    'notes.empty': 'No study notes yet. In Deep Understanding, select an expression to save or save the whole sentence.',
+    'notes.play': 'Play audio',
+    'notes.pause': 'Pause',
+    'notes.audioFailed': 'Couldn’t play the audio. Try again.',
+    'notes.comment': 'My comment',
+    'notes.status': 'Review status',
+    'notes.pending': 'Awaiting review',
+    'notes.reviewing': 'Under review',
+    'notes.mastered': 'Mastered',
+    'notes.update': 'Save changes',
+    'notes.updated': 'Changes saved',
+    'notes.delete': 'Delete',
+    'notes.confirm': 'Delete this note and its audio?',
+    'notes.deleteNow': 'Confirm deletion',
+    'notes.cancel': 'Cancel',
+    'notes.finishRecording': 'Finish recording before opening Study Notes.',
+    'notes.discard': 'Discard unsaved changes?',
+    'notes.discardNow': 'Discard changes',
+
     // Stage 3: Deep Understanding
     'stage3.selectClipFirst': 'Select a clip first.',
     'stage3.segHeading': 'Segment #{id} · {start} – {end}',
@@ -617,7 +678,7 @@ const MESSAGES = {
     'status.hintUnavailable': 'Hint unavailable: {error}',
     'status.typeFirst': 'Type what you hear first, or hold Alt to peek',
     'status.gradePass': 'PASS — Press Enter or Ctrl+Enter for next segment',
-    'status.gradeIssues': '{count} listening issue(s) found',
+    'status.gradeIssues': 'Differences in this attempt: {count}. Press Tab to replay.',
     'status.gradeFailed': 'Grading failed: {error}',
     'status.finalSegment': 'Final segment reached — switch to Stage 3 Deep (Ctrl+3)',
     'status.recTooShort': 'Recording too short — hold Alt+R longer while speaking',
@@ -637,6 +698,9 @@ const MESSAGES = {
     'status.blindspotDeleted': 'Deleted Blind Spot',
     'status.deleteFailed': 'Delete failed: {error}',
     'status.localeSwitched': 'Switched UI to English',
+    'status.invalidClip': 'Incomplete clip information',
+    'status.ytOpenFailed': 'Saved “{title}”. Select it again to retry opening it.',
+    'status.ytRefreshFailed': 'Saved “{title}”. Reopen Mora to refresh the clip list.',
     'status.ytImportDone': 'Imported local clip "{title}"',
     'status.ytImportFailed': 'YouTube import failed: {error}',
   },
@@ -718,7 +782,7 @@ export function translateDiffTier(rawTier) {
   }
   if (norm.includes('weak')) return { color: 'orange', label: isZh ? '弱读漏听' : 'WEAK FORM' };
   if (norm.includes('extra')) return { color: 'red', label: isZh ? '多写词' : 'EXTRA' };
-  return { color: 'red', label: isZh ? '盲点' : 'BLIND SPOT' };
+  return { color: 'red', label: isZh ? '用词偏差' : 'WORD MISMATCH' };
 }
 
 export function translateClipKind(rawKind) {
