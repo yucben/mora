@@ -418,7 +418,7 @@ impl ImportManager {
 
     /// Attach to an active worker or continue its durable checkpoint after restart.
     pub fn transcribe(&self, id: ClipId, priority_ms: Option<u32>) -> Result<ImportJobSnapshot, ImportError> {
-        let clip = self.store.load_clip(&id)
+        let clip = self.store.load_transcription_source(&id)
             .map_err(|_| ImportError::Conflict("Video unavailable".into()))?;
         let source = clip.youtube.as_ref().filter(|_| clip.id == id && clip.transcription.is_some())
             .ok_or_else(|| ImportError::BadRequest("Expected a saved transcription".into()))?;

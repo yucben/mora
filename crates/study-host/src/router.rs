@@ -85,6 +85,7 @@ pub enum Route {
     SetTrashed { id: ClipId, trashed: bool },
     GetClip {
         id: ClipId,
+        context_id: Option<u32>,
     },
     SegmentAudio {
         id: ClipId,
@@ -453,6 +454,7 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
         (HttpMethod::Get, ["api", "clips"]) => Ok(Route::ListClips),
         (HttpMethod::Get, ["api", "clips", id]) => Ok(Route::GetClip {
             id: parse_clip_id(id)?,
+            context_id: query.get("context_id").map(|raw| parse_seg_id(raw)).transpose()?,
         }),
         (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "audio.wav"]) => {
             Ok(Route::SegmentAudio {
@@ -641,6 +643,8 @@ struct ClipsListResponse {
 
 #[derive(Serialize)]
 struct ClipDetailResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<study_core::context::SentenceContext>,
     progress: Option<study_core::store::ClipProgress>,
     library_key: String,
     clip: ClipDetail,
@@ -813,7 +817,7 @@ pub fn dispatch(
             }),
             Err(e) => HttpResponse::from_core_error(e),
         },
-        Route::GetClip { id } => {
+        Route::GetClip { id, context_id } => {
             let clip = match ctx.store.load_clip(&id) {
                 Ok(c) => c,
                 Err(e) => return HttpResponse::from_core_error(e),
@@ -829,6 +833,8 @@ pub fn dispatch(
             HttpResponse::json(
                 200,
                 &ClipDetailResponse {
+                    // Compare against the same snapshot the browser will display.
+                    context: context_id.and_then(|seg| clip.sentence_context(seg).ok()),
                     progress: ctx.store.progress(&clip).ok(),
                     library_key: ctx.store.library_key(),
                     clip,

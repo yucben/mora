@@ -337,11 +337,39 @@ class TestProgressiveSource(unittest.TestCase):
                     result = sorted(detail["words"], key=lambda w: w["start_ms"])
                     self.assertEqual([w["text"] for w in result], ["Go", "go", "now."])
 
+    @unittest.skipIf(os.name == "nt", "symlink creation requires Windows privileges")
+    def test_resume_and_publication_reject_links(self):
+        for name in ("", "segments.json", "audio.wav"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                target = root / "clips" / "clip"
+                target.mkdir(parents=True)
+                _write_test_wav(target / "audio.wav")
+                original = json.dumps({"id": "clip", "youtube": {"channel": "Studio"},
+                                       "duration_ms": 2000, "transcription": {"batch_ms": 1000, "completed": [0]}})
+                (target / "segments.json").write_text(original)
+                path = target / name
+                outside = path.rename(root / "outside")
+                path.symlink_to(outside)
+                args = types.SimpleNamespace(clips_dir=target.parent, clip_id="clip")
+                with mock.patch.object(iw, "resolve_whisper_model", return_value="unused"), \
+                     mock.patch.object(iw, "transcribe_source") as worker:
+                    with self.assertRaises(iw.ValidationError):
+                        iw.cmd_resume(args)
+                    worker.assert_not_called()
+                with self.assertRaises(iw.ValidationError):
+                    iw._publish_snapshot(target, {"id": "changed"})
+                self.assertTrue(path.is_symlink())
+                self.assertEqual((target / "segments.json").read_text(), original)
+                self.assertEqual(list(target.parent.glob(".transcribing-*")), [])
+
     def test_interrupted_snapshot_keeps_published_text_and_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / "clip"
             target.mkdir()
             old = {"transcription": {"completed": [0]}, "segments": [{"text": "Still here."}]}
+            _write_test_wav(target / "audio.wav")
+            (target / "segments.json").write_text(json.dumps(old))
             iw._publish_snapshot(target, old)
             with mock.patch.object(Path, "replace", side_effect=OSError("out of space")):
                 with self.assertRaises(OSError):

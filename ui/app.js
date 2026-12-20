@@ -378,7 +378,8 @@ const api = {
     state.unreadableClips = Array.isArray(data.unreadable) ? data.unreadable : [];
     return data;
   },
-  getClip: (id) => apiJson(`/api/clips/${enc(id)}`),
+  getClip: (id, contextId) =>
+    apiJson(`/api/clips/${enc(id)}` + (contextId == null ? '' : '?context_id=' + enc(contextId))),
   setProgress: (id, change) => apiJson(`/api/clips/${enc(id)}/progress`, {
     method: 'PUT', body: JSON.stringify(change),
   }),
@@ -2463,19 +2464,22 @@ async function refreshTranscript(watch) {
   const { clip } = watch;
   while (state.progressWrite) await state.progressWrite;
   const previous = state.progress;
-  const data = await api.getClip(clip.id);
+  const active = currentSegment();
+  const data = await api.getClip(clip.id, active.id);
   if (transcription !== watch || state.clip !== clip) return;
   if (!data.library_key || data.library_key !== watch.libraryKey) throw new Error('Library changed');
-  if (state.progressWrite || previous !== state.progress) return refreshTranscript(watch);
+  if (state.progressWrite || previous !== state.progress || active !== currentSegment()) return refreshTranscript(watch);
 
   // Keep the active object alive for playback, microphone and editing callbacks.
-  const active = currentSegment();
   const key = previous?.keys[state.segmentIdx];
   const index = key && data.progress ? data.progress.keys.indexOf(key)
     : data.clip.segments.findIndex(s => s.id === active.id);
   if (index < 0 || data.clip.segments[index].text !== active.text) throw new Error();
-  const neighbors = () => [clip.segments[state.segmentIdx - 1]?.id, clip.segments[state.segmentIdx + 1]?.id].join('/');
-  const oldContext = neighbors();
+  // A new batch can extend the sentence beyond either immediate neighbor.
+  const context = currentLesson()?.context;
+  const contextChanged = state.coach.key && (!context || !data.context ||
+    ['sentence', 'start_ms', 'end_ms', 'previous', 'next'].some(k => context[k] !== data.context[k]));
+  const headingChanged = index !== state.segmentIdx || clip.transcript_complete !== data.clip.transcript_complete;
   data.clip.segments[index] = Object.assign(active, data.clip.segments[index]);
   Object.assign(clip, data.clip);
   state.segmentIdx = index;
@@ -2484,7 +2488,7 @@ async function refreshTranscript(watch) {
   if (row) Object.assign(row, {
     transcription: clip.transcription, segment_count: clip.segments.length, progress: data.progress,
   });
-  if (oldContext !== neighbors() && typeof onTranscriptContextChanged === 'function') onTranscriptContextChanged();
+  if (contextChanged) onTranscriptContextChanged();
   onTranscriptUpdated();
   updateShellHeaderAndTelemetry();
   if (state.stage === 1) {
@@ -2495,7 +2499,7 @@ async function refreshTranscript(watch) {
     restoreEditableFocus(saved);
     dom.stageViewport.scrollTop = scroll;
     if (list) document.querySelector('.seg-preview-list')?.scrollTo(0, list);
-  } else if (state.stage === 3 && oldContext !== neighbors()) {
+  } else if (state.stage === 3 && headingChanged && !contextChanged) {
     renderStage3Context();
   }
   if (clip.transcript_complete) setStatus(t('transcription.finished'), 'ok');
@@ -3214,6 +3218,9 @@ function renderStage1() {
       },
     });
 
+    const pending = !state.clip.transcript_complete && (sliceStart < 0 || sliceEnd < 0 ||
+      !state.clip.transcription?.batch_ms ||
+      transcriptionGap(state.clip, segs[sliceStart].original_start_ms, segs[sliceEnd].original_end_ms) !== null);
     const sliceForm = el(
       'form',
       {
@@ -3234,7 +3241,8 @@ function renderStage1() {
           type: 'submit',
           className: 'btn',
           dataset: { testid: 'slice-submit-btn' },
-          text: t('stage1.sliceSubmit'),
+          disabled: pending,
+          text: t(pending ? 'stage1.slicePending' : 'stage1.sliceSubmit'),
         }),
       ]
     );

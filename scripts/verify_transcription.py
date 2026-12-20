@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from playwright.sync_api import expect, sync_playwright
-from verify_e2e import CHROME_BIN, HOST_BIN, SHOT_DIR, UI_DIR, free_port, wait_health
+from verify_e2e import CHROME_BIN, HOST_BIN, SHOT_DIR, UI_DIR, create_fictional_clip, free_port, wait_health
 
 
 WORKER = r'''
@@ -34,6 +34,10 @@ def convert(ffmpeg, media, wav, offset, trim):
             out.writeframesraw(bytes(32000 * 60))
 
 def recognize(audio, model):
+    if "thought" in sys.argv:
+        wait_for("extend")
+        return [iw.WordTok("for", 2.1, 2.4), iw.WordTok("another", 2.4, 2.8),
+                iw.WordTok("meeting.", 2.8, 3.5)]
     return [iw.WordTok("We", 122, 122.5), iw.WordTok("left", 122.5, 123),
             iw.WordTok("early.", 123, 124)]
 
@@ -127,6 +131,17 @@ def verify(root, page):
         assert info["transcription"]["completed"] == [0, 16]
         target = info["segments"][1]
         assert target["original_start_ms"] == 3000000
+        item("stage-tab-1").click()
+        item("slice-end-select").select_option(index=1)
+        expect(item("slice-submit-btn")).to_be_disabled()
+        expect(item("slice-submit-btn")).to_contain_text("转写")
+        gap = {"new_id": "gap", "title": "Gap", "start_segment_id": info["segments"][0]["id"],
+               "end_segment_id": target["id"]}
+        assert page.request.post(api + "/slice", data=gap).status == 400
+        assert not (clips / "gap").exists()
+        item("slice-start-select").select_option(index=1)
+        expect(item("slice-submit-btn")).to_be_enabled()
+        item("stage-tab-2").click()
         draft.fill("minute fifty")
         with page.expect_response(api + "/progress") as progress:
             mark.check()
@@ -181,8 +196,45 @@ def verify(root, page):
         deleted = page.request.delete(trash, data={"items": items})
         assert deleted.ok, deleted.text()
         assert not snapshot.parent.exists()
+        # A and B are already present. C completes the thought across a batch
+        # boundary without changing either immediate neighbor of A.
+        def group(i, start, end, text):
+            return dict(id=i, text=text, original_start_ms=start, original_end_ms=end,
+                        padded_start_ms=start, padded_end_ms=end)
+        create_fictional_clip(clips, dict(
+            info, id="thought", title="Meeting", duration_ms=8000, pitch_hz=170,
+            words=[], transcription={"batch_ms": 4000, "completed": [0]},
+            segments=[group(1, 2000, 3000, "I was running"), group(2, 3000, 4000, "late")],
+        ))
+        # A resume without a priority must not launch a worker for linked material.
+        for path in (clips / "thought", clips / "thought/segments.json", clips / "thought/audio.wav"):
+            outside = path.rename(root / "outside")
+            path.symlink_to(outside)
+            resumed = page.request.post(url + "/api/clips/thought/transcription",
+                                        data={"library_key": library, "priority_ms": None})
+            assert resumed.status == 409, resumed.text()
+            path.unlink()
+            outside.rename(path)
+        page.reload(wait_until="networkidle")
+        item("stage-tab-3").click()
+        sentence = item("deep-segment-text")
+        expect(sentence).to_have_text("I was running late")
+        item("note-options").click()
+        item("new-note-comment").fill("draft across batches")
+        item("blindspot-note-input").fill("keep this separate draft")
+        (root / "extend").touch()
+        expect(status).to_be_hidden(timeout=10000)
+        expect(sentence).to_have_text("I was running late for another meeting.")
+        expect(item("new-note-comment")).to_have_value("draft across batches")
+        expect(item("blindspot-note-input")).to_have_value("keep this separate draft")
+        with page.expect_response(url + "/api/clips/thought/segments/1/notes") as saved:
+            item("save-note-btn").click()
+        assert saved.value.ok, saved.value.text()
+        note = page.request.get(url + "/api/notes").json()["notes"][0]
+        assert note["sentence"] == sentence.inner_text() and note["comment"] == "draft across batches"
         assert not errors, errors
-        print("First practice, priority at 50:00, interruption, split, restart, 40/40 batches and Trash passed")
+        print("First practice, 50:00 priority, slice gaps, interruption, split, restart, 40/40 batches, "
+              "Trash, linked sources, cross-batch notes and drafts passed")
     finally:
         proc.terminate()
         proc.wait(timeout=10)
