@@ -147,7 +147,7 @@ impl ClipStore {
         self.write_progress_file(&path, &bytes)
     }
 
-    fn write_progress_file(&self, path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    pub(super) fn write_progress_file(&self, path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self.clips_root().join(format!("{MARKS}.tmp.{}.{seq}", std::process::id()));
         let mut file = File::create_new(&tmp)?;

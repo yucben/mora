@@ -129,7 +129,8 @@ def verify(driver, clips, gateway):
         by_id("include-explanation").first.check()
         with page.expect_response("**/segments/90/notes") as saved:
             by_id("save-note-btn").click()
-        assert saved.value.json()["explanations"] == [LESSON["meaning"]]
+        note = saved.value.json()
+        assert note["explanations"] == [LESSON["meaning"]]
         by_id("coach-whole").click()
         wait_calls(page, calls, 5)
         assert [c["sentence"] for c in calls] == texts
@@ -179,8 +180,25 @@ def verify(driver, clips, gateway):
         expect(page.locator(".note-translation")).to_have_text(LESSON["translation"])
         expect(page.get_by_test_id("coach-section-0")).to_contain_text(LESSON["meaning"])
         expect(page.get_by_test_id("coach-whole")).to_have_count(0)
+        request = page.request
+        notes = page.url + "api/notes"
+        audio = f"{notes}/{note['id']}/audio.wav"
+        original = request.get(audio).body()
+        assert original.startswith(b"RIFF") and len(original) > 44
+        trash = page.url + "api/trash"
+        assert request.put(f"{trash}/{source['id']}").ok
+        (item,) = request.get(trash).json()
+        assert item["id"] == source["id"]
+        confirmation = {"items": [{"id": item["id"], "token": item["token"]}]}
+        removed = request.delete(trash, data=confirmation)
+        assert removed.ok and removed.json() == {"deleted": [source["id"]]}, removed.text()
+        assert request.get(trash).json() == []
+        assert not root.exists() and not list(clips.rglob(".lesson-*.json"))
+        assert note in request.get(notes).json()["notes"]
+        assert request.get(audio).body() == original
         print("PASS opt-in, local gateway, desktop CSP, 1→2→1, manual full clip, notes, privacy, "
-              "follow-up, split context, deduplication, language, disconnection and offline restart")
+              "follow-up, split context, deduplication, language, disconnection, offline restart, "
+              "empty Trash, preserved study note and audio")
 
 
 def main():

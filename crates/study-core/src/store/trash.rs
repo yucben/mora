@@ -196,6 +196,8 @@ impl ClipStore {
                         Some("audio.wav" | "blindspots.md") => continue,
                         Some(super::progress::PRACTICE) if super::progress::recognized(&file.path()) => continue,
                         Some(super::overview::NAME) if super::overview::recognized(&file.path()) => continue,
+                        Some(name) if name.starts_with(".lesson-")
+                            && (!deleting || super::lesson::recognized(&file.path())) => continue,
                         // Older clips may contain unrelated user files.
                         Some("video.mp4") if !deleting || self.read_clip(&id)?
                             .youtube.is_some_and(|source| source.has_video) => continue,
@@ -257,6 +259,15 @@ impl ClipStore {
         } else {
             None
         };
+        for entry in fs::read_dir(&dir)? {
+            let file = entry?;
+            if file.file_name().to_str().is_some_and(|name| name.starts_with(".lesson-")) {
+                if !super::lesson::recognized(&file.path()) {
+                    return Err(unexpected());
+                }
+                fs::remove_file(file.path())?;
+            }
+        }
         // Leave history in place as long as the clip can still be restored.
         // Keep the marker through interrupted deletions so a retry finds it.
         for name in [super::progress::PRACTICE, super::overview::NAME, "video.mp4", "audio.wav", "segments.json", ".blindspots.lock"] {
