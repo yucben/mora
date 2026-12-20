@@ -134,6 +134,10 @@ def main():
             assert note["comment"] == "private note"
             by_id("locale-toggle").click()
             select_text(by_id("question-answer").last, "expresses intent")
+            field.click()
+            by_id("locale-toggle").click()
+            expect(by_id("question-selection")).to_contain_text("expresses intent")
+            by_id("locale-toggle").click()
             by_id("ask-grammar").click()
             expect(by_id("question-answer")).to_have_count(3)
             assert replies[2]["selection"]["sentence"] == ANSWER
