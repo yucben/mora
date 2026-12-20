@@ -2500,7 +2500,7 @@ async function emptyTrash(snapshot) {
   } catch {
     // Another window may have changed the list. Require a fresh confirmation.
     state.trash = await api.listTrash().catch(() => null);
-    setStatus(t(state.trash ? 'stage1.trashFailed' : 'stage1.trashRefreshFailed'), 'error', 6000);
+    setStatus(t(state.trash ? 'stage1.emptyTrashFailed' : 'stage1.trashRefreshFailed'), 'error', 6000);
   } finally {
     if (session !== state.session) {
       state.trash = null;
@@ -2529,7 +2529,7 @@ function renderTrash() {
     dataset: { testid: 'cancel-empty-trash' }, onClick: () => showPrompt(false),
   });
   const confirm = el('button', {
-    type: 'button', className: 'btn btn-danger-active', text: t('notes.deleteNow'),
+    type: 'button', className: 'btn btn-danger-active', text: t('stage1.deletePermanently'),
     dataset: { testid: 'confirm-empty-trash' },
     onClick: () => {
       if (prompt.isConnected && !prompt.hidden) emptyTrash(snapshot);

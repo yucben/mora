@@ -43,9 +43,7 @@ In Deep Understanding (`Ctrl+3`), select an expression in the active segment and
 
 Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Each saved note has its own audio copy in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio.
 
-**Empty Trash**
-
-`clips/<id>/blindspots.md` → `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`
+Open **Trash** in **Select** to restore a clip. Choosing **Empty Trash** and confirming permanently deletes the clips in Trash and their dictation drafts. Your Study Notes and their audio stay available. Mora moves older blind spot records to `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`.
 
 ## Keyboard shortcuts
 
