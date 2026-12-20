@@ -169,6 +169,12 @@ kbd {
   box-shadow: 0 1px 0 #19241f10;
 }
 
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+
 .brand-lockup {
   display: inline-flex;
   align-items: center;
@@ -1869,8 +1875,54 @@ button.pill:hover:not(:disabled) {
   color: var(--secondary);
 }
 
+/* Study Notes */
+#notes-dialog {
+  width: min(42rem, 100% - 1.5rem);
+  max-height: min(48rem, 90dvh);
+  padding: 0;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  box-shadow: 0 18px 54px #182c2033;
+  color: var(--ink);
+}
+
+#notes-dialog[open] { display: flex; flex-direction: column; }
+#notes-dialog::backdrop { background: rgba(24, 35, 30, .32); }
+#notes-dialog > .section-head {
+  padding: .75rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.notes-list {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1.25rem;
+}
+
+.note-item {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  font-size: var(--reading);
+  overflow-wrap: anywhere;
+}
+
+.note-item + .note-item {
+  border-top: 1px solid var(--line);
+  margin-top: 1.25rem;
+  padding-top: 1.25rem;
+}
+
+.note-item h3 { margin: 0; font-size: 1.25em; font-weight: 600; }
+.note-translation { color: var(--secondary); }
+.note-item .field-select { width: auto; max-width: 100%; }
+.note-item textarea { padding: .5rem; resize: vertical; }
+.note-item .section-head-actions { margin-left: auto; }
+
 /* Adapt the controls before narrowing the reading area. */
 @media (max-width: 70rem) {
+  #open-notes span { display: none; }
   .topbar { padding-inline: 1.5rem; }
   .topbar-right { gap: 2px; }
   .is-bilingual .stage-tab svg { display: none; }
@@ -1923,6 +1975,11 @@ button.pill:hover:not(:disabled) {
   .envelope-row { grid-template-columns: minmax(0, 1fr); }
   .cue-tab { padding-inline: .25rem; white-space: normal; }
   .diff-output, .cue-stage-box, #dictation-input { padding: 1rem; }
+}
+
+@media (max-width: 22rem) {
+  .brand-wordmark { display: none; }
+  .notes-list { padding: .875rem; }
 }
 
 @media (min-width: 48.01rem) and (max-height: 46rem) {
