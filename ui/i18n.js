@@ -133,6 +133,7 @@ const MESSAGES = {
     'telemetry.hint.cues': '退提示',
 
     // Stage 1: Select Clip
+    'stage1.unreadable': '暂时无法读取片段「{ids}」。请检查本地文件后重新打开 Mora。',
     'stage1.clipsHeading': '本地精学片段 ({count})',
     'stage1.startBlindBtn': '开始盲听听写 (Enter)',
     'stage1.noClips': '点击「+ 导入 YouTube」添加第一个练习片段。',
@@ -416,6 +417,7 @@ const MESSAGES = {
     'telemetry.hint.cues': 'Cues',
 
     // Stage 1: Select Clip
+    'stage1.unreadable': 'Could not open {ids}. Check the local files and reopen Mora.',
     'stage1.clipsHeading': 'Local Clips ({count})',
     'stage1.startBlindBtn': 'Start Blind Dictation (Enter)',
     'stage1.noClips': 'Choose “+ Import YouTube” to add your first clip.',

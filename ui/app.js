@@ -41,6 +41,7 @@ const MIC_STORAGE_KEY = 'mora.micInput';
 // ============================================================================
 const state = {
   clips: [],
+  unreadableClips: [],
   clipLoadState: 'loading', // 'loading' | 'ready' | 'empty' | 'offline'
   activeClipId: null,
   clip: null,
@@ -470,6 +471,7 @@ async function apiBuffer(url) {
 const api = {
   async listClips() {
     const data = await apiJson('/api/clips');
+    state.unreadableClips = Array.isArray(data.unreadable) ? data.unreadable : [];
     // A refresh after importing may be the first successful library request.
     if (data.library_key && state.libraryKey !== data.library_key) {
       state.libraryKey = data.library_key;
@@ -2350,7 +2352,15 @@ function renderStage1() {
     dataset: { testid: 'clip-list' },
   });
 
-  if (state.clips.length === 0) {
+  if (state.unreadableClips.length) {
+    clipList.appendChild(el('div', {
+      className: 'palette-empty',
+      role: 'status',
+      dataset: { testid: 'unreadable-clips' },
+      text: t('stage1.unreadable', { ids: state.unreadableClips.join(', ') }),
+    }));
+  }
+  if (state.clips.length === 0 && !state.unreadableClips.length) {
     clipList.appendChild(
       el('div', { className: 'palette-empty mono', text: t('stage1.noClips') })
     );

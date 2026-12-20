@@ -1035,6 +1035,19 @@ def main() -> None:
             page.on("pageerror", lambda e: page_errors.append(str(e)))
             page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
+            # A broken neighbor must not prevent opening an intact lesson.
+            descriptor = tmp_clips / CLIP_FIXTURES[1]["id"] / "segments.json"
+            saved = descriptor.read_bytes()
+            descriptor.write_bytes(b'{"segments":[')
+            page.goto(base_url, wait_until="networkidle")
+            expect(page.get_by_test_id("unreadable-clips")).to_contain_text(CLIP_FIXTURES[1]["id"])
+            expect(page.get_by_test_id(f"clip-item-{interview_id}")).to_have_attribute("aria-current", "true")
+            page.screenshot(path=str(SHOT_DIR / "library-recovery.png"))
+            descriptor.write_bytes(saved)
+            page.reload(wait_until="networkidle")
+            expect(page.get_by_test_id("unreadable-clips")).to_have_count(0)
+            expect(page.get_by_test_id("clip-item-" + CLIP_FIXTURES[1]["id"])).to_be_visible()
+
             verify_slice_during_import(page, base_url)
             verify_microphone(page, base_url)
             verify_microphone_input(browser, base_url, console_errors, page_errors)

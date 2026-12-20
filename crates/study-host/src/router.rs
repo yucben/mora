@@ -531,6 +531,7 @@ struct HealthResponse {
 struct ClipsListResponse {
     library_key: String,
     clips: Vec<ClipMeta>,
+    unreadable: Vec<ClipId>,
 }
 
 #[derive(Serialize)]
@@ -667,9 +668,10 @@ pub fn dispatch(
             },
         ),
         Route::ListClips => match ctx.store.list_clips() {
-            Ok(clips) => HttpResponse::json(200, &ClipsListResponse {
+            Ok(listing) => HttpResponse::json(200, &ClipsListResponse {
                 library_key: ctx.store.library_key(),
-                clips,
+                clips: listing.clips,
+                unreadable: listing.unreadable,
             }),
             Err(e) => HttpResponse::from_core_error(e),
         },
@@ -1162,6 +1164,34 @@ print(json.dumps({
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn incomplete_clips_do_not_block_the_library() {
+        let (base, ctx) = setup_fixture("incomplete");
+        let root = ctx.store.clips_root();
+        let list = || {
+            let response = dispatch(&ctx, &HttpMethod::Get, "/api/clips", &[], None);
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+        };
+        let before = list();
+        let broken = root.join("partial/segments.json");
+        fs::create_dir(root.join("partial")).unwrap();
+        fs::write(&broken, r#"{"segments":["#).unwrap();
+        let during = list();
+        assert_eq!(during["clips"], before["clips"]);
+        assert_eq!(during["unreadable"], serde_json::json!(["partial"]));
+        assert_eq!(fs::read_to_string(&broken).unwrap(), r#"{"segments":["#);
+
+        let notes = root.join("sample-clip/blindspots.md");
+        let original = fs::read(&notes).unwrap();
+        fs::write(&notes, [0xff]).unwrap();
+        assert_eq!(list()["unreadable"], serde_json::json!(["partial", "sample-clip"]));
+        fs::write(notes, original).unwrap();
+        fs::remove_file(broken).unwrap();
+        assert_eq!(list(), before);
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
