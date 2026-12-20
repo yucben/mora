@@ -78,6 +78,8 @@ pub enum Route {
     StaticAsset(String),
     Health,
     ListClips,
+    Storage,
+    CleanStorage,
     ListTrash,
     EmptyTrash,
     SetTrashed { id: ClipId, trashed: bool },
@@ -416,6 +418,8 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
     let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
 
     match (method, parts.as_slice()) {
+        (HttpMethod::Get, ["api", "storage"]) => Ok(Route::Storage),
+        (HttpMethod::Delete, ["api", "storage"]) => Ok(Route::CleanStorage),
         (HttpMethod::Get, ["api", "trash"]) => Ok(Route::ListTrash),
         (HttpMethod::Delete, ["api", "trash"]) => Ok(Route::EmptyTrash),
         (HttpMethod::Put | HttpMethod::Delete, ["api", "trash", id]) => Ok(Route::SetTrashed {
@@ -716,6 +720,19 @@ pub fn dispatch(
                     body: bytes,
                 },
                 Err(_) => HttpResponse::error(404, format!("static asset '{rel_path}' not found")),
+            }
+        }
+        Route::Storage => match ctx.importer.storage() {
+            Ok(usage) => HttpResponse::json(200, &usage),
+            Err(_) => HttpResponse::error(500, "Cannot measure storage"),
+        },
+        Route::CleanStorage => {
+            let Ok(target) = serde_json::from_slice(body) else {
+                return HttpResponse::error(400, "Expected a storage category");
+            };
+            match ctx.importer.clean_storage(target) {
+                Ok(()) => HttpResponse::json(200, &serde_json::json!({"cleaned": true})),
+                Err(e) => HttpResponse::from_import_error(e),
             }
         }
         Route::ListTrash => match ctx.store.list_trash() {

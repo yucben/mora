@@ -233,6 +233,23 @@ impl ImportManager {
         }
     }
 
+    pub(crate) fn storage(&self) -> std::io::Result<crate::storage::Usage> {
+        crate::storage::usage(&self.store, self.config.desktop_data.as_deref())
+    }
+
+    pub(crate) fn clean_storage(&self, target: crate::storage::Target) -> Result<(), ImportError> {
+        let data = self.config.desktop_data.as_deref().ok_or_else(||
+            ImportError::BadRequest("Only desktop downloads can be managed".into()))?;
+        let busy = || ImportError::Busy("Wait for the current import or lookup to finish".into());
+        // Hold both gates through cleanup so a worker cannot start mid-delete.
+        let _probe = self.probe_slot.try_lock().map_err(|_| busy())?;
+        let jobs = self.jobs.try_lock().map_err(|_| busy())?;
+        if jobs.values().any(|job| job.status == ImportJobStatus::Running) {
+            return Err(busy());
+        }
+        crate::storage::clean(data, target).map_err(|_| ImportError::Conflict("Storage changed or unavailable".into()))
+    }
+
     pub fn get_job(&self, job_id: &str) -> Option<ImportJobSnapshot> {
         let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get(job_id).cloned()
@@ -944,6 +961,22 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_waits_for_workers() {
+        let manager = ImportManager::new(ClipStore::new("unused"), ImportConfig {
+            desktop_data: Some("unused".into()), ..ImportConfig::default()
+        });
+        let clean = || manager.clean_storage(crate::storage::Target::Cache);
+        let probe = manager.probe_slot.lock().unwrap();
+        assert!(matches!(clean(), Err(ImportError::Busy(_))));
+        drop(probe);
+        manager.jobs.lock().unwrap().insert("id".into(), ImportJobSnapshot {
+            job_id: "id".into(), clip_id: "clip".into(), status: ImportJobStatus::Running,
+            stage: "starting".into(), progress_pct: 5, clip: None, error: None,
+        });
+        assert!(matches!(clean(), Err(ImportError::Busy(_))));
+    }
 
     #[test]
     fn a_second_probe_cannot_start_a_worker() {

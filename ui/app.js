@@ -1,3 +1,4 @@
+import { showStorage } from './storage.js';
 // Mora — Minimalist Geek Single-Window UI
 // Vanilla ES2022, zero external dependencies, 100% offline local.
 
@@ -159,6 +160,7 @@ const dom = {
   localeToggle: document.getElementById('locale-toggle'),
   cmdTrigger: document.getElementById('cmd-palette-trigger'),
   openNotes: document.getElementById('open-notes'),
+  settings: document.getElementById('settings-dialog'),
   notesDialog: document.getElementById('notes-dialog'),
   waveformStrip: document.getElementById('waveform-strip'),
   playToggleBtn: document.getElementById('play-toggle-btn'),
@@ -720,7 +722,7 @@ class AudioEngine {
       setStatus(t('status.audioError', { error: err.message }), 'error');
       return;
     }
-    if (seq !== this.playSeq || !buffer || dom.notesDialog.open) return;
+    if (seq !== this.playSeq || !buffer || dom.notesDialog.open || dom.settings.open) return;
 
     const clamped = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.02), offsetSec));
     const src = ctx.createBufferSource();
@@ -2378,6 +2380,17 @@ function isYtImportRunning() {
   return state.ytImport.job?.status === 'running';
 }
 
+function openSettings() {
+  audio.stopAll();
+  showStorage(dom.settings, {
+    el, apiJson,
+    openTrash: () => {
+      state.trash = null;
+      toggleTrash();
+    },
+  });
+}
+
 async function toggleTrash() {
   if (state.trashBusy) return;
   state.trashBusy = true;
@@ -2571,6 +2584,11 @@ function renderStage1() {
   const head = el('div', { className: 'section-head' }, [
     el('h2', { className: 'section-title', text: t('stage1.clipsHeading', { count: state.clips.length }) }),
     el('div', { className: 'section-head-actions' }, [
+      el('button', {
+        type: 'button', className: 'btn btn-ghost',
+        text: t('storage.settings'), onClick: openSettings,
+        'aria-haspopup': 'dialog', dataset: { testid: 'open-settings' },
+      }),
       el('button', {
         type: 'button', className: 'btn btn-ghost',
         text: t('stage1.trash'), onClick: toggleTrash,
@@ -5382,7 +5400,7 @@ function bindShellEvents() {
 function bindGlobalKeyboard() {
   window.addEventListener('keydown', (e) => {
     // Chinese/Japanese IME safety: never intercept while composing!
-    if (e.isComposing || e.keyCode === 229 || dom.notesDialog.open) return;
+    if (e.isComposing || e.keyCode === 229 || dom.notesDialog.open || dom.settings.open) return;
     if (e.target === dom.openNotes && ['Enter', 'Tab'].includes(e.key)) return;
 
     const ctrlOrMeta = e.ctrlKey || e.metaKey;
@@ -5597,7 +5615,7 @@ function bindGlobalKeyboard() {
 
   // Immediate zero-leakage teardown when Alt is released!
   window.addEventListener('keyup', (e) => {
-    if (dom.notesDialog.open) return;
+    if (dom.notesDialog.open || dom.settings.open) return;
     if (e.key === 'Alt') {
       if (state.stage === 2) e.preventDefault();
       releasePeek();

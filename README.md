@@ -92,3 +92,7 @@ uv run --with playwright python3 scripts/verify_notes.py
 Mora is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
 Geist and Geist Mono are distributed under the [SIL Open Font License 1.1](ui/fonts/OFL.txt).
+
+### Storage
+
+Open Settings in the library to see the size of saved content and Trash. The desktop app also lets you clear temporary import files or remove the English speech model after a lookup or import finishes. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
