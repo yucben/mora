@@ -254,7 +254,7 @@ def main():
         assert not (data / "clips" / CLIP_FIXTURES[0]["id"]).exists()
         from benchmark_worker import benchmark
         model = benchmark(worker)
-        print("First use download bytes excluding media", installer.stat().st_size + model)
+        print("Installer plus cached model bytes excluding media and WebView2", installer.stat().st_size + model)
         print("Installed bytes including model", installed + model)
         print("PASS installed app, synthetic microphone, playback and restart")
 
