@@ -3,6 +3,7 @@ import { showStorage } from './storage.js';
 // Vanilla ES2022, zero external dependencies, 100% offline local.
 
 import { lessonSelection, selectionWindow } from './context.js';
+import { attachDictionary, stopWord } from './word-card.js';
 import { showStudyNotes } from './notes.js';
 import {
   getLocale,
@@ -537,6 +538,7 @@ class AudioEngine {
   }
 
   stopNative(resetOffset = false) {
+    stopWord();
     // A play request may still be resuming the context, fetching or decoding.
     this.playSeq++;
     if (this.source) {
@@ -2525,6 +2527,7 @@ function renderAll() {
 }
 
 function renderStageContent() {
+  stopWord();
   const prevChaptersScroll =
     state.stage === 1
       ? document.querySelector('[data-testid="yt-chapters-list"]')?.scrollTop ?? null
@@ -4135,6 +4138,7 @@ function renderStage3() {
   renderStage3Context();
   renderStage3Coach();
   renderStage3Blindspots();
+  attachDictionary(root, { el, audio });
 }
 
 function extractWeakFormPhrase(item) {
@@ -5723,7 +5727,7 @@ function bindGlobalKeyboard() {
       const target = e.target;
       const inDictation = target && target.id === 'dictation-input';
       const inAuxiliaryForm =
-        target && !inDictation && Boolean(target.closest('.deep-context-card, .blindspot-form, .slice-form, .import-panel'));
+        target && !inDictation && Boolean(target.closest('.deep-context-card, .word-card, .blindspot-form, .slice-form, .import-panel'));
       if (inDictation || (state.stage >= 2 && !inAuxiliaryForm)) {
         e.preventDefault();
         audio.replay();

@@ -54,6 +54,12 @@ fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> HttpResponse {
             let mime = match path.rsplit('.').next() {
                 Some("js") => "text/javascript; charset=utf-8",
                 Some("css") => "text/css; charset=utf-8",
+                Some("json" | "txt" | "ogg") => {
+                    let Some(mime) = study_host::router::dictionary_asset_type(&path[1..]) else {
+                        return HttpResponse::error(404, "Asset not found");
+                    };
+                    mime
+                }
                 Some("woff2") => "font/woff2",
                 Some("png") => "image/png",
                 Some("svg") => "image/svg+xml",
