@@ -573,7 +573,6 @@ def verify_library_switch(browser, base_url):
 def verify_library(page, tmp_clips):
     first, second = (clip["id"] for clip in CLIP_FIXTURES)
     file = tmp_clips / first / "segments.json"
-    before = file.read_bytes()
     remote = "https://example.invalid/remote.jpg"
     requests = []
     def block_remote(route):
@@ -583,17 +582,22 @@ def verify_library(page, tmp_clips):
     page.route(remote, block_remote)
     thumbnail = base64.b64encode((UI_DIR / "assets/favicon-32.png").read_bytes()).decode()
 
-    def with_metadata(route):
-        data = route.fetch().json()
-        for clip in data["clips"]:
-            if clip["id"] == first:
-                clip["youtube"] = {"channel": "City Radio", "thumbnail": remote,
-                                   "thumbnail_data": "data:image/png;base64," + thumbnail}
-            else:
-                clip["youtube"] = {"thumbnail_data": remote}
-        route.fulfill(json=data)
-
-    page.route("**/api/clips", with_metadata)
+    # Exercise the real store -> /api/clips -> library, including a remote-only image.
+    originals = {}
+    for clip_id in (first, second):
+        descriptor = tmp_clips / clip_id / "segments.json"
+        originals[descriptor] = descriptor.read_bytes()
+        clip = json.loads(originals[descriptor])
+        clip["youtube"] = {
+            "video_id": "fictclip001" if clip_id == first else "fictclip002",
+            "title": clip["title"],
+            "duration_sec": 14, "channel": "City Radio" if clip_id == first else "",
+            "thumbnail": remote, "thumbnail_data": "data:image/png;base64," + thumbnail if clip_id == first else remote,
+            "has_video": False,
+        }
+        clip["youtube"]["url"] = "https://youtu.be/" + clip["youtube"]["video_id"]
+        descriptor.write_text(json.dumps(clip), encoding="utf-8")
+    before = file.read_bytes()
     page.reload(wait_until="networkidle")
     row = page.get_by_test_id("clip-item-" + first)
     neighbor = page.get_by_test_id("clip-item-" + second)
@@ -665,7 +669,8 @@ def verify_library(page, tmp_clips):
     expect(page.get_by_test_id("stage-view-4")).to_be_visible()
     assert SEG2_TEXT not in page.locator("#stage-viewport").inner_text()
     assert not requests
-    page.unroute("**/api/clips", with_metadata)
+    for descriptor, contents in originals.items():
+        descriptor.write_bytes(contents)
     page.unroute(remote)
     clear_study_session(page)
 
