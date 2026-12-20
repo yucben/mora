@@ -12,6 +12,7 @@ pub enum CoreError {
     InvalidParameter(String),
     NotFound(String),
     AlreadyExists(String),
+    PartialDeletion { deleted: Vec<ClipId>, reason: String },
     Io(String),
     Parse(String),
 }
@@ -29,6 +30,7 @@ impl fmt::Display for CoreError {
             Self::InvalidParameter(msg) => write!(f, "invalid parameter: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
+            Self::PartialDeletion { reason, .. } => write!(f, "{reason}"),
             Self::Io(msg) => write!(f, "i/o error: {msg}"),
             Self::Parse(msg) => write!(f, "parse error: {msg}"),
         }

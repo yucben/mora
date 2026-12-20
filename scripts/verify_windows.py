@@ -122,6 +122,16 @@ def exercise(playwright, exe, profile, restart):
             if not restart:
                 test("save-note-btn").click()
                 expect(test("status-message")).to_have_text(re.compile("已保存到学习笔记|Saved to Study Notes"))
+            else:
+                # Exercise the DELETE body through WebView2's virtual origin.
+                test("stage-tab-1").click()
+                clip_id = CLIP_FIXTURES[0]["id"]
+                test("trash-" + clip_id).press("Enter")
+                expect(test("clip-item-" + clip_id)).to_have_count(0)
+                test("toggle-trash").click()
+                test("empty-trash").click()
+                test("confirm-empty-trash").click()
+                expect(test("trash-list")).to_contain_text(re.compile("回收站为空|Trash is empty"))
             test("open-notes-btn").click()
             expect(test("note-sentence")).to_have_text(CLIP_FIXTURES[0]["segments"][0]["text"])
             if restart:
@@ -130,7 +140,7 @@ def exercise(playwright, exe, profile, restart):
                     const audio = document.querySelector('[data-testid="note-audio"]');
                     return audio && audio.currentTime > 0.1;
                 }""", timeout=8000)
-                print("Study note audio played after desktop restart")
+                print("Study note audio played after desktop restart and emptying Trash")
             test("close-notes-btn").click()
             if not restart:
                 test("stage-tab-4").click()
@@ -239,6 +249,7 @@ def main():
         with sync_playwright() as playwright:
             for restart in (False, True):
                 exercise(playwright, dest / "mora.exe", Path(tmp) / "profile", restart)
+        assert not (data / "clips" / CLIP_FIXTURES[0]["id"]).exists()
         from benchmark_worker import benchmark
         benchmark(worker)
         print("PASS installed app, synthetic microphone, playback and restart")

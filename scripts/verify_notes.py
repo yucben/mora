@@ -1,7 +1,6 @@
-"""Save a sentence, remove the only clip and replay from a fresh offline session."""
+"""Save a sentence, restore the clip, empty Trash and replay offline after restart."""
 
 import io
-import shutil
 import subprocess
 import tempfile
 import wave
@@ -125,7 +124,25 @@ def main():
             expect(by_id("note-comment")).to_have_value(comment)
             assert legacy.read_bytes() == old_bytes
 
-        shutil.rmtree(original)
+            by_id("close-notes-btn").click()
+            page.keyboard.press("Control+1")
+            move = by_id("trash-" + fixture["id"])
+            restore = by_id("restore-" + fixture["id"])
+            move.press("Enter")
+            expect(move).to_have_count(0)
+            by_id("toggle-trash").click()
+            restore.press("Enter")
+            expect(move).to_be_visible()
+            assert legacy.read_bytes() == old_bytes
+            move.press("Enter")
+            expect(restore).to_be_visible()
+            by_id("empty-trash").click()
+            page.screenshot(path=SHOT_DIR / "confirm-empty-trash.png")
+            by_id("confirm-empty-trash").click()
+            expect(by_id("trash-list")).to_contain_text("回收站为空")
+            assert not original.exists()
+            assert [p.read_bytes() for p in clips.rglob("blindspots.md")] == [old_bytes]
+
         with session(driver, clips) as page:
             by_id = page.get_by_test_id
             expect(by_id("clip-item-" + fixture["id"])).to_have_count(0)
@@ -166,7 +183,7 @@ def main():
             page.reload(wait_until="networkidle")
             by_id("open-notes-btn").click()
             expect(by_id("notes-empty")).to_be_visible()
-        print(f"PASS offline restart, {frames} matching PCM frames, playback, comments, status, deletion")
+        print(f"PASS restore, empty Trash, legacy records, offline restart, {frames} matching PCM frames, playback, comments, status, deletion")
 
 
 if __name__ == "__main__":

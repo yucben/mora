@@ -1,6 +1,6 @@
 //! Per-clip isolated filesystem store rooted at `data/clips/`.
 //!
-//! Zero global shared mutable lock: each clip owns its own directory (`segments.json`,
+//! Each clip owns its own directory (`segments.json`,
 //! `audio.wav`, `blindspots.md`) and commits mutations atomically via temp file + rename.
 
 use crate::audio::{apply_cosine_fade, encode_wav_16bit, WavAudio};
@@ -14,17 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-// An empty directory is the only object changed by trash / restore. Keeping
-// the original directory reserves the clip ID for drafts and prevents reimport
-// or slicing from overwriting the original study material.
-const TRASH_MARKER: &str = ".mora-trashed-v1";
+mod trash;
+pub use trash::{TrashItem, TrashedClip};
 
-#[derive(serde::Serialize)]
-pub struct TrashedClip {
-    pub id: ClipId,
-    pub title: String,
-    pub bytes: u64,
-}
+// Keep the clip directory in place until permanently deleted, reserving the ID.
+const TRASH_MARKER: &str = ".mora-trashed-v1";
 
 #[derive(Debug, Clone)]
 pub struct ClipStore {
@@ -94,70 +88,6 @@ impl ClipStore {
         listing.clips.sort_by(|a, b| a.id.cmp(&b.id));
         listing.unreadable.sort();
         Ok(listing)
-    }
-
-    pub fn set_trashed(&self, id: &ClipId, trashed: bool) -> Result<(), CoreError> {
-        let dir = self.clip_dir(id);
-        if !dir.try_exists()? || !dir.symlink_metadata()?.is_dir() {
-            return Err(CoreError::NotFound(format!("clip '{id}'")));
-        }
-        let marker = dir.join(TRASH_MARKER);
-        let present = match marker.symlink_metadata() {
-            Ok(meta) if meta.is_dir() => true,
-            Ok(_) => return Err(CoreError::AlreadyExists("trash marker in use".into())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
-        if present == trashed {
-            return Ok(());
-        }
-        let clip = self.read_clip(id)?;
-        if clip.id != *id {
-            return Err(CoreError::InvalidParameter("clip ID mismatch".into()));
-        }
-        if trashed {
-            fs::create_dir(marker)?;
-        } else {
-            // Keep the marker if the clip would break the active library.
-            let last_end_ms = clip.segments.iter().map(|s| s.original_end_ms).max().unwrap_or(0);
-            WavAudio::validate_file(self.audio_path(id)?, last_end_ms)?;
-            let notes = dir.join("blindspots.md");
-            if notes.try_exists()? {
-                fs::read_to_string(notes)?;
-            }
-            // Never remove files, even if a marker contains unexpected data.
-            fs::remove_dir(marker)?;
-        }
-        Ok(())
-    }
-
-    pub fn list_trash(&self) -> Result<Vec<TrashedClip>, CoreError> {
-        let mut items = Vec::new();
-        if !self.clips_root.try_exists()? {
-            return Ok(items);
-        }
-        for entry in fs::read_dir(&self.clips_root)? {
-            let entry = entry?;
-            let Ok(id) = ClipId::parse(&entry.file_name().to_string_lossy()) else {
-                continue;
-            };
-            let dir = entry.path();
-            if !entry.file_type()?.is_dir() || !dir.join(TRASH_MARKER).is_dir() {
-                continue;
-            }
-            // Show the ID if the metadata needs repair before restoration.
-            let title = self.read_clip(&id).map(|c| c.title).unwrap_or_else(|_| id.to_string());
-            let mut bytes = 0;
-            for file in fs::read_dir(dir)? {
-                let file = file?;
-                if file.file_type()?.is_file() {
-                    bytes += file.metadata()?.len();
-                }
-            }
-            items.push(TrashedClip { id, title, bytes });
-        }
-        items.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(items)
     }
 
     pub fn load_clip(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
@@ -452,9 +382,12 @@ impl ClipStore {
         Ok(new_detail.to_meta(0))
     }
 
-    fn lock_blindspots(&self, id: &ClipId) -> Result<File, CoreError> {
+    fn lock_blindspots(&self, id: &ClipId) -> Result<(File, File), CoreError> {
+        // Don't archive a file while an in-flight edit can still replace it.
+        let trash = self.trash_lock_file()?;
+        trash.lock_shared()?;
         let dir = self.clip_dir(id);
-        if !dir.join("segments.json").is_file() {
+        if dir.join(TRASH_MARKER).is_dir() || !dir.join("segments.json").is_file() {
             return Err(CoreError::NotFound(format!("clip '{}'", id.as_str())));
         }
         let lock_path = dir.join(".blindspots.lock");
@@ -465,7 +398,7 @@ impl ClipStore {
             .write(true)
             .open(&lock_path)?;
         file.lock()?;
-        Ok(file)
+        Ok((file, trash))
     }
 
     fn write_blindspots_atomic(
@@ -683,6 +616,126 @@ mod tests {
             "# Blind Spots — Test Clip Title\n",
         )
         .unwrap();
+    }
+
+    fn confirmation(store: &ClipStore) -> Vec<TrashItem> {
+        store.list_trash().unwrap().into_iter()
+            .map(|clip| TrashItem { id: clip.id, token: clip.token })
+            .collect()
+    }
+
+    #[test]
+    fn empty_trash_checks_the_full_snapshot_before_touching_any_clip() {
+        let (root, store) = make_temp_store("empty-trash");
+        for name in ["a", "b", "active"] {
+            seed_test_clip(&root, name);
+        }
+        let a = root.join("a");
+        let b = root.join("b");
+        let old = b"legacy\r\n\xff";
+        fs::write(a.join("blindspots.md"), old).unwrap();
+        fs::create_dir(a.join(TRASH_MARKER)).unwrap(); // legacy empty marker
+        let stale = confirmation(&store);
+        let b_id = ClipId::parse("b").unwrap();
+        store.set_trashed(&b_id, true).unwrap();
+        assert!(store.empty_trash(stale).is_err());
+        let mut duplicate = confirmation(&store);
+        duplicate[1] = confirmation(&store).remove(0);
+        assert!(store.empty_trash(duplicate).is_err());
+
+        let expected = confirmation(&store);
+        fs::write(b.join("personal.txt"), b"mine").unwrap();
+        assert!(store.empty_trash(expected).is_err());
+        assert_eq!(fs::read(b.join("personal.txt")).unwrap(), b"mine");
+        assert_eq!(fs::read(a.join("blindspots.md")).unwrap(), old);
+        assert!(a.join("audio.wav").is_file());
+        fs::remove_file(b.join("personal.txt")).unwrap();
+
+        let mut expected = confirmation(&store);
+        expected.reverse();
+        let reused = confirmation(&store);
+        assert_eq!(store.empty_trash(expected).unwrap().len(), 2);
+        assert!(!a.exists() && !b.exists());
+        assert!(root.join("active/audio.wav").is_file());
+        let archive = root.join(".legacy-blindspots");
+        let history = fs::read_dir(archive).unwrap()
+            .map(|e| e.unwrap().path().join("a/blindspots.md"))
+            .find(|p| p.is_file()).unwrap();
+        assert_eq!(fs::read(&history).unwrap(), old);
+        seed_test_clip(&root, "a");
+        seed_test_clip(&root, "b");
+        store.set_trashed(&ClipId::parse("a").unwrap(), true).unwrap();
+        store.set_trashed(&b_id, true).unwrap();
+        assert!(store.empty_trash(reused).is_err());
+        assert!(a.join("audio.wav").is_file());
+        // Simulate an interruption after removing both media and descriptor.
+        fs::remove_file(a.join("audio.wav")).unwrap();
+        fs::remove_file(a.join("segments.json")).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+        assert_eq!(fs::read(history).unwrap(), old);
+        assert!(store.list_trash().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_never_follows_links_or_deletes_unrecognized_marker_contents() {
+        use std::os::unix::fs::symlink;
+        let (root, store) = make_temp_store("trash-links");
+        seed_test_clip(&root, "a");
+        let a = root.join("a");
+        let marker = a.join(TRASH_MARKER);
+        let notes = root.join(".study-notes");
+        fs::create_dir(&notes).unwrap();
+        fs::write(notes.join("audio.wav"), b"saved").unwrap();
+        fs::create_dir(&marker).unwrap();
+        let expected = confirmation(&store);
+        fs::write(marker.join("other"), b"mine").unwrap();
+        assert!(store.empty_trash(expected).is_err());
+        assert_eq!(fs::read(marker.join("other")).unwrap(), b"mine");
+        fs::remove_file(marker.join("other")).unwrap();
+        let expected = confirmation(&store);
+        fs::remove_dir(&marker).unwrap();
+        symlink(&notes, &marker).unwrap();
+        assert!(store.empty_trash(expected).is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        let archive = root.join(".legacy-blindspots");
+        symlink(&notes, &archive).unwrap();
+        assert!(store.empty_trash(confirmation(&store)).is_err());
+        assert_eq!(fs::read_dir(&notes).unwrap().count(), 1);
+        fs::remove_file(archive).unwrap();
+        fs::remove_file(a.join("audio.wav")).unwrap();
+        symlink(notes.join("audio.wav"), a.join("audio.wav")).unwrap();
+        assert!(store.empty_trash(confirmation(&store)).is_err());
+        assert_eq!(fs::read(notes.join("audio.wav")).unwrap(), b"saved");
+        assert!(a.join("audio.wav").is_symlink());
+        assert!(a.join("blindspots.md").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restoring_and_emptying_from_different_stores_cannot_both_succeed() {
+        let (root, store) = make_temp_store("restore-race");
+        seed_test_clip(&root, "a");
+        let id = ClipId::parse("a").unwrap();
+        store.set_trashed(&id, true).unwrap();
+        let expected = confirmation(&store);
+        let other = ClipStore::new(&root);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let restore = scope.spawn(|| {
+                start.wait();
+                other.set_trashed(&id, false)
+            });
+            start.wait();
+            let emptied = store.empty_trash(expected).is_ok();
+            let restored = restore.join().unwrap().is_ok();
+            assert_ne!(restored, emptied);
+            assert_eq!(store.load_clip(&id).is_ok(), restored);
+            assert_eq!(root.join("a/audio.wav").is_file(), restored);
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

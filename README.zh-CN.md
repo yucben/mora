@@ -89,7 +89,11 @@ Windows 桌面版把片段存放在 `%LOCALAPPDATA%\com.yucben.mora\clips`，源
 | `segments.json` | 片段信息、每句的原文和起止时间 |
 | `blindspots.md` | 该片段的历史盲点和手动记录 |
 
-学习笔记单独存放在 `clips/.study-notes/`。每条笔记都有一份原声音频，备份时请包含这个隐藏目录。原有的盲点记录保留在各自的片段里。
+学习笔记单独存放在 `clips/.study-notes/`。每条笔记都有一份原声音频，备份时请包含这个隐藏目录。
+
+在「选片」中打开「回收站」，可以恢复片段。选择「清空回收站」并确认后，Mora 会永久删除其中的片段。学习笔记和笔记原声会保留。旧版盲点记录会移到 `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`。
+
+Mora 只清理当前学习库和当前浏览器或桌面应用配置里与已删片段对应的听写草稿。清空期间新写或改过的草稿会保留。若无法读取本机存储，Mora 会保留已存的草稿。
 
 如果本机已有 faster-whisper 模型，可以在启动服务前用环境变量 `WHISPER_MODEL_DIR` 指定模型目录。要指定 uv 可执行文件的路径，设置 `STUDY_UV_BIN`。
 

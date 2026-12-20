@@ -5,13 +5,19 @@ import { studySession } from '../ui/resume.js';
 const target = { id: 2, original_start_ms: 60000, original_end_ms: 63960, text: 'I was late.' };
 const clip = { id: 'demo', source: 'Interview', segments: [target] };
 
-test('drafts and positions follow the same sentence across renumbering only', () => {
+function resetStorage() {
   const storage = new Map();
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    get length() { return storage.size; },
+    key: i => [...storage.keys()][i],
     getItem: key => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, value),
     removeItem: key => storage.delete(key),
   } });
+}
+
+test('drafts and positions follow the same sentence across renumbering only', () => {
+  resetStorage();
   const session = studySession('library-1');
   session.remember(clip, target, 2);
   session.saveDraft(clip, target, 'I was');
@@ -34,6 +40,103 @@ test('drafts and positions follow the same sentence across renumbering only', ()
   assert.equal(studySession('library-1').draft(clip, target), '');
 });
 
+test('emptying Trash forgets only deleted clips in the current library', () => {
+  resetStorage();
+  const kept = { ...clip, id: 'demo-long' };
+  const earlier = { ...target, text: 'Earlier wording' };
+  const old = studySession('library-1');
+  old.saveDraft(clip, earlier, 'old draft');
+  const current = studySession('library-1');
+  const other = studySession('library-2');
+  for (const session of [current, other]) {
+    session.remember(kept, target, 3);
+    session.saveDraft(kept, target, 'keep me');
+    session.remember(clip, target, 2);
+    session.saveDraft(clip, target, 'this clip');
+  }
+
+  const removed = new Set([clip.id]);
+  current.forgetClips(removed, current.snapshotClips(removed));
+  for (const session of [current, studySession('library-1')]) {
+    assert.equal(session.lastClip([clip]), undefined);
+    assert.equal(session.position(clip), null);
+    assert.equal(session.draft(clip, target), '');
+    assert.equal(session.draft(clip, earlier), '');
+    assert.deepEqual(session.position(kept), { index: 0, stage: 3 });
+    assert.equal(session.draft(kept, target), 'keep me');
+  }
+  const reopened = studySession('library-2');
+  assert.equal(reopened.lastClip([clip]), clip);
+  assert.deepEqual(reopened.position(clip), { index: 0, stage: 2 });
+  assert.equal(reopened.draft(clip, target), 'this clip');
+});
+
+test('a delayed deletion does not erase another window’s new drafts or resume position', () => {
+  resetStorage();
+  const failed = { ...clip, id: 'not-deleted' };
+  const old = { ...target, text: 'Old wording' };
+  const added = { ...target, text: 'New wording' };
+  const sender = studySession('library-1');
+  sender.remember(clip, target, 2);
+  sender.saveDraft(clip, target, 'old draft');
+  sender.saveDraft(clip, old, 'obsolete draft');
+  sender.saveDraft(failed, target, 'keep this');
+
+  const before = sender.snapshotClips(new Set([clip.id, failed.id]));
+  const other = studySession('library-1');
+  other.remember(clip, target, 2);
+  other.saveDraft(clip, target, 'new draft');
+  other.saveDraft(clip, added, 'new sentence');
+  sender.forgetClips(new Set([clip.id]), before);
+
+  for (const session of [studySession('library-1'), sender]) {
+    assert.equal(session.draft(clip, target), 'new draft');
+    assert.equal(session.draft(clip, added), 'new sentence');
+    assert.equal(session.draft(clip, old), '');
+    assert.equal(session.draft(failed, target), 'keep this');
+    assert.equal(session.lastClip([clip]), clip);
+    assert.deepEqual(session.position(clip), { index: 0, stage: 2 });
+  }
+});
+
+test('an unsaved draft cannot hide a newer persisted draft during cleanup', () => {
+  resetStorage();
+  let warnings = 0;
+  const sender = studySession('library', () => warnings++);
+  sender.remember(clip, target, 2);
+  sender.saveDraft(clip, target, 'old');
+  const save = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (value.length > 10) throw Error('quota');
+    save(key, value);
+  };
+  sender.saveDraft(clip, target, 'too long for storage');
+  assert.equal(warnings, 1);
+  const removed = new Set([clip.id]);
+  const before = sender.snapshotClips(removed);
+  studySession('library').saveDraft(clip, target, 'new');
+  sender.forgetClips(removed, before);
+
+  for (const session of [studySession('library'), sender]) {
+    assert.equal(session.draft(clip, target), 'new');
+    assert.equal(session.lastClip([clip]), clip);
+    assert.deepEqual(session.position(clip), { index: 0, stage: 2 });
+  }
+});
+
+test('an incomplete snapshot cannot authorize removing persistent drafts', () => {
+  resetStorage();
+  const session = studySession('library');
+  session.saveDraft(clip, target, 'keep');
+  const read = localStorage.getItem;
+  localStorage.getItem = () => { throw Error('unavailable'); };
+  const removed = new Set([clip.id]);
+  const before = session.snapshotClips(removed);
+  localStorage.getItem = read;
+  session.forgetClips(removed, before);
+  assert.equal(studySession('library').draft(clip, target), 'keep');
+});
+
 test('blocked storage keeps drafts usable in memory and warns once', () => {
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw Error('blocked'); } });
   let warnings = 0;
@@ -42,5 +145,8 @@ test('blocked storage keeps drafts usable in memory and warns once', () => {
   session.remember(clip, target, 3);
   session.saveDraft(clip, target, 'hello');
   assert.equal(session.draft(clip, target), 'hello');
+  const removed = new Set([clip.id]);
+  session.forgetClips(removed, session.snapshotClips(removed));
+  assert.equal(session.draft(clip, target), '');
   assert.equal(warnings, 1);
 });
