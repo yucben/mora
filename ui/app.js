@@ -4248,6 +4248,8 @@ async function saveStudyNote() {
   const chosen = name => Array.from(options.querySelectorAll(`[name="${name}"]:checked`));
   const comment = options.querySelector('textarea');
   const translation = coach?.translation || seg.translation;
+  const card = document.getElementById('deep-context-card');
+  card.saving = true;
   button.setAttribute('aria-busy', 'true');
   button.disabled = true;
   options.inert = true;
@@ -4263,16 +4265,19 @@ async function saveStudyNote() {
       answers: chosen('answer').map(input => coach.answers[input.value]),
       comment: comment.value,
     });
-    comment.value = '';
-    options.savedRange = null;
-    options.open = false;
-    for (const input of options.querySelectorAll('input')) input.checked = input.defaultChecked;
+    const saved = card.querySelector('#note-options') ?? card.draft ?? options;
+    saved.querySelector('textarea').value = '';
+    saved.savedRange = null;
+    saved.open = false;
+    for (const input of saved.querySelectorAll('input')) input.checked = input.defaultChecked;
     setStatus(t('notes.saved'), 'ok');
   } catch (err) {
     setStatus(t('status.saveFailed', { error: err.message }), 'error');
   } finally {
-    options.inert = false;
-    button.removeAttribute('aria-busy');
+    card.saving = false;
+    const current = card.querySelector('#note-options');
+    if (current) current.inert = false;
+    card.querySelector('#save-note')?.removeAttribute('aria-busy');
     updateSaveNoteButton();
   }
 }
@@ -4405,6 +4410,10 @@ function renderStage3Context() {
     }
   }
   card.append(options);
+  if (card.saving) {
+    options.inert = true;
+    card.querySelector('#save-note').setAttribute('aria-busy', 'true');
+  }
   updateSaveNoteButton();
 }
 
