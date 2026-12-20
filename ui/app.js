@@ -4678,6 +4678,7 @@ function renderStage3Context() {
   if (translation) card.append(el('div', { className: 'note-translation', dataset: { studyText: true }, text: translation }));
   const options = renderNoteOptions(translation);
   options.segmentKey = segKey();
+  options.lessonKey = coach?.lesson_key;
   options.sentence = sentence;
   const draft = card.draft;
   card.draft = null;
@@ -4691,7 +4692,12 @@ function renderStage3Context() {
         if ([...blocks].some(b => b.studySource?.id === range.source.id && b.textContent === range.sentence)) {
           options.savedRange = range;
         }
-      } else if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
+      } else if (!range?.example || coach?.examples?.includes(range.sentence) ||
+                 (options.lessonKey && draft.lessonKey === options.lessonKey &&
+                  Array.from(document.querySelectorAll('.question-replies [data-study-text]'))
+                    .some(answer => answer.textContent === range.sentence))) {
+        options.savedRange = range;
+      }
       const translated = options.querySelector('[name=translation]');
       if (translated) translated.checked = draft.querySelector('[name=translation]')?.checked ?? true;
       if (coach) options.querySelector('.note-extras').replaceWith(draft.querySelector('.note-extras'));
