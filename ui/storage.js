@@ -65,7 +65,9 @@ export function showStorage(dialog, { el, apiJson, openTrash }) {
           controls.replaceChildren(manage);
           manage.focus();
         });
-        controls.replaceChildren(t('storage.confirm'), cancel, button('storage.remove', () => refresh(key)));
+        const confirm = button('storage.remove', () => refresh(key));
+        confirm.classList.add('btn-danger-active');
+        controls.replaceChildren(t('storage.confirm'), confirm, cancel);
         cancel.focus();
       }
     });

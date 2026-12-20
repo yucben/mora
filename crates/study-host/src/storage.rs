@@ -53,18 +53,38 @@ const MODEL: [(&str, &str); 4] = [
     ("vocabulary.txt", "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf"),
 ];
 
-fn model_files(data: &Path) -> io::Result<Vec<(PathBuf, &'static str)>> {
-    let mut files = Vec::new();
+#[derive(Default)]
+struct Downloads {
+    model: Vec<(PathBuf, &'static str)>,
+    parts: Vec<PathBuf>,
+}
+
+fn downloads(data: &Path) -> io::Result<Downloads> {
+    let mut files = Downloads::default();
     let models = data.join("models");
-    if !metadata(&models)?.is_some_and(|m| m.is_dir()) {
+    let base = models.join("base.en");
+    if !metadata(&models)?.is_some_and(|m| m.is_dir())
+        || !metadata(&base)?.is_some_and(|m| m.is_dir())
+    {
         return Ok(files);
     }
-    let base = models.join("base.en");
-    if metadata(&base)?.is_some_and(|m| m.is_dir()) {
-        for (name, digest) in MODEL {
-            let file = base.join(name);
-            if metadata(&file)?.is_some_and(|m| m.is_file()) {
-                files.push((file, digest));
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !metadata(&path)?.is_some_and(|m| m.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some((_, digest)) = MODEL.iter().find(|(file, _)| *file == name) {
+            files.model.push((path, digest));
+        } else if let Some((file, suffix)) = name.split_once(".part-") {
+            // Same temporary names as ingest_worker._cleanup_stale_model_parts.
+            if MODEL.iter().any(|(f, _)| *f == file)
+                && suffix.len() == 8
+                && suffix.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            {
+                files.parts.push(path);
             }
         }
     }
@@ -92,9 +112,13 @@ pub(crate) fn usage(store: &ClipStore, desktop: Option<&Path>) -> io::Result<Usa
                 cache += bytes(&dir)?;
             }
         }
+        let files = downloads(data)?;
+        for part in files.parts {
+            cache += bytes(&part)?;
+        }
         usage.cache = Some(cache);
         let mut model = 0;
-        for (file, _) in model_files(data)? {
+        for (file, _) in files.model {
             model += bytes(&file)?;
         }
         usage.model = Some(model);
@@ -103,9 +127,22 @@ pub(crate) fn usage(store: &ClipStore, desktop: Option<&Path>) -> io::Result<Usa
 }
 
 fn remove_verified(files: &[(PathBuf, &str)]) -> io::Result<()> {
+    let mut handles = Vec::new();
     for (path, expected) in files {
         let mut hash = Sha256::new();
-        let mut file = fs::File::open(path)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::*;
+            options.access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options.open(path)?;
+        if !ordinary(&file.metadata()?) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut buf = [0; 65536];
         loop {
             let n = io::Read::read(&mut file, &mut buf)?;
@@ -118,11 +155,40 @@ fn remove_verified(files: &[(PathBuf, &str)]) -> io::Result<()> {
         if digest != *expected {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        handles.push((path, file));
     }
-    for (path, _) in files {
-        fs::remove_file(path)?;
+    for (path, handle) in handles {
+        remove_open(path, handle)?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn remove_open(_path: &Path, handle: fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: handle stays open for the call. The fixed-size disposition
+    // structure marks exactly the verified file for deletion on close.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(), FileDispositionInfo, std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if ok == 0 { return Err(io::Error::last_os_error()); }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_open(path: &Path, handle: fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = handle.metadata()?;
+    let current = path.symlink_metadata()?;
+    if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    fs::remove_file(path)
 }
 
 pub(crate) fn clean(data: &Path, target: Target) -> io::Result<()> {
@@ -131,9 +197,12 @@ pub(crate) fn clean(data: &Path, target: Target) -> io::Result<()> {
             for root in scratch::roots(data) {
                 scratch::reclaim(&root)?;
             }
+            for part in downloads(data)?.parts {
+                fs::remove_file(part)?;
+            }
             Ok(())
         }
-        Target::Model => remove_verified(&model_files(data)?),
+        Target::Model => remove_verified(&downloads(data)?.model),
     }
 }
 
@@ -174,6 +243,10 @@ mod tests {
             std::os::unix::fs::symlink(&active, clips.join("link")).unwrap();
             std::os::unix::fs::symlink(&saved[0], model.join("config.json")).unwrap();
         }
+        let part = model.join("model.bin.part-12_a34bc");
+        let foreign = model.join("model.bin.part-tmp");
+        fs::write(&part, b"part").unwrap();
+        fs::write(&foreign, b"mine").unwrap();
         let custom = model.join("model.bin");
         fs::write(&custom, b"mine").unwrap();
         let browser = AppContext::new(clips.clone(), data.join("ui"));
@@ -183,13 +256,14 @@ mod tests {
         });
         let overview = dispatch(&ctx, &HttpMethod::Get, "/api/storage", b"", None);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&overview.body).unwrap(),
-            serde_json::json!({"learning":16, "trash":4, "cache":3, "model":4}));
+            serde_json::json!({"learning":16, "trash":4, "cache":7, "model":4}));
         let delete = |body| dispatch(&ctx, &HttpMethod::Delete, "/api/storage", body, None).status;
         assert_eq!(delete(br#""../clips""#), 400);
         assert_eq!(delete(br#""trash""#), 400);
         assert_eq!(delete(br#""model""#), 409);
         assert_eq!(delete(br#""cache""#), 200);
         assert!(!cache.exists());
+        assert!(!part.exists() && foreign.exists());
         assert!(root.join("other").is_file());
         for path in &saved {
             assert_eq!(fs::read(path).unwrap(), b"safe");

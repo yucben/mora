@@ -47,7 +47,10 @@ def main():
             model = by_id("storage-model")
             expect(model).to_contain_text("MiB")
             page.screenshot(path=SHOT_DIR / "storage.png")
-            model.locator("button").click()
+            model.locator("button").dblclick()
+            assert not removed
+            if model.get_by_text("取消").count() == 0:
+                model.locator("button").click()
             expect(model).to_contain_text("148 MB")
             model.get_by_text("取消").click()
             assert not removed

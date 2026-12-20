@@ -1985,13 +1985,7 @@ button.pill:hover:not(:disabled) {
 
 @media (max-width: 22rem) {
   .brand-wordmark { display: none; }
-  .storage-list { display: grid; gap: 1rem; }
-.storage-list p:empty { display: none; }
-.storage-row { display: grid; gap: .5rem; }
-.storage-row + .storage-row { padding-top: 1rem; border-top: 1px solid var(--line); }
-.storage-row .section-head-actions { justify-content: flex-end; }
-
-.notes-list { padding: .875rem; }
+  .notes-list { padding: .875rem; }
 }
 
 @media (min-width: 48.01rem) and (max-height: 46rem) {
