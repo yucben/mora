@@ -126,6 +126,8 @@ def main():
             expect(clock).to_have_text(re.compile(r'^00:0(?:0\.[1-9]|[1-9]\.)'))
             page.keyboard.press('Control+Space')
             expect(page.locator('.transport-btn.is-playing')).to_have_count(0)
+            # The clock paints on the next frame after the transport button changes.
+            page.evaluate("() => new Promise(requestAnimationFrame)")
             paused = clock.inner_text()
             check_external_link(page, 'an', '查剑桥词典 ↗')
             expect(clock).to_have_text(paused)
