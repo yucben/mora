@@ -2,11 +2,39 @@
 //! used to reach it. Keep only opaque keys and manual marks outside clip folders.
 use super::{trash, ClipDetail, ClipId, ClipStore, CoreError, File, Ordering, TMP_SEQ, TRASH_MARKER};
 use crate::model::{fnv1a64, ProgressSummary, Segment, SegmentOrigin, StudyStage};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+
+#[derive(Serialize, Deserialize)]
+struct Practiced {
+    segment: Segment,
+    words: Vec<crate::model::TimedWord>,
+}
+
+// A single sidecar shares the Trash lock and atomic writer with progress.
+// The worker reads the next priority without modifying the learner's versions.
+pub(super) const PRACTICE: &str = ".mora-practice-v1.json";
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Practice {
+    mora_practice_v1: BTreeMap<String, Practiced>,
+    priority_ms: Option<u32>,
+}
+
+fn read_practice(path: &Path) -> Result<Practice, CoreError> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(CoreError::InvalidParameter("invalid practice file".into()));
+    }
+    serde_json::from_slice(&fs::read(path)?).map_err(|e| CoreError::Parse(e.to_string()))
+}
+
+pub(super) fn recognized(path: &Path) -> bool {
+    read_practice(path).is_ok()
+}
 
 const MARKS: &str = ".mora-progress-v1.json";
 type Marks = BTreeMap<String, BTreeSet<StudyStage>>;
@@ -179,6 +207,91 @@ impl ClipStore {
         Ok(self.progress_for(clip, &self.read_marks()?))
     }
 
+    fn practice(&self, id: &ClipId) -> Result<Practice, CoreError> {
+        let dir = self.clip_dir(id);
+        if !trash::directory(&dir)? {
+            return Err(CoreError::NotFound(format!("clip '{id}'")));
+        }
+        let path = dir.join(PRACTICE);
+        match path.symlink_metadata() {
+            Ok(_) => read_practice(&path),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Practice::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save_practice(&self, id: &ClipId, practice: &Practice) -> Result<(), CoreError> {
+        let bytes = serde_json::to_vec(practice).map_err(|e| CoreError::Parse(e.to_string()))?;
+        self.write_progress_file(&self.clip_dir(id).join(PRACTICE), &bytes)
+    }
+
+    pub fn prioritize_transcription(&self, id: &ClipId, ms: u32) -> Result<(), CoreError> {
+        let lock = self.trash_lock_file()?;
+        lock.lock()?;
+        let clip = self.load_clip(id)?;
+        if clip.id != *id || clip.transcription.is_none() || ms >= clip.duration_ms {
+            return Err(CoreError::InvalidParameter("invalid transcription position".into()));
+        }
+        let mut practice = self.practice(id)?;
+        practice.priority_ms = Some(ms);
+        self.save_practice(id, &practice)
+    }
+
+    // A later punctuation pass can split a practiced sentence. Restore only
+    // that exact span and source, leaving new neighboring speech untouched.
+    pub(super) fn restore_practiced(&self, clip: &mut ClipDetail) {
+        // An unreadable or unrelated file must not hide a playable source.
+        let Ok(practice) = self.practice(&clip.id) else { return };
+        if practice.mora_practice_v1.is_empty() {
+            return;
+        }
+        let origin = self.segment_origin(clip);
+        for (expected, previous) in practice.mora_practice_v1 {
+            let old = previous.segment;
+            let (start, end) = (old.original_start_ms, old.original_end_ms);
+            let from = clip.segments.partition_point(|s| s.original_start_ms < start);
+            let to = clip.segments.partition_point(|s| s.original_start_ms < end);
+            if from >= to || clip.segments[from].original_start_ms != start
+                || clip.segments[to - 1].original_end_ms != end
+                || (to == from + 1 && clip.segments[from] == old)
+                || key(&origin, &old) != expected
+            {
+                continue;
+            }
+            // A renumbering may have given the old number to another sentence.
+            let id = clip.segments[from].id;
+            clip.segments.splice(from..to, [Segment { id, ..old }]);
+            let a = clip.words.partition_point(|w| w.start_ms < start);
+            let b = clip.words.partition_point(|w| w.start_ms < end);
+            clip.words.splice(a..b, previous.words);
+        }
+    }
+
+    pub fn remember_practice(&self, id: &ClipId, expected: &str) -> Result<(), CoreError> {
+        let lock = self.trash_lock_file()?;
+        lock.lock()?;
+        let clip = self.load_clip(id)?;
+        self.pin_practice(&clip, id, &self.segment_origin(&clip), expected)
+    }
+
+    fn pin_practice(
+        &self, clip: &ClipDetail, id: &ClipId, origin: &SegmentOrigin, expected: &str,
+    ) -> Result<(), CoreError> {
+        let segment = clip.segments.iter().find(|s| clip.id == *id && key(origin, s) == expected)
+            .ok_or_else(|| CoreError::InvalidParameter("segment changed".into()))?;
+        if clip.transcription.is_none() {
+            return Ok(());
+        }
+        let mut practice = self.practice(id)?;
+        if practice.mora_practice_v1.contains_key(expected) {
+            return Ok(());
+        }
+        let words = clip.words.iter().filter(|w| w.start_ms >= segment.original_start_ms
+            && w.start_ms < segment.original_end_ms).cloned().collect();
+        practice.mora_practice_v1.insert(expected.to_owned(), Practiced { segment: segment.clone(), words });
+        self.save_practice(id, &practice)
+    }
+
     pub fn set_complete(
         &self,
         id: &ClipId,
@@ -194,9 +307,7 @@ impl ClipStore {
         lock.lock()?;
         let clip = self.load_clip(id)?;
         let origin = self.segment_origin(&clip);
-        if clip.id != *id || !clip.segments.iter().any(|s| key(&origin, s) == expected) {
-            return Err(CoreError::InvalidParameter("segment changed".into()));
-        }
+        self.pin_practice(&clip, id, &origin, expected)?;
         let mut marks = self.read_marks()?;
         let stages = marks.entry(expected.to_owned()).or_default();
         let changed = if complete {

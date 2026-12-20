@@ -194,6 +194,7 @@ impl ClipStore {
                             continue;
                         }
                         Some("audio.wav" | "blindspots.md") => continue,
+                        Some(super::progress::PRACTICE) if super::progress::recognized(&file.path()) => continue,
                         Some(super::overview::NAME) if super::overview::recognized(&file.path()) => continue,
                         // Older clips may contain unrelated user files.
                         Some("video.mp4") if !deleting || self.read_clip(&id)?
@@ -258,7 +259,7 @@ impl ClipStore {
         };
         // Leave history in place as long as the clip can still be restored.
         // Keep the marker through interrupted deletions so a retry finds it.
-        for name in [super::overview::NAME, "video.mp4", "audio.wav", "segments.json", ".blindspots.lock"] {
+        for name in [super::progress::PRACTICE, super::overview::NAME, "video.mp4", "audio.wav", "segments.json", ".blindspots.lock"] {
             match fs::remove_file(dir.join(name)) {
                 Ok(()) => (),
                 Err(e) if e.kind() == ErrorKind::NotFound => (),

@@ -1329,19 +1329,10 @@ let pendingJump = null;
 
 function waitForTranscript(startMs, endMs, backward, retry) {
   const at = transcriptionGap(state.clip, startMs, endMs, backward);
-  if (at === null || typeof prioritizeTranscript !== 'function') return false;
+  if (at === null) return false;
   pendingJump = { at, retry };
-  void prioritizeTranscript(at).then(ready => {
-    if (ready && pendingJump?.retry === retry) onTranscriptReady(at);
-  });
+  void resumeTranscript();
   return true;
-}
-
-function onTranscriptReady(startMs) {
-  if (pendingJump?.at !== startMs) return;
-  const { retry } = pendingJump;
-  pendingJump = null;
-  retry();
 }
 
 function onTranscriptUpdated() {
@@ -1349,6 +1340,11 @@ function onTranscriptUpdated() {
   const segments = state.clip.segments;
   if (!segments.some(s => s.id === state.sliceStartId)) state.sliceStartId = segments[0]?.id;
   if (!segments.some(s => s.id === state.sliceEndId)) state.sliceEndId = segments.at(-1)?.id;
+  if (!pendingJump) return;
+  const { at, retry } = pendingJump;
+  if (transcriptionGap(state.clip, at, at + 1) !== null) return;
+  pendingJump = null;
+  retry();
 }
 
 function practiceRange(range, jumpMs = null) {
@@ -1424,6 +1420,7 @@ function rangeForm(clip) {
   preset.value = String(state.rangeEdit?.index ?? options.findIndex(o => sameRange(o.range, current)));
   function edit(index) {
     pendingJump = null;
+    renderTranscription();
     state.ytImport.autoSelect = false;
     preset.value = String(index);
     state.rangeEdit = { start: start.value, end: end.value, index };
@@ -1459,8 +1456,19 @@ function rangeForm(clip) {
   ]);
 }
 
+// Bind writes to the library that supplied this snapshot, even across host restarts.
+function clipProgress(data) {
+  return data.progress && data.library_key ? { ...data.progress, library_key: data.library_key } : null;
+}
+
 function rememberPosition() {
   state.session.remember(state.clip, currentSegment(), state.stage, state.practiceRange);
+  const key = state.progress?.keys[state.segmentIdx];
+  if (state.stage !== 1 && state.clip?.transcription && key) {
+    void apiJson('/api/clips/' + enc(state.clip.id) + '/practice', {
+      method: 'PUT', body: JSON.stringify({ library_key: state.progress.library_key, key }),
+    }).catch(() => setStatus(t('transcription.pinFailed'), 'error'));
+  }
 }
 
 async function selectClip(clipId, opts = {}) {
@@ -1491,10 +1499,8 @@ async function selectClip(clipId, opts = {}) {
     audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
-    // A later list refresh can point to a different library at the same address.
-    state.progress = data.progress && data.library_key
-      ? { ...data.progress, library_key: data.library_key }
-      : null;
+    state.progress = clipProgress(data);
+    watchTranscript(opts.transcriptionJob);
     selection.loading = false;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
     state.blindspots = Array.isArray(data.blindspots) ? data.blindspots : [];
@@ -2379,7 +2385,120 @@ function syncTransportUi() {
   dom.playToggleBtn.classList.toggle('is-playing', audio.isPlaying);
 }
 
+// Transcription follows the active source independently of the import panel.
+// Closing that panel or changing stages must never stop the local worker.
+let transcription = null;
+
+function transcriptionLabel(clip) {
+  const plan = clip?.transcription;
+  if (!plan || !clip.duration_ms) return '';
+  const done = plan.completed.reduce((sum, index) =>
+    sum + Math.min(plan.batch_ms, clip.duration_ms - index * plan.batch_ms), 0);
+  return t('transcription.done', { percent: Math.floor(100 * done / clip.duration_ms) });
+}
+
+function renderTranscription() {
+  const button = document.getElementById('transcription');
+  const clip = state.clip;
+  button.hidden = !clip?.transcription || clip.transcript_complete;
+  if (button.hidden) return;
+  const paused = transcription?.paused;
+  const position = pendingJump?.at;
+  button.disabled = !paused;
+  const action = paused ? t('transcription.resume')
+    : position != null ? t('transcription.priority', { time: formatMs(position) }) : '';
+  button.textContent = [transcriptionLabel(clip), action].filter(Boolean).join(' · ');
+}
+
+function watchTranscript(job) {
+  clearTimeout(transcription?.timer);
+  transcription = null;
+  if (state.clip?.transcription && !state.clip.transcript_complete) {
+    transcription = { clip: state.clip, libraryKey: state.libraryKey, paused: false };
+    void pollTranscript(transcription, job);
+  }
+}
+
+async function resumeTranscript() {
+  if (!transcription) return;
+  clearTimeout(transcription.timer);
+  transcription = { ...transcription, jobId: null, paused: false };
+  renderTranscription();
+  await pollTranscript(transcription);
+}
+
+async function pollTranscript(watch, job) {
+  const { clip } = watch;
+  const current = () => transcription === watch && state.clip === clip;
+  if (!current()) return;
+  try {
+    if (!job) {
+      job = watch.jobId
+        ? await api.getYoutubeImportJob(watch.jobId)
+        : await apiJson('/api/clips/' + enc(clip.id) + '/transcription', {
+            method: 'POST', body: JSON.stringify({ library_key: watch.libraryKey, priority_ms: pendingJump?.at ?? null }),
+          });
+    }
+    if (!current()) return;
+    if (job.status !== 'running' || job.published_batches > clip.transcription.completed.length) {
+      await refreshTranscript(watch);
+      if (!current() || clip.transcript_complete) return;
+    }
+    if (job.status !== 'running') throw new Error(job.error);
+    watch.jobId = job.job_id;
+    watch.timer = setTimeout(() => pollTranscript(watch), YT_POLL_INTERVAL_MS);
+  } catch {
+    if (current()) {
+      watch.paused = true;
+      renderTranscription();
+    }
+  }
+}
+
+async function refreshTranscript(watch) {
+  const { clip } = watch;
+  while (state.progressWrite) await state.progressWrite;
+  const previous = state.progress;
+  const data = await api.getClip(clip.id);
+  if (transcription !== watch || state.clip !== clip) return;
+  if (!data.library_key || data.library_key !== watch.libraryKey) throw new Error('Library changed');
+  if (state.progressWrite || previous !== state.progress) return refreshTranscript(watch);
+
+  // Keep the active object alive for playback, microphone and editing callbacks.
+  const active = currentSegment();
+  const key = previous?.keys[state.segmentIdx];
+  const index = key && data.progress ? data.progress.keys.indexOf(key)
+    : data.clip.segments.findIndex(s => s.id === active.id);
+  if (index < 0 || data.clip.segments[index].text !== active.text) throw new Error();
+  const neighbors = () => [clip.segments[state.segmentIdx - 1]?.id, clip.segments[state.segmentIdx + 1]?.id].join('/');
+  const oldContext = neighbors();
+  data.clip.segments[index] = Object.assign(active, data.clip.segments[index]);
+  Object.assign(clip, data.clip);
+  state.segmentIdx = index;
+  state.progress = clipProgress(data);
+  const row = state.clips.find(c => c.id === clip.id);
+  if (row) Object.assign(row, {
+    transcription: clip.transcription, segment_count: clip.segments.length, progress: data.progress,
+  });
+  if (oldContext !== neighbors() && typeof onTranscriptContextChanged === 'function') onTranscriptContextChanged();
+  onTranscriptUpdated();
+  updateShellHeaderAndTelemetry();
+  if (state.stage === 1) {
+    const saved = captureEditableFocus();
+    const scroll = dom.stageViewport.scrollTop;
+    const list = document.querySelector('.seg-preview-list')?.scrollTop;
+    renderStageContent();
+    restoreEditableFocus(saved);
+    dom.stageViewport.scrollTop = scroll;
+    if (list) document.querySelector('.seg-preview-list')?.scrollTo(0, list);
+  } else if (state.stage === 3 && oldContext !== neighbors()) {
+    renderStage3Context();
+  }
+  if (clip.transcript_complete) setStatus(t('transcription.finished'), 'ok');
+}
+
 function renderProgress() {
+  renderTranscription();
   const { progress, stage, segmentIdx } = state;
   dom.progress.hidden = !stageNames[stage] || !currentSegment();
   if (dom.progress.hidden) return;
@@ -2593,6 +2712,7 @@ async function removeFromLibrary(ids) {
     pendingJump = null;
     state.practiceRange = null;
     state.clip = null;
+    watchTranscript();
     state.clipWaveformPeaks = [];
     state.segmentWaveform = null;
     state.blindspots = [];
@@ -2825,6 +2945,7 @@ function libraryEntry(clip) {
       el('span', { className: 'clip-row-title', text: title, title }),
       el('span', { className: 'clip-row-source', text: source + ' · ' + formatDurationShort(clip.duration_ms) }),
       el('span', { className: 'muted-note', text: lastStudyLabel(study) }),
+      clip.transcription ? el('span', { className: 'muted-note', text: transcriptionLabel(clip) }) : null,
       el('span', { className: 'clip-progress', text: formatClipProgress(clip.progress) }),
     ]),
   ]);
@@ -3598,7 +3719,7 @@ async function finalizeYoutubeImportDone(job) {
 
   let openFailed = false;
   if (state.stage === 1 && targetClipId && yt.autoSelect) {
-    const opened = await selectClip(targetClipId, { fromImport: true });
+    const opened = await selectClip(targetClipId, { fromImport: true, transcriptionJob: job.published_batches ? job : null });
     openFailed = opened === false && yt.autoSelect;
   }
   // Editing a slice can cancel auto-selection while details are loading.
@@ -3609,6 +3730,7 @@ async function finalizeYoutubeImportDone(job) {
   }
   const message = openFailed ? 'status.ytOpenFailed'
     : refreshFailed ? 'status.ytRefreshFailed'
+    : job.published_batches && job.status !== 'done' ? 'transcription.ready'
     : job.stage === 'saved' ? 'status.ytSaved' : 'status.ytImportDone';
   setStatus(t(message, { title: targetTitle }), openFailed || refreshFailed ? 'info' : 'ok', 6000);
 }
@@ -3661,7 +3783,7 @@ async function pollYoutubeImportJob(jobId) {
     yt.pollErrorCount = 0;
     yt.job = nextJob;
 
-    if (nextJob.status === 'done') {
+    if (nextJob.status === 'done' || nextJob.published_batches) {
       await finalizeYoutubeImportDone(nextJob);
       return;
     }
@@ -5509,6 +5631,7 @@ function executePaletteCommand(cmd) {
 // Shell Controls & Global Conflict-Free Keyboard Map
 // ============================================================================
 function bindShellEvents() {
+  document.getElementById('transcription').addEventListener('click', resumeTranscript);
   if (!supportsFieldSizing) {
     window.addEventListener('resize', () => autoResizeTextarea(document.getElementById('dictation-input')));
   }

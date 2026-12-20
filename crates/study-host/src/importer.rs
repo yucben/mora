@@ -193,6 +193,8 @@ pub struct ImportJobSnapshot {
     pub status: ImportJobStatus,
     pub stage: String,
     pub progress_pct: u8,
+    #[serde(default)]
+    pub published_batches: usize,
     pub clip: Option<ClipMeta>,
     pub error: Option<String>,
 }
@@ -230,6 +232,7 @@ enum ImportScope {
 struct ValidatedImportRequest {
     url: String,
     scope: ImportScope,
+    resume: bool,
     title: String,
     clip_id: ClipId,
     kind: String,
@@ -237,6 +240,8 @@ struct ValidatedImportRequest {
 
 #[derive(Debug, Deserialize)]
 struct ProgressUpdate {
+    #[serde(default)]
+    published_batches: usize,
     stage: String,
     progress_pct: u8,
 }
@@ -397,6 +402,7 @@ impl ImportManager {
                     status: ImportJobStatus::Done,
                     stage: "saved".into(),
                     progress_pct: 100,
+                    published_batches: 0,
                     clip: Some(clip),
                     error: None,
                 });
@@ -407,9 +413,39 @@ impl ImportManager {
             return Err(ImportError::Conflict("video no longer saved".into()));
         }
 
+        self.launch(validated)
+    }
+
+    /// Attach to an active worker or continue its durable checkpoint after restart.
+    pub fn transcribe(&self, id: ClipId, priority_ms: Option<u32>) -> Result<ImportJobSnapshot, ImportError> {
+        let clip = self.store.load_clip(&id)
+            .map_err(|_| ImportError::Conflict("Video unavailable".into()))?;
+        let source = clip.youtube.as_ref().filter(|_| clip.id == id && clip.transcription.is_some())
+            .ok_or_else(|| ImportError::BadRequest("Expected a saved transcription".into()))?;
+        if clip.transcript_complete {
+            return Ok(ImportJobSnapshot {
+                job_id: String::new(), clip_id: id.to_string(), status: ImportJobStatus::Done,
+                stage: "ready".into(), progress_pct: 100, published_batches: 0,
+                clip: Some(clip.to_meta(0)), error: None,
+            });
+        }
+        if let Some(ms) = priority_ms {
+            if ms >= clip.duration_ms {
+                return Err(ImportError::BadRequest("Position outside video".into()));
+            }
+            self.store.prioritize_transcription(&id, ms)
+                .map_err(|_| ImportError::Conflict("Cannot schedule passage".into()))?;
+        }
+        self.launch(ValidatedImportRequest {
+            clip_id: id, title: clip.title, url: source.url.clone(), kind: clip.kind, resume: true,
+            scope: ImportScope::Whole { video_id: source.video_id.clone(), keep_video: source.has_video },
+        })
+    }
+
+    fn launch(&self, validated: ValidatedImportRequest) -> Result<ImportJobSnapshot, ImportError> {
         let initial = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            if self.store.clip_dir(&validated.clip_id).exists() {
+            if !validated.resume && self.store.clip_dir(&validated.clip_id).exists() {
                 return Err(ImportError::Conflict(format!(
                     "clip '{}' already exists",
                     validated.clip_id.as_str()
@@ -418,6 +454,9 @@ impl ImportManager {
             for existing in jobs.values() {
                 if existing.status == ImportJobStatus::Running {
                     if existing.clip_id == validated.clip_id.as_str() {
+                        if validated.resume {
+                            return Ok(existing.clone());
+                        }
                         return Err(ImportError::Conflict(format!(
                             "an import job is already running for clip '{}'",
                             validated.clip_id.as_str()
@@ -438,6 +477,7 @@ impl ImportManager {
                 status: ImportJobStatus::Running,
                 stage: "starting".to_string(),
                 progress_pct: 5,
+                published_batches: 0,
                 clip: None,
                 error: None,
             };
@@ -489,6 +529,16 @@ fn run_import_job(
             return;
         }
     };
+    // Serialize checkpoint writers even if two desktop windows restart together.
+    let path = store.clips_root().join(format!(".transcribing-{}.lock", req.clip_id));
+    let Ok(lock) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path) else {
+        mark_job_error(&jobs, &job_id, "Cannot open transcription lock".into());
+        return;
+    };
+    if lock.try_lock().is_err() {
+        mark_job_error(&jobs, &job_id, "Video is already being transcribed".into());
+        return;
+    }
     let mut cmd = build_import_command(&config, &req, store.clips_root());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -597,7 +647,7 @@ fn run_import_job(
 
     let integrity = store.load_clip(&req.clip_id).and_then(|detail| {
         if let ImportScope::Whole { video_id, keep_video } = &req.scope {
-            let valid = detail.id == req.clip_id
+            let valid = detail.transcript_complete && detail.id == req.clip_id
                 && detail.youtube == meta.youtube
                 && detail.youtube.as_ref().is_some_and(|y| {
                     y.video_id == *video_id && y.has_video == *keep_video
@@ -707,6 +757,7 @@ fn spawn_progress_stderr_reader<R: Read + Send + 'static>(
                                 job.stage = stage;
                             }
                             job.progress_pct = pct;
+                            job.published_batches = job.published_batches.max(update.published_batches);
                         }
                     }
                     continue;
@@ -786,6 +837,10 @@ fn build_import_command(
         .arg(&config.worker_script);
         cmd
     };
+    if req.resume {
+        cmd.args(["resume", "--clip-id", req.clip_id.as_str(), "--clips-dir"]).arg(clips_dir);
+        return cmd;
+    }
     cmd.args(["import", "--url", &req.url]);
     match &req.scope {
         ImportScope::Whole { video_id, keep_video } => {
@@ -925,6 +980,7 @@ fn validate_import_request(req: ImportClipRequest) -> Result<ValidatedImportRequ
     Ok(ValidatedImportRequest {
         url,
         scope,
+        resume: false,
         title: title.to_string(),
         clip_id,
         kind,
@@ -1063,7 +1119,7 @@ mod tests {
         drop(probe);
         manager.jobs.lock().unwrap().insert("id".into(), ImportJobSnapshot {
             job_id: "id".into(), clip_id: "clip".into(), status: ImportJobStatus::Running,
-            stage: "starting".into(), progress_pct: 5, clip: None, error: None,
+            stage: "starting".into(), progress_pct: 5, published_batches: 0, clip: None, error: None,
         });
         assert!(matches!(clean(), Err(ImportError::Busy(_))));
     }
