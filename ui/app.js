@@ -24,7 +24,7 @@ import {
   translateCadenceItems,
   translateFluencyFlags,
 } from './i18n.js';
-import { studySession } from './resume.js';
+import { studySession, parseTimecode, rangeBounds, sameRange, transcriptionGap } from './resume.js';
 import { stageNames, formatProgress, formatClipProgress } from './progress.js';
 
 const SPEEDS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3];
@@ -55,11 +55,14 @@ const state = {
   progressDirty: null,
   clipWaveformPeaks: [],
   segmentIdx: 0,
+  practiceRange: null,
+  rangeEdit: null,
   segmentWaveform: null, // { clipId, segId, peaks, start_ms, end_ms, duration_ms }
   stage: 1,
   speed: 1.0,
 
   // Stage 1: Clip slicing & preview
+  previewSlice: false,
   sliceStartId: null,
   sliceEndId: null,
   sliceTitle: '',
@@ -1155,10 +1158,14 @@ function getMainWaveformPeaks() {
 
 function computeStage1SliceBand() {
   if (state.stage !== 1 || !state.clip || !state.clip.duration_ms) return null;
+  if (state.practiceRange && !state.previewSlice) {
+    const { startMs, endMs } = state.practiceRange;
+    return { start: startMs / state.clip.duration_ms, end: endMs / state.clip.duration_ms };
+  }
   const segs = state.clip.segments || [];
   const startSeg = segs.find((s) => s.id === state.sliceStartId);
   const endSeg = segs.find((s) => s.id === state.sliceEndId);
-  if (!startSeg || !endSeg || startSeg.id > endSeg.id) return null;
+  if (!startSeg || !endSeg || startSeg.original_start_ms > endSeg.original_start_ms) return null;
   return {
     start: Math.max(0, Math.min(1, startSeg.original_start_ms / state.clip.duration_ms)),
     end: Math.max(0, Math.min(1, endSeg.original_end_ms / state.clip.duration_ms)),
@@ -1287,12 +1294,160 @@ function useStudyLibrary(key) {
   });
 }
 
+function timecode(ms) {
+  const fraction = String(ms % 1000).padStart(3, '0').replace(/0+$/, '');
+  return formatSecTimecode(Math.floor(ms / 1000)) + (fraction ? '.' + fraction : '');
+}
+
+function rangeLabel(range) {
+  return range ? timecode(range.startMs) + ' – ' + timecode(range.endMs) : t('range.continuous');
+}
+
+// Navigation may have to wait for speech in a missing batch. New navigation,
+// changes to the form, or a different clip cancel the pending destination.
+let pendingJump = null;
+
+function waitForTranscript(startMs, endMs, backward, retry) {
+  const at = transcriptionGap(state.clip, startMs, endMs, backward);
+  if (at === null || typeof prioritizeTranscript !== 'function') return false;
+  pendingJump = { at, retry };
+  void prioritizeTranscript(at).then(ready => {
+    if (ready && pendingJump?.retry === retry) onTranscriptReady(at);
+  });
+  return true;
+}
+
+function onTranscriptReady(startMs) {
+  if (pendingJump?.at !== startMs) return;
+  const { retry } = pendingJump;
+  pendingJump = null;
+  retry();
+}
+
+function onTranscriptUpdated() {
+  // Transcript updates can replace old slice endpoints before they are used.
+  const segments = state.clip.segments;
+  if (!segments.some(s => s.id === state.sliceStartId)) state.sliceStartId = segments[0]?.id;
+  if (!segments.some(s => s.id === state.sliceEndId)) state.sliceEndId = segments.at(-1)?.id;
+}
+
+function practiceRange(range, jumpMs = null) {
+  pendingJump = null;
+  state.ytImport.autoSelect = false;
+  const clip = state.clip;
+  const saved = jumpMs === null ? state.session.position(clip, true, range) : null;
+  const start = jumpMs ?? range?.startMs ?? 0;
+  const end = range?.endMs ?? clip.duration_ms;
+  const index = saved?.index ?? clip.segments.findIndex(s =>
+    s.original_end_ms > start && s.original_start_ms < end);
+  const until = index < 0 ? end : Math.max(start + 1, clip.segments[index].original_start_ms);
+  if (!saved && waitForTranscript(start, until, false, () => practiceRange(range, jumpMs))) return;
+  if (index < 0) return setStatus(t('range.empty'), 'info');
+
+  state.practiceRange = range;
+  state.previewSlice = false;
+  state.rangeEdit = null;
+  state.stage = saved?.stage ?? 2;
+  if (state.stage === 4) {
+    state.cueLevel = 3;
+    void refreshMicInputs();
+  }
+  void goToSegment(index, { force: true, opening: true });
+}
+
+function seekPreview(targetMs) {
+  pendingJump = null;
+  state.ytImport.autoSelect = false;
+  const clip = state.clip;
+  const index = clip.segments.findIndex(s => s.original_end_ms > targetMs);
+  const until = index < 0 ? clip.duration_ms : Math.max(targetMs + 1, clip.segments[index].original_start_ms);
+  if (waitForTranscript(targetMs, until, false, () => seekPreview(targetMs))) return;
+  if (index < 0) return setStatus(t('range.empty'), 'info');
+  const { first, last } = rangeBounds(clip.segments, state.practiceRange);
+  if (index < first || index > last) state.practiceRange = null;
+  state.previewSlice = false;
+  state.rangeEdit = null;
+  goToSegment(index, { force: true, autoPlay: true });
+}
+
+function rangeForm(clip) {
+  const whole = { startMs: 0, endMs: clip.duration_ms };
+  const options = [{ range: whole, label: t('range.continuous') }];
+  for (const chapter of clip.youtube?.chapters || []) {
+    const startMs = chapter.start_sec * 1000;
+    const endMs = Math.min(clip.duration_ms, chapter.end_sec * 1000);
+    if (startMs >= 0 && startMs < endMs) {
+      options.push({ range: { startMs, endMs }, label: timecode(startMs) + ' · ' + chapter.title });
+    }
+  }
+  for (const range of state.session.ranges(clip.id)) {
+    if (!options.some(o => sameRange(range, o.range))) options.push({ range, label: rangeLabel(range) });
+  }
+  const current = state.practiceRange || whole;
+  const input = (name, value) => el('input', {
+    className: 'field-input mono', type: 'text', value,
+    dataset: { testid: 'range-' + name }, placeholder: 'mm:ss', onInput: () => edit(-1),
+  });
+  const start = input('start', state.rangeEdit?.start ?? timecode(current.startMs));
+  const end = input('end', state.rangeEdit?.end ?? timecode(current.endMs));
+  const preset = el('select', {
+    className: 'field-select', dataset: { testid: 'range-preset' },
+    onChange: e => {
+      const index = Number(e.target.value);
+      const { range } = options[index];
+      start.value = timecode(range.startMs);
+      end.value = timecode(range.endMs);
+      edit(index);
+    },
+  }, [
+    el('option', { value: -1, disabled: true, text: t('range.custom') }),
+    ...options.map(({ label }, i) => el('option', { value: i, text: label })),
+  ]);
+  preset.value = String(state.rangeEdit?.index ?? options.findIndex(o => sameRange(o.range, current)));
+  function edit(index) {
+    pendingJump = null;
+    state.ytImport.autoSelect = false;
+    preset.value = String(index);
+    state.rangeEdit = { start: start.value, end: end.value, index };
+  }
+  function submit(jump) {
+    const startMs = parseTimecode(start.value);
+    const endMs = jump ? whole.endMs : parseTimecode(end.value);
+    if (!(startMs < endMs && endMs <= whole.endMs)) {
+      return setStatus(t('range.invalid', { end: timecode(whole.endMs) }), 'error');
+    }
+    const range = { startMs, endMs };
+    if (jump) practiceRange(null, startMs);
+    else practiceRange(sameRange(range, whole) ? null : range);
+  }
+  return el('form', {
+    className: 'slice-form', onSubmit: e => { e.preventDefault(); submit(false); },
+  }, [
+    el('label', { className: 'field-label' }, [t('range.heading'), preset]),
+    el('div', { className: 'field-row' }, [
+      el('label', { className: 'field-label' }, [t('range.start'), start]),
+      el('label', { className: 'field-label' }, [t('range.end'), end]),
+    ]),
+    el('div', { className: 'section-head-actions' }, [
+      el('button', {
+        type: 'submit', className: 'btn btn-primary',
+        dataset: { testid: 'range-practice' }, text: t('range.practice'),
+      }),
+      el('button', {
+        type: 'button', className: 'btn', onClick: () => submit(true),
+        dataset: { testid: 'range-jump' }, text: t('range.jump'),
+      }),
+    ]),
+  ]);
+}
+
 function rememberPosition() {
-  state.session.remember(state.clip, currentSegment(), state.stage);
+  state.session.remember(state.clip, currentSegment(), state.stage, state.practiceRange);
 }
 
 async function selectClip(clipId, opts = {}) {
   if (opts.fromImport && !state.ytImport.autoSelect) return;
+  pendingJump = null;
   const selection = { clipId, loading: true };
   state.selection = selection;
   renderProgress();
@@ -1331,6 +1486,10 @@ async function selectClip(clipId, opts = {}) {
       state.librarySearch = '';
       state.favoritesOnly = false;
     }
+    pendingJump = null;
+    state.practiceRange = saved?.range ?? null;
+    state.previewSlice = false;
+    state.rangeEdit = null;
     state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
     state.lastGrade = null;
@@ -1408,6 +1567,7 @@ async function setStage(nextStage) {
     return;
   }
 
+  pendingJump = null;
   if (state.stage === 1) state.ytImport.autoSelect = false;
   // Leaving Stage 4 stops chorusing & active recording
   if (state.stage === 4) {
@@ -1438,8 +1598,23 @@ async function setStage(nextStage) {
 async function goToSegment(nextIdx, opts = {}) {
   const segs = state.clip?.segments || [];
   if (segs.length === 0) return;
-  const clamped = Math.max(0, Math.min(segs.length - 1, nextIdx));
-  if (clamped === state.segmentIdx && !opts.force) return;
+  pendingJump = null;
+  const { first, last } = rangeBounds(segs, state.practiceRange);
+  if (!opts.force) {
+    const backward = nextIdx < state.segmentIdx;
+    const low = state.practiceRange?.startMs ?? 0;
+    const high = state.practiceRange?.endMs ?? state.clip.duration_ms;
+    const next = nextIdx >= first && nextIdx <= last ? segs[nextIdx] : null;
+    const start = backward ? Math.max(low, next?.original_end_ms ?? low) : currentSegment().original_end_ms;
+    const end = backward ? currentSegment().original_start_ms : Math.min(high, next?.original_start_ms ?? high);
+    if (waitForTranscript(start, end, backward,
+      () => goToSegment(state.segmentIdx + (backward ? -1 : 1), opts))) return;
+    if (!next) {
+      if (!backward) setStatus(t('status.finalSegment'), 'ok', 3200);
+      return;
+    }
+  }
+  if (nextIdx === state.segmentIdx && !opts.force) return;
 
   // Enforce zero-leakage Spoiler Guard reset BEFORE updating segment!
   releasePeek(true);
@@ -1449,15 +1624,16 @@ async function goToSegment(nextIdx, opts = {}) {
   cancelChorusingTimer();
   audio.stopAll(true);
 
-  state.segmentIdx = clamped;
+  state.segmentIdx = nextIdx;
   rememberPosition();
   resetRecordingForSegment();
   updateShellHeaderAndTelemetry();
 
-  if (state.stage === 2) {
+  if (state.stage === 2 && !opts.opening) {
     syncStage2OnSegmentChange();
   } else {
     renderStageContent();
+    if (state.stage === 2) focusDictationInput();
   }
 
   await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
@@ -1724,6 +1900,7 @@ async function submitDictationGrade() {
   const input = document.getElementById('dictation-input');
   const hypothesis = input ? input.value.trim() : '';
   const key = segKey();
+  const range = state.practiceRange;
 
   // If already passed on exact same text, Enter advances to next segment & starts playback!
   if (
@@ -1743,14 +1920,14 @@ async function submitDictationGrade() {
 
   try {
     const data = await api.gradeSegment(state.activeClipId, seg.id, hypothesis);
-    if (segKey() !== key) return;
+    if (segKey() !== key || !sameRange(range, state.practiceRange)) return;
     const report = data.report || {};
     state.lastGrade = { key, hypothesis, report };
     if (report.passed) {
       state.passedSegments.add(key);
       // A late response must not erase edits made after submission.
-      if (state.session.draft(state.clip, seg).trim() === hypothesis) {
-        state.session.saveDraft(state.clip, seg, '');
+      if (state.session.draft(state.clip, seg, range).trim() === hypothesis) {
+        state.session.saveDraft(state.clip, seg, '', range);
       }
       setStatus(t('status.gradePass'), 'ok', 2800);
     } else {
@@ -1771,12 +1948,7 @@ async function submitDictationGrade() {
 }
 
 async function advanceToNextSegmentAndPlay() {
-  const segs = state.clip?.segments || [];
-  if (state.segmentIdx + 1 < segs.length) {
-    await goToSegment(state.segmentIdx + 1, { autoPlay: true });
-  } else {
-    setStatus(t('status.finalSegment'), 'ok', 3200);
-  }
+  await goToSegment(state.segmentIdx + 1, { autoPlay: true });
 }
 
 // 4-Tier Diff Classification & Alignment
@@ -2246,11 +2418,13 @@ function updateShellHeaderAndTelemetry() {
   renderProgress();
   const clip = state.clip;
   const segs = clip?.segments || [];
-  const total = segs.length;
-  const segNum = total > 0 ? state.segmentIdx + 1 : 0;
+  const { first, last } = rangeBounds(segs, state.practiceRange);
+  const total = last - first + 1;
+  const segNum = total > 0 ? state.segmentIdx - first + 1 : 0;
 
   if (clip) {
-    dom.topbarClipTitle.textContent = state.session.title(clip);
+    const prefix = state.practiceRange ? rangeLabel(state.practiceRange) + ' · ' : '';
+    dom.topbarClipTitle.textContent = prefix + state.session.title(clip);
   } else if (state.clipLoadState === 'loading') {
     dom.topbarClipTitle.textContent = t('topbar.loadingClips');
   } else if (state.clipLoadState === 'empty') {
@@ -2394,6 +2568,8 @@ async function removeFromLibrary(ids) {
     resetRecordingForSegment();
     releasePeek(true);
     state.activeClipId = null;
+    pendingJump = null;
+    state.practiceRange = null;
     state.clip = null;
     state.clipWaveformPeaks = [];
     state.segmentWaveform = null;
@@ -2562,6 +2738,7 @@ function matchesLibrary(clip) {
 function lastStudyLabel(study) {
   if (!study) return t('library.new');
   const parts = [getStageShortMode(study.stage)];
+  if (study.range) parts.push(rangeLabel(study.range));
   if (Number.isFinite(study.startMs)) parts.push(formatMs(study.startMs));
   const date = new Date(study.at);
   if (Number.isFinite(date.getTime())) {
@@ -2794,12 +2971,11 @@ function renderStage1() {
       dataset: { testid: 'clip-segments-list' },
     });
 
+    const sliceStart = segs.findIndex(s => s.id === state.sliceStartId);
+    const sliceEnd = segs.findIndex(s => s.id === state.sliceEndId);
+    const { first, last } = rangeBounds(segs, state.practiceRange);
     segs.forEach((s, idx) => {
-      const inSlice =
-        state.sliceStartId !== null &&
-        state.sliceEndId !== null &&
-        s.id >= state.sliceStartId &&
-        s.id <= state.sliceEndId;
+      const inSlice = state.practiceRange && !state.previewSlice ? idx >= first && idx <= last : idx >= sliceStart && idx <= sliceEnd;
       const durSec = Math.max(0, (s.original_end_ms - s.original_start_ms) / 1000).toFixed(1);
       segList.appendChild(
         el(
@@ -2809,14 +2985,14 @@ function renderStage1() {
             className: `seg-preview-item${inSlice ? ' in-slice' : ''}${idx === state.segmentIdx ? ' is-active' : ''}`,
             'aria-current': String(idx === state.segmentIdx),
             onClick: () => {
-              state.segmentIdx = idx;
-              rememberPosition();
-              updateShellHeaderAndTelemetry();
-              renderStageContent();
+              if (idx < first || idx > last) state.practiceRange = null;
+              state.previewSlice = false;
+              state.rangeEdit = null;
+              goToSegment(idx, { force: true });
             },
           },
           [
-            el('span', { className: 'seg-preview-id mono', text: `#${String(s.id).padStart(2, '0')}` }),
+            el('span', { className: 'seg-preview-id mono', text: `#${String(idx + 1).padStart(2, '0')}` }),
             el('span', {
               className: 'seg-preview-snippet',
               text: state.stage1RevealText
@@ -2832,6 +3008,7 @@ function renderStage1() {
 
     // Sub-clip slicer panel
     const slicePanel = el('div', { className: 'panel' });
+    slicePanel.appendChild(rangeForm(state.clip));
     slicePanel.appendChild(el('h3', { className: 'section-title', text: t('stage1.sliceHeading') }));
 
     const startSelect = el(
@@ -2841,16 +3018,17 @@ function renderStage1() {
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceStartId = Number(e.target.value);
-          if (state.sliceEndId < state.sliceStartId) state.sliceEndId = state.sliceStartId;
+          if (sliceEnd < e.target.selectedIndex) state.sliceEndId = state.sliceStartId;
           renderStageContent();
         },
       },
-      segs.map((s) =>
+      segs.map((s, idx) =>
         el('option', {
           value: s.id,
           selected: s.id === state.sliceStartId,
-          text: `#${String(s.id).padStart(2, '0')} (${formatMs(s.original_start_ms)})`,
+          text: `#${String(idx + 1).padStart(2, '0')} (${formatMs(s.original_start_ms)})`,
         })
       )
     );
@@ -2862,16 +3040,17 @@ function renderStage1() {
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceEndId = Number(e.target.value);
-          if (state.sliceStartId > state.sliceEndId) state.sliceStartId = state.sliceEndId;
+          if (sliceStart > e.target.selectedIndex) state.sliceStartId = state.sliceEndId;
           renderStageContent();
         },
       },
-      segs.map((s) =>
+      segs.map((s, idx) =>
         el('option', {
           value: s.id,
           selected: s.id === state.sliceEndId,
-          text: `#${String(s.id).padStart(2, '0')} (${formatMs(s.original_end_ms)})`,
+          text: `#${String(idx + 1).padStart(2, '0')} (${formatMs(s.original_end_ms)})`,
         })
       )
     );
@@ -2930,9 +3109,9 @@ async function startBlindOnActiveClip() {
 
 async function handleCreateSlice() {
   if (!state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
-  const startId = Math.min(state.sliceStartId, state.sliceEndId);
-  const endId = Math.max(state.sliceStartId, state.sliceEndId);
-  const title = state.sliceTitle.trim() || `${state.session.title(state.clip)} (#${startId}-#${endId})`;
+  const { sliceStartId: startId, sliceEndId: endId } = state;
+  const number = id => state.clip.segments.findIndex(s => s.id === id) + 1;
+  const title = state.sliceTitle.trim() || `${state.session.title(state.clip)} (#${number(startId)}-#${number(endId)})`;
   const slugBase = String(state.clip.id || 'clip')
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
@@ -3639,9 +3818,9 @@ function renderStage2() {
     autocomplete: 'off',
     autocorrect: 'off',
     autocapitalize: 'off',
-    value: state.session.draft(state.clip, currentSegment()),
+    value: state.session.draft(state.clip, currentSegment(), state.practiceRange),
     onInput: (e) => {
-      state.session.saveDraft(state.clip, currentSegment(), e.target.value);
+      state.session.saveDraft(state.clip, currentSegment(), e.target.value, state.practiceRange);
       autoResizeTextarea(e.target);
     },
     onKeydown: (e) => {
@@ -3744,7 +3923,7 @@ function focusDictationInput() {
 function syncStage2OnSegmentChange() {
   const ta = document.getElementById('dictation-input');
   if (ta) {
-    ta.value = state.session.draft(state.clip, currentSegment());
+    ta.value = state.session.draft(state.clip, currentSegment(), state.practiceRange);
     autoResizeTextarea(ta);
     ta.focus();
   }
@@ -5319,12 +5498,8 @@ function bindShellEvents() {
   dom.waveformWrap.addEventListener('pointerdown', (ev) => {
     const ratio = ratioFromPointer(ev);
     if (state.stage === 1 && state.clip && state.clip.duration_ms > 0) {
-      const targetMs = ratio * state.clip.duration_ms;
-      const segs = state.clip.segments || [];
-      const foundIdx = segs.findIndex((s) => targetMs >= s.original_start_ms && targetMs <= s.original_end_ms);
-      if (foundIdx !== -1) {
-        goToSegment(foundIdx, { autoPlay: true });
-      }
+      const targetMs = Math.min(state.clip.duration_ms - 1, Math.floor(ratio * state.clip.duration_ms));
+      seekPreview(targetMs);
       return;
     }
     audio.seekRatio(ratio);

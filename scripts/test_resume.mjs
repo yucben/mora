@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { studySession } from '../ui/resume.js';
+import { studySession, parseTimecode, rangeBounds, transcriptionGap } from '../ui/resume.js';
 
 const target = { id: 2, original_start_ms: 60000, original_end_ms: 63960, text: 'I was late.' };
 const clip = { id: 'demo', source: 'Interview', segments: [target] };
@@ -216,4 +216,59 @@ test('unchanged wording in a new revision gets a separate draft and position', (
   assert.equal(session.position({ ...clip, segments: [revised] }), null);
   assert.equal(session.draft(clip, revised), '');
   assert.equal(session.draft(clip, { ...target, revision: 0 }), 'existing draft');
+});
+
+test('overlapping ranges keep independent drafts and positions through reopen and Trash cleanup', () => {
+  resetStorage();
+  const first = { startMs: 50000, endMs: 65000 };
+  const next = { startMs: 57000, endMs: 70000 };
+  const session = studySession('library');
+  session.remember(clip, target, 3);
+  session.saveDraft(clip, target, 'continuous');
+  session.remember(clip, target, 2, first);
+  session.saveDraft(clip, target, 'first', first);
+  session.remember(clip, target, 4, next);
+  session.saveDraft(clip, target, 'second', next);
+  session.remember(clip, target, 1, first);
+  const reopened = studySession('library');
+  assert.deepEqual(reopened.position(clip, true), { stage: 4, index: 0, range: next });
+  assert.deepEqual(reopened.position(clip), { stage: 1, index: 0, range: first });
+  assert.deepEqual(reopened.position(clip, true, first), { stage: 2, index: 0, range: first });
+  assert.deepEqual(reopened.position(clip, true, null), { stage: 3, index: 0 });
+  assert.deepEqual(reopened.ranges(clip.id), [next, first]);
+  assert.equal(reopened.draft(clip, target, first), 'first');
+  assert.equal(reopened.draft(clip, target, next), 'second');
+  assert.equal(reopened.draft(clip, target), 'continuous');
+  const removed = new Set([clip.id]);
+  session.forgetClips(removed, session.snapshotClips(removed));
+  assert.deepEqual(reopened.ranges(clip.id), []);
+  assert.equal(reopened.draft(clip, target, first), '');
+  assert.equal(reopened.draft(clip, target, next), '');
+});
+
+test('timecodes and boundaries use media time, independently of segment IDs', () => {
+  assert.equal(parseTimecode('50:00'), 3000000);
+  assert.equal(parseTimecode(' 2:00:00.005 '), 7200005);
+  assert.equal(parseTimecode('120:00.5'), 7200500);
+  for (const invalid of ['50', '50:60', '1:60:00', '-1:20', '', '1:0']) {
+    assert.ok(Number.isNaN(parseTimecode(invalid)));
+  }
+  const segments = [99, 4, 37].map((id, i) => ({
+    id, original_start_ms: i * 1000, original_end_ms: i * 1000 + 800,
+  }));
+  assert.deepEqual(rangeBounds(segments, { startMs: 800, endMs: 2000 }), { first: 1, last: 1 });
+  assert.deepEqual(rangeBounds(segments, { startMs: 700, endMs: 2001 }), { first: 0, last: 2 });
+});
+
+test('transcription fills a gap in the direction of travel, including silent batches', () => {
+  const plan = { batch_ms: 60000, completed: [0, 50] };
+  const source = { transcription: plan, transcript_complete: false };
+  assert.equal(transcriptionGap(source, 0, 60000), null);
+  assert.equal(transcriptionGap(source, 0, 3000000), 60000);
+  assert.equal(transcriptionGap(source, 0, 3000000, true), 2940000);
+  assert.equal(transcriptionGap(source, 125000, 180000), 125000);
+  plan.completed.push(2);
+  assert.equal(transcriptionGap(source, 125000, 180001), 180000);
+  source.transcript_complete = true;
+  assert.equal(transcriptionGap(source, 125000, 180001), null);
 });
