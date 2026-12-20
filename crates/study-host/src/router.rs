@@ -1149,6 +1149,8 @@ print(json.dumps({
         .unwrap();
 
         let detail = ClipDetail {
+            youtube: None,
+            words: vec![],
             id: ClipId::parse("sample-clip").unwrap(),
             title: "Sample Clip".into(),
             source: "Test Feed".into(),
@@ -2217,6 +2219,35 @@ if args.cmd == "import":
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn progress_keeps_long_imports_alive_beyond_the_idle_timeout() {
+        let (base, ctx) = setup_import_fixture_with_timeouts(
+            "long-import",
+            r##"#!/usr/bin/env python3
+import sys, time
+for _ in range(8):
+    print('PROGRESS:{"stage":"transcribing","progress_pct":50}', file=sys.stderr, flush=True)
+    time.sleep(0.1)
+sys.exit("reached end of recording")
+"##,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(500),
+        );
+        let start = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://youtu.be/-Ab_cd12345?t=90","title":"Full source"}"#,
+            None,
+        );
+        assert_eq!(start.status, 202);
+        let job: serde_json::Value = serde_json::from_slice(&start.body).unwrap();
+        let done = poll_job_until_terminal(&ctx, job["job_id"].as_str().unwrap());
+        assert_eq!(done["error"], "reached end of recording");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

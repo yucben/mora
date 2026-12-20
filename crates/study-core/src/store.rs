@@ -90,6 +90,34 @@ impl ClipStore {
         Ok(listing)
     }
 
+    /// Match the original, case-sensitive ID. Include Trash in the lookup
+    /// without restoring any material or inferring identity from old filenames.
+    pub fn youtube_source(&self, video_id: &str) -> Result<Option<ClipMeta>, CoreError> {
+        if !self.clips_root.try_exists()? {
+            return Ok(None);
+        }
+        for entry in fs::read_dir(&self.clips_root)? {
+            let entry = entry?;
+            let Ok(id) = ClipId::parse(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let Ok(clip) = self.read_clip(&id) else { continue };
+            if clip.youtube.as_ref().map(|y| y.video_id.as_str()) != Some(video_id) {
+                continue;
+            }
+            if self.clip_dir(&id).join(TRASH_MARKER).is_dir() {
+                return Err(CoreError::AlreadyExists("video in Trash".into()));
+            }
+            if clip.id != id || clip.segments.is_empty() {
+                return Err(CoreError::Parse("incomplete source".into()));
+            }
+            WavAudio::validate_file(self.audio_path(&id)?, clip.duration_ms)?;
+            let (notes, _) = self.read_blindspots(&id, &clip.title)?;
+            return Ok(Some(clip.to_meta(notes.len())));
+        }
+        Ok(None)
+    }
+
     pub fn load_clip(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
         if self.clip_dir(id).join(TRASH_MARKER).is_dir() {
             return Err(CoreError::NotFound(format!("clip '{id}'")));
@@ -332,6 +360,16 @@ impl ClipStore {
         }
 
         let new_detail = ClipDetail {
+            youtube: None,
+            words: parent.words.iter()
+                .filter(|word| word.start_ms >= base_start_ms && word.end_ms <= window.end_ms)
+                .cloned()
+                .map(|mut word| {
+                    word.start_ms -= base_start_ms;
+                    word.end_ms -= base_start_ms;
+                    word
+                })
+                .collect(),
             id: new_id.clone(),
             title: clean_title.to_string(),
             source: format!("{} (slice S{}-S{})", parent.source, start_seg_id, end_seg_id),
@@ -573,6 +611,8 @@ mod tests {
         fs::write(clip_dir.join("audio.wav"), encode_wav_16bit(&samples, sr)).unwrap();
 
         let detail = ClipDetail {
+            youtube: None,
+            words: vec![],
             id: ClipId::parse(id).unwrap(),
             title: "Test Clip Title".into(),
             source: "Unit Test Source".into(),
@@ -622,6 +662,53 @@ mod tests {
         store.list_trash().unwrap().into_iter()
             .map(|clip| TrashItem { id: clip.id, token: clip.token })
             .collect()
+    }
+
+    #[test]
+    fn only_complete_sources_claim_an_original_id_including_in_trash() {
+        let (dir, store) = make_temp_store("youtube");
+        let video = "-Ab_cd12345";
+        seed_test_clip(&dir, "yt-ab-cd12345-0000-0200");
+        assert!(store.youtube_source(video).unwrap().is_none());
+
+        seed_test_clip(&dir, "full");
+        let id = ClipId::parse("full").unwrap();
+        let mut detail = store.load_clip(&id).unwrap();
+        detail.youtube = Some(serde_json::from_value(serde_json::json!({
+            "video_id": video, "url": "https://youtu.be/-Ab_cd12345",
+            "title": "Full source", "channel": "Channel", "duration_sec": 6,
+            "chapters": [{"title": "Intro", "start_sec": 0, "end_sec": 2}],
+            "has_video": true
+        })).unwrap());
+        detail.words = vec![crate::model::TimedWord {
+            text: "There's".into(), start_ms: 2000, end_ms: 2200,
+        }];
+        fs::write(dir.join("full/segments.json"), serde_json::to_vec(&detail).unwrap()).unwrap();
+        fs::write(dir.join("full/video.mp4"), b"test media").unwrap();
+        assert!(store.youtube_source("-ab_cd12345").unwrap().is_none());
+        assert_eq!(store.youtube_source(video).unwrap().unwrap().youtube, detail.youtube);
+
+        let sub = ClipId::parse("practice").unwrap();
+        let saved = store.slice_subclip(&id, &sub, "Practice", 2, 3).unwrap();
+        assert!(saved.youtube.is_none());
+        let slice = store.load_clip(&sub).unwrap();
+        assert_eq!(slice.words[0].start_ms, slice.segments[0].original_start_ms);
+        assert_eq!(slice.words[0].end_ms, 300);
+
+        store.set_trashed(&id, true).unwrap();
+        assert!(matches!(store.youtube_source(video), Err(CoreError::AlreadyExists(_))));
+        store.set_trashed(&id, false).unwrap();
+        assert_eq!(store.load_clip(&id).unwrap(), detail);
+        store.set_trashed(&id, true).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+        assert!(store.youtube_source(video).unwrap().is_none());
+        assert!(store.load_clip(&sub).is_ok());
+
+        fs::write(dir.join("practice/video.mp4"), b"personal").unwrap();
+        store.set_trashed(&sub, true).unwrap();
+        assert!(store.empty_trash(confirmation(&store)).is_err());
+        assert_eq!(fs::read(dir.join("practice/video.mp4")).unwrap(), b"personal");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

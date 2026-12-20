@@ -31,9 +31,6 @@ const TARGET_REC_SR = 16000;
 const MAX_REC_SECONDS = 240;
 const AUDIO_CACHE_LIMIT = 20;
 const YT_CLIP_KINDS = ['podcast', 'interview', 'speech', 'lecture', 'news', 'dialogue'];
-const YT_MIN_WINDOW_SEC = 10;
-const YT_MAX_WINDOW_SEC = 360;
-const YT_DEFAULT_CHAPTER_CAP_SEC = 180;
 const YT_POLL_INTERVAL_MS = 750;
 const MIC_STORAGE_KEY = 'mora.micInput';
 
@@ -69,11 +66,9 @@ const state = {
     probing: false,
     probeSeq: 0,
     probe: null,
-    startText: '00:00',
-    endText: '03:00',
+    keepVideo: false,
     title: '',
     kind: 'podcast',
-    clipId: '',
     submitting: false,
     autoSelect: false,
     error: null, // { key, params } | null
@@ -218,34 +213,6 @@ function formatDurationShort(ms) {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
-function parseTimecodeToSec(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s) return null;
-  if (/^\d+$/.test(s)) {
-    const n = Number.parseInt(s, 10);
-    return Number.isSafeInteger(n) && n >= 0 ? n : null;
-  }
-  const parts = s.split(':');
-  if (parts.length === 2) {
-    if (!/^\d+$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1])) return null;
-    const mins = Number.parseInt(parts[0], 10);
-    const secs = Number.parseInt(parts[1], 10);
-    if (secs >= 60) return null;
-    return mins * 60 + secs;
-  }
-  if (parts.length === 3) {
-    if (!/^\d+$/.test(parts[0]) || !/^\d{1,2}$/.test(parts[1]) || !/^\d{1,2}$/.test(parts[2])) {
-      return null;
-    }
-    const hrs = Number.parseInt(parts[0], 10);
-    const mins = Number.parseInt(parts[1], 10);
-    const secs = Number.parseInt(parts[2], 10);
-    if (mins >= 60 || secs >= 60) return null;
-    return hrs * 3600 + mins * 60 + secs;
-  }
-  return null;
-}
-
 function formatSecTimecode(sec) {
   const safe = Math.max(0, Math.round(Number(sec) || 0));
   const hrs = Math.floor(safe / 3600);
@@ -255,22 +222,6 @@ function formatSecTimecode(sec) {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-function formatSecMmSsSlug(sec) {
-  const safe = Math.max(0, Math.round(Number(sec) || 0));
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${String(mins).padStart(2, '0')}${String(secs).padStart(2, '0')}`;
-}
-
-function computeYtClipId(videoId, startSec, endSec) {
-  const slug =
-    String(videoId || 'video')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'video';
-  return `yt-${slug}-${formatSecMmSsSlug(startSec)}-${formatSecMmSsSlug(endSec)}`;
 }
 
 function normalizeYoutubeUrl(raw) {
@@ -303,77 +254,6 @@ function normalizeYoutubeUrl(raw) {
   } catch {
     return { ok: false, errorKey: 'stage1.ytErrInvalidUrl' };
   }
-}
-
-function evaluateYtWindow(startText, endText, durationSec = null) {
-  const startSec = parseTimecodeToSec(startText);
-  const endSec = parseTimecodeToSec(endText);
-  if (startSec === null || endSec === null) {
-    return { valid: false, reason: 'format', startSec, endSec, deltaSec: null };
-  }
-  if (endSec <= startSec) {
-    return { valid: false, reason: 'order', startSec, endSec, deltaSec: endSec - startSec };
-  }
-  const deltaSec = endSec - startSec;
-  if (deltaSec < YT_MIN_WINDOW_SEC) {
-    return { valid: false, reason: 'too_short', startSec, endSec, deltaSec };
-  }
-  if (deltaSec > YT_MAX_WINDOW_SEC) {
-    return { valid: false, reason: 'too_long', startSec, endSec, deltaSec };
-  }
-  if (typeof durationSec === 'number' && durationSec > 0 && endSec > durationSec) {
-    return { valid: false, reason: 'exceeds_duration', startSec, endSec, deltaSec };
-  }
-  return { valid: true, reason: 'ok', startSec, endSec, deltaSec };
-}
-
-function describeYtWindowPill(win) {
-  if (win.valid) {
-    return { tone: 'is-green', text: formatDurationShort(win.deltaSec * 1000) };
-  }
-  if (win.reason === 'format') {
-    return { tone: 'is-red', text: t('stage1.ytWindowInvalid') };
-  }
-  if (win.reason === 'order') {
-    return { tone: 'is-red', text: t('stage1.ytWindowOrder') };
-  }
-  if (win.reason === 'too_short') {
-    return {
-      tone: 'is-amber',
-      text: t('stage1.ytWindowTooShort', { dur: formatDurationShort(win.deltaSec * 1000) }),
-    };
-  }
-  if (win.reason === 'too_long') {
-    return {
-      tone: 'is-red',
-      text: t('stage1.ytWindowTooLong', { dur: formatDurationShort(win.deltaSec * 1000) }),
-    };
-  }
-  return { tone: 'is-red', text: t('stage1.ytWindowExceeds') };
-}
-
-function buildYtChapterTitle(probe, chapter) {
-  const chTitle = String(chapter?.title || '').trim();
-  const channel = String(probe?.channel || '').trim();
-  const combined =
-    channel && chTitle ? `${channel} · ${chTitle}` : chTitle || String(probe?.title || '').trim();
-  return combined.length > 120 ? `${combined.slice(0, 117).trimEnd()}...` : combined;
-}
-
-function findActiveYtChapterIndex(chapters, startSec, endSec) {
-  if (!Array.isArray(chapters) || startSec === null || endSec === null) return -1;
-  for (let i = 0; i < chapters.length; i++) {
-    const chStart = Math.max(0, Math.round(Number(chapters[i]?.start_sec) || 0));
-    const chEnd = Math.round(Number(chapters[i]?.end_sec) || 0);
-    const clampedEnd = chEnd > chStart ? Math.min(chEnd, chStart + YT_DEFAULT_CHAPTER_CAP_SEC) : chEnd;
-    if (startSec === chStart && endSec === clampedEnd) return i;
-  }
-  for (let i = 0; i < chapters.length; i++) {
-    const chStart = Math.max(0, Math.round(Number(chapters[i]?.start_sec) || 0));
-    const chEnd = Math.round(Number(chapters[i]?.end_sec) || 0);
-    if (startSec === chStart && endSec > chStart && (chEnd <= chStart || endSec <= chEnd)) return i;
-  }
-  return -1;
 }
 
 function extractErrorDetail(err) {
@@ -2860,7 +2740,7 @@ function buildYoutubeImportPanel() {
     el('div', { className: 'import-panel-head' }, [
       el('div', { className: 'import-panel-head-left' }, [
         el('h3', { className: 'section-title', text: t('stage1.ytPanelTitle') }),
-        el('span', { className: 'pill', text: t('stage1.ytWindowHint') }),
+        el('span', { className: 'pill', text: t('stage1.ytFullHint') }),
       ]),
       !running
         ? el('button', {
@@ -2932,14 +2812,10 @@ function buildYoutubeImportPanel() {
     );
   }
 
-  // Row 2: Probe Result (Metadata + Chapters + Window & Metadata Form)
+  // Row 2: Probe Result (Video information and storage options)
   if (yt.probe) {
     const probe = yt.probe;
     const chapters = Array.isArray(probe.chapters) ? probe.chapters : [];
-    const win = evaluateYtWindow(yt.startText, yt.endText, probe.duration_sec);
-    const pillDesc = describeYtWindowPill(win);
-    const activeChapterIdx = findActiveYtChapterIndex(chapters, win.startSec, win.endSec);
-
     const probeResult = el('div', {
       className: 'import-probe-result',
       dataset: { testid: 'yt-probe-result' },
@@ -2975,17 +2851,13 @@ function buildYoutubeImportPanel() {
           const chStart = Math.max(0, Math.round(Number(ch.start_sec) || 0));
           const chEnd = Math.round(Number(ch.end_sec) || chStart);
           const chDur = Math.max(0, chEnd - chStart);
-          const isActive = idx === activeChapterIdx;
           const timeLabel = formatSecTimecode(chStart);
           const durLabel = chDur > 0 ? `(${formatDurationShort(chDur * 1000)})` : '';
           return el(
-            'button',
+            'div',
             {
-              type: 'button',
-              className: `import-chapter-btn${isActive ? ' is-active' : ''}`,
-              dataset: { testid: `yt-chapter-item-${idx}`, chapterIndex: idx },
-              'aria-pressed': String(isActive),
-              disabled: yt.submitting || running,
+              className: 'import-chapter',
+              dataset: { testid: `yt-chapter-item-${idx}` },
               title: `${timeLabel} · ${ch.title || ''} ${durLabel}`.trim(),
               onClick: () => selectYoutubeChapter(ch),
             },
@@ -3002,49 +2874,11 @@ function buildYoutubeImportPanel() {
         el('div', { className: 'import-chapters-wrap' }, [
           el('div', { className: 'import-chapters-head mono' }, [
             el('span', { text: t('stage1.ytChaptersHeading', { count: chapters.length }) }),
-            el('span', { className: 'import-chapters-hint', text: t('stage1.ytChapterCapHint') }),
           ]),
           chaptersList,
         ])
       );
     }
-
-    // Window & Metadata Form
-    const startInput = el('input', {
-      type: 'text',
-      className: 'field-input mono',
-      dataset: { testid: 'yt-start-input' },
-      placeholder: '00:00',
-      autocomplete: 'off',
-      spellcheck: 'false',
-      disabled: yt.submitting || running,
-      value: yt.startText,
-      onInput: (e) => {
-        yt.startText = e.target.value;
-        syncYtWindowUi();
-      },
-    });
-
-    const endInput = el('input', {
-      type: 'text',
-      className: 'field-input mono',
-      dataset: { testid: 'yt-end-input' },
-      placeholder: '03:00',
-      autocomplete: 'off',
-      spellcheck: 'false',
-      disabled: yt.submitting || running,
-      value: yt.endText,
-      onInput: (e) => {
-        yt.endText = e.target.value;
-        syncYtWindowUi();
-      },
-    });
-
-    const durationPill = el('span', {
-      className: `pill ${pillDesc.tone}`,
-      dataset: { testid: 'yt-window-duration' },
-      text: pillDesc.text,
-    });
 
     const kindSelect = el(
       'select',
@@ -3081,12 +2915,12 @@ function buildYoutubeImportPanel() {
 
     const submitKey = yt.error?.key === 'stage1.ytErrImportFailed'
       ? 'stage1.ytImportRetryBtn'
-      : 'stage1.ytImportSubmitBtn';
+      : probe.saved ? 'stage1.ytOpenSaved' : 'stage1.ytImportSubmitBtn';
     const submitBtn = el('button', {
       type: 'submit',
       className: 'btn btn-primary',
       dataset: { testid: 'yt-import-submit-btn' },
-      disabled: !win.valid || busy,
+      disabled: busy,
       text: yt.submitting || running ? t('stage1.ytImportingBtn') : t(submitKey),
     });
 
@@ -3101,17 +2935,23 @@ function buildYoutubeImportPanel() {
         },
       },
       [
-        el('div', { className: 'import-window-grid' }, [
-          el('label', { className: 'field-label' }, [t('stage1.ytStartLabel'), startInput]),
-          el('label', { className: 'field-label' }, [t('stage1.ytEndLabel'), endInput]),
-          el('div', { className: 'import-duration-slot' }, [
-            el('span', { className: 'field-label', text: t('stage1.ytDurationLabel') }),
-            el('div', { className: 'import-duration-pill-wrap' }, [durationPill]),
-          ]),
+        !probe.saved && el('div', { className: 'import-title-row' }, [
+          el('label', { className: 'field-label' }, [t('stage1.ytTitleLabel'), titleInput]),
           el('label', { className: 'field-label' }, [t('stage1.ytKindLabel'), kindSelect]),
         ]),
         el('div', { className: 'import-title-row' }, [
-          el('label', { className: 'field-label' }, [t('stage1.ytTitleLabel'), titleInput]),
+          probe.saved
+            ? el('span', { text: t('stage1.ytSaved') })
+            : el('label', { className: 'import-keep-video' }, [
+                el('input', {
+                  type: 'checkbox',
+                  dataset: { testid: 'yt-keep-video' },
+                  disabled: busy,
+                  checked: yt.keepVideo,
+                  onChange: (e) => { yt.keepVideo = e.target.checked; },
+                }),
+                t('stage1.ytKeepVideo'),
+              ]),
           submitBtn,
         ]),
       ]
@@ -3168,7 +3008,7 @@ function syncYoutubeUrl(value) {
     yt.probing = false;
     yt.probe = null;
     yt.probedUrl = '';
-    yt.clipId = '';
+    yt.keepVideo = false;
     yt.job = null;
     yt.error = null;
     const saved = captureEditableFocus();
@@ -3218,61 +3058,6 @@ function closeYoutubeImportPanel() {
   }
 }
 
-function syncYtWindowUi() {
-  const yt = state.ytImport;
-  const probe = yt.probe;
-  if (!probe) return;
-
-  const win = evaluateYtWindow(yt.startText, yt.endText, probe.duration_sec);
-  if (win.startSec !== null && win.endSec !== null && win.endSec > win.startSec) {
-    yt.clipId = computeYtClipId(probe.video_id, win.startSec, win.endSec);
-  }
-
-  const pill = document.querySelector('[data-testid="yt-window-duration"]');
-  if (pill) {
-    const desc = describeYtWindowPill(win);
-    pill.className = `pill ${desc.tone}`;
-    pill.textContent = desc.text;
-  }
-
-  const submitBtn = document.querySelector('[data-testid="yt-import-submit-btn"]');
-  if (submitBtn) {
-    submitBtn.disabled = !win.valid || yt.probing || yt.submitting || isYtImportRunning();
-  }
-
-  const chapters = Array.isArray(probe.chapters) ? probe.chapters : [];
-  if (chapters.length > 0) {
-    const activeIdx = findActiveYtChapterIndex(chapters, win.startSec, win.endSec);
-    document.querySelectorAll('[data-testid="yt-chapters-list"] .import-chapter-btn').forEach((btn) => {
-      const active = Number(btn.dataset.chapterIndex) === activeIdx;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-pressed', String(active));
-    });
-  }
-}
-
-function selectYoutubeChapter(chapter) {
-  const yt = state.ytImport;
-  if (!yt.probe || yt.submitting || isYtImportRunning()) return;
-  const startSec = Math.max(0, Math.round(Number(chapter?.start_sec) || 0));
-  const rawEnd = Math.round(Number(chapter?.end_sec) || 0);
-  const fallbackEnd = Math.min(
-    Math.round(Number(yt.probe.duration_sec) || startSec + YT_DEFAULT_CHAPTER_CAP_SEC),
-    startSec + YT_DEFAULT_CHAPTER_CAP_SEC
-  );
-  const clampedEnd = rawEnd > startSec ? Math.min(rawEnd, startSec + YT_DEFAULT_CHAPTER_CAP_SEC) : fallbackEnd;
-
-  yt.startText = formatSecTimecode(startSec);
-  yt.endText = formatSecTimecode(clampedEnd);
-  yt.title = buildYtChapterTitle(yt.probe, chapter);
-  yt.clipId = computeYtClipId(yt.probe.video_id, startSec, clampedEnd);
-  yt.error = null;
-
-  if (state.stage === 1) {
-    renderStageContent();
-  }
-}
-
 async function handleYoutubeProbe() {
   const yt = state.ytImport;
   if (yt.probing || yt.submitting || isYtImportRunning()) return;
@@ -3303,36 +3088,23 @@ async function handleYoutubeProbe() {
     const data = await api.probeYoutubeImport(check.url);
     if (seq !== yt.probeSeq) return;
 
-    const durationSec = Math.max(0, Math.round(Number(data.duration_sec) || 0));
-    const startSec = Math.max(0, Math.round(Number(data.default_start_sec) || 0));
-    const rawDefaultEnd = Math.round(Number(data.default_end_sec) || 0);
-    const endSec =
-      rawDefaultEnd > startSec
-        ? rawDefaultEnd
-        : Math.min(durationSec || startSec + YT_DEFAULT_CHAPTER_CAP_SEC, startSec + YT_DEFAULT_CHAPTER_CAP_SEC);
-
     yt.probe = data;
     yt.probedUrl = check.url;
     yt.probing = false;
     yt.error = null;
-    yt.startText = formatSecTimecode(startSec);
-    yt.endText = formatSecTimecode(endSec);
+    yt.keepVideo = false;
     yt.title = String(data.title || '').trim().slice(0, 120);
-    yt.clipId =
-      typeof data.suggested_clip_id === 'string' && data.suggested_clip_id.trim()
-        ? data.suggested_clip_id.trim()
-        : computeYtClipId(data.video_id, startSec, endSec);
-
     if (state.stage === 1) {
       renderStageContent();
     }
   } catch (err) {
     if (seq !== yt.probeSeq) return;
     yt.probing = false;
-    yt.error = {
-      key: 'stage1.ytErrProbeFailed',
-      params: { error: extractErrorDetail(err) },
-    };
+    yt.probe = null;
+    const detail = extractErrorDetail(err);
+    yt.error = detail === 'video in Trash'
+      ? { key: 'stage1.ytInTrash' }
+      : { key: 'stage1.ytErrProbeFailed', params: { error: detail } };
     if (state.stage === 1) {
       renderStageContent();
     }
@@ -3372,7 +3144,8 @@ async function finalizeYoutubeImportDone(job) {
   yt.job = null;
   yt.open = false;
 
-  const targetClipId = job?.clip?.id || job?.clip_id || yt.clipId;
+  yt.probe = null;
+  const targetClipId = job?.clip?.id || job?.clip_id;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
   let refreshFailed = false;
   try {
@@ -3405,7 +3178,8 @@ async function finalizeYoutubeImportDone(job) {
     restoreEditableFocus(saved);
   }
   const message = openFailed ? 'status.ytOpenFailed'
-    : refreshFailed ? 'status.ytRefreshFailed' : 'status.ytImportDone';
+    : refreshFailed ? 'status.ytRefreshFailed'
+    : job.stage === 'saved' ? 'status.ytSaved' : 'status.ytImportDone';
   setStatus(t(message, { title: targetTitle }), openFailed || refreshFailed ? 'info' : 'ok', 6000);
 }
 
@@ -3417,7 +3191,12 @@ function finalizeYoutubeImportError(job, fallbackErr = null) {
   yt.open = true;
 
   const detail = String(job?.error || fallbackErr || '').trim();
-  yt.error = { key: 'stage1.ytErrImportFailed', params: { error: detail } };
+  if (detail === 'video in Trash') {
+    yt.probe = null;
+    yt.error = { key: 'stage1.ytInTrash' };
+  } else {
+    yt.error = { key: 'stage1.ytErrImportFailed', params: { error: detail } };
+  }
 
   if (state.stage === 1) {
     const saved = captureEditableFocus();
@@ -3481,18 +3260,7 @@ async function handleYoutubeImportSubmit(url) {
   const check = syncYoutubeUrl(url);
   if (!check.ok || check.url !== yt.probedUrl) return;
 
-  const win = evaluateYtWindow(yt.startText, yt.endText, yt.probe.duration_sec);
-  if (!win.valid) {
-    yt.error = { key: 'stage1.ytErrWindowInvalid' };
-    if (state.stage === 1) {
-      renderStageContent();
-    }
-    return;
-  }
-
-  const clipId = computeYtClipId(yt.probe.video_id, win.startSec, win.endSec);
-  const clipTitle = (yt.title.trim() || String(yt.probe.title || '').trim() || clipId).slice(0, 120);
-  yt.clipId = clipId;
+  const clipTitle = (yt.title.trim() || String(yt.probe.title || '').trim() || yt.probe.video_id).slice(0, 120);
 
   stopYoutubeImportPoll();
   yt.submitting = true;
@@ -3508,10 +3276,9 @@ async function handleYoutubeImportSubmit(url) {
   try {
     const job = await api.startYoutubeImport({
       url: check.url,
-      start_sec: win.startSec,
-      end_sec: win.endSec,
+      video_id: yt.probe.video_id,
+      keep_video: yt.keepVideo,
       title: clipTitle,
-      clip_id: clipId,
       kind: yt.kind || 'podcast',
     });
 

@@ -12,7 +12,7 @@ Mora 是一款在本机运行的英语精听工具。选一小段英文访谈，
 
 1. 登录 GitHub，打开 [Windows 构建记录](https://github.com/yucben/mora/actions/workflows/windows.yml)。选项目分支上构建成功的记录，在 **Artifacts** 下下载 **Mora-windows-x64**，解压 ZIP。
 2. 预览版安装包尚未签名。核对构建来源和随附的 SHA-256 校验值后，双击 `Mora_*_x64-setup.exe`。安装包已包含 Python、FFmpeg 和转写程序。如果电脑缺少 WebView2，安装程序会联网补齐。
-3. 从开始菜单打开 **Mora**，直接开始选片。使用 Mora 无需登录。第一次导入会从 Hugging Face 下载约 141 MiB 的英文语音模型。如果下载中断，恢复网络后点 **重试导入**，选好的时间范围会保留。
+3. 从开始菜单打开 **Mora**，直接开始选片。使用 Mora 无需登录。第一次导入会从 Hugging Face 下载约 141 MiB 的英文语音模型。如果下载中断，恢复网络后点 **重试导入**，本次输入会保留。
 4. 已保存的片段可以离线练习。录音时请允许麦克风访问。卸载前请备份 `%LOCALAPPDATA%\com.yucben.mora\clips`，同级的 `models` 目录存放模型缓存。
 
 [Windows 安装包构建与验证](docs/windows.md)
@@ -36,7 +36,7 @@ cargo build --workspace --release --locked
 
 首次打开时，片段列表为空。点击 **+ 导入 YouTube**，粘贴有权使用的视频链接，点击 **解析视频**。
 
-选择一个章节，或手动填写开始和结束时间。每次可以截取 **10 秒到 6 分钟**。第一次可以先选 30 秒，例如从 `01:00` 到 `01:30`，然后点击 **导入为本地片段**。
+点击 **保存到学习库**，Mora 会保存完整音频和转写。勾选 **同时保存视频** 会额外保存一份 MP4。再次解析同一视频的链接（包括带时间戳的链接）时，可以直接打开已保存的内容。视频在回收站里时，先恢复再继续练习。
 
 首次导入需要联网下载 Whisper 的 `base.en` 模型。从源码启动时，uv 还会下载导入依赖。Mora 在本机用 CPU 转写音频，按语句切分。片段保存后就可以离线练习。
 
@@ -86,7 +86,8 @@ Windows 桌面版把片段存放在 `%LOCALAPPDATA%\com.yucben.mora\clips`，源
 | 文件 | 内容 |
 | --- | --- |
 | `audio.wav` | 片段音频 |
-| `segments.json` | 片段信息、每句的原文和起止时间 |
+| `video.mp4` | 可选的视频副本 |
+| `segments.json` | 来源信息、章节、原文、句段和单词的起止时间 |
 | `blindspots.md` | 该片段的历史盲点和手动记录 |
 
 学习笔记单独存放在 `clips/.study-notes/`。每条笔记都有一份原声音频，备份时请包含这个隐藏目录。

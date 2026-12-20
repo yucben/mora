@@ -785,12 +785,6 @@ button.pill:hover:not(:disabled) {
   min-width: 0;
 }
 
-.import-chapters-hint {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .import-chapters-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -809,7 +803,7 @@ button.pill:hover:not(:disabled) {
   }
 }
 
-.import-chapter-btn {
+.import-chapter {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -822,19 +816,6 @@ button.pill:hover:not(:disabled) {
   color: var(--secondary);
   font-size: .9375rem;
   text-align: left;
-  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
-}
-
-.import-chapter-btn:hover {
-  background: var(--paper);
-  border-color: var(--line);
-  color: var(--ink);
-}
-
-.import-chapter-btn.is-active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--ink);
 }
 
 .import-chapter-time {
@@ -865,37 +846,17 @@ button.pill:hover:not(:disabled) {
   min-width: 0;
 }
 
-.import-window-grid {
-  display: grid;
-  grid-template-columns: 112px 112px minmax(0, 1fr) 144px;
+.import-keep-video {
+  display: flex;
   gap: 8px;
-  align-items: end;
-}
-
-@media (max-width: 720px) {
-  .import-window-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.import-duration-slot {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.import-duration-pill-wrap {
-  display: flex;
   align-items: center;
-  min-height: 2.375rem;
-  min-width: 0;
+  align-self: center;
+  color: var(--secondary);
+  font-size: .9375rem;
 }
 
-.import-duration-pill-wrap .pill {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.import-keep-video input {
+  accent-color: var(--accent);
 }
 
 .import-title-row {
@@ -1943,7 +1904,7 @@ button.pill:hover:not(:disabled) {
 @media (max-width: 48rem) {
   .topbar { grid-template-columns: auto 1fr; gap: .5rem; padding: .5rem var(--gutter); }
   .stage-rail { grid-row: 2; grid-column: 1 / -1; justify-self: center; }
-  .stage1-detail, .import-window-grid { grid-template-columns: minmax(0, 1fr); }
+  .stage1-detail { grid-template-columns: minmax(0, 1fr); }
   .clip-row { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
   .clip-row-stats, .import-panel-head-left, .recite-toolbar { flex-wrap: wrap; }
   .waveform-inner { grid-template-columns: auto minmax(0, 1fr) auto; gap: .75rem; padding: .625rem .875rem; }

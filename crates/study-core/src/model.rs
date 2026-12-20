@@ -196,7 +196,38 @@ pub fn compute_loop_window(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterInfo {
+    pub title: String,
+    pub start_sec: u32,
+    pub end_sec: u32,
+}
+
+/// Present only for a complete source. A slice has no claim on the full video.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubeSource {
+    pub video_id: String,
+    pub url: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_sec: u32,
+    pub thumbnail: Option<String>,
+    pub thumbnail_data: Option<String>,
+    #[serde(default)]
+    pub chapters: Vec<ChapterInfo>,
+    pub has_video: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedWord {
+    pub text: String,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube: Option<YoutubeSource>,
     pub id: ClipId,
     pub title: String,
     pub source: String,
@@ -208,6 +239,8 @@ pub struct ClipMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youtube: Option<YoutubeSource>,
     pub id: ClipId,
     pub title: String,
     pub source: String,
@@ -215,12 +248,15 @@ pub struct ClipDetail {
     pub duration_ms: u32,
     #[serde(default)]
     pub proper_nouns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<TimedWord>,
     pub segments: Vec<Segment>,
 }
 
 impl ClipDetail {
     pub fn to_meta(&self, blindspot_count: usize) -> ClipMeta {
         ClipMeta {
+            youtube: self.youtube.clone(),
             id: self.id.clone(),
             title: self.title.clone(),
             source: self.source.clone(),

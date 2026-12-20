@@ -12,7 +12,7 @@ Use the bilingual interface in the Windows desktop app or in a browser with the 
 
 1. Sign in to GitHub to download a test build. Open [Windows desktop builds](https://github.com/yucben/mora/actions/workflows/windows.yml), choose a successful run from the project branch and download **Mora-windows-x64** under **Artifacts**. Extract the ZIP.
 2. Double-click the unsigned `Mora_*_x64-setup.exe` installer. Check the build source and the included SHA-256 before running it. Setup installs WebView2 if needed. The installer includes Python, FFmpeg and the transcription runtime.
-3. Open **Mora** from Start. No Mora account is required. Choose **+ Import YouTube**, paste a link you have permission to use and try a 30-second clip. The first import downloads the English speech model from Hugging Face (about 141 MiB). If it fails, reconnect and select **Retry Import**.
+3. Open **Mora** from Start. No Mora account is required. Choose **+ Import YouTube**, paste a link you have permission to use and select **Probe**. The first import downloads the English speech model from Hugging Face (about 141 MiB). If it fails, reconnect and select **Retry Import**.
 4. Open saved clips offline. Grant microphone access when you want to record. Back up `%LOCALAPPDATA%\com.yucben.mora\clips` before uninstalling. The separate `models` folder holds the model cache.
 
 [Build and test the Windows installer](docs/windows.md)
@@ -28,7 +28,7 @@ cargo build --workspace --release --locked
 
 1. Open [Mora](http://127.0.0.1:4173) in your browser. The library starts empty.
 2. Choose **+ 导入 YouTube** or **+ Import YouTube** and paste a link to a video you have permission to use.
-3. Select a chapter or set a window of 10 seconds to 6 minutes. Start the import. The first run downloads worker dependencies and the `base.en` model.
+3. Select **Probe**, then **Save to Library**. Mora saves the full audio and transcript. Check **Also save video** to keep a local MP4. A timestamped link to the same video opens the saved material. Restore videos from **Trash** to use them again. The first run downloads worker dependencies and the `base.en` model.
 4. Select the clip and press `Ctrl+2` to start dictation. Press `Tab` to replay a segment and `Enter` to check your answer. Use `Ctrl+3` for explanations and `Ctrl+4` for recitation. Allow microphone access when you record.
 
 Mora resumes the last clip, segment and stage with hints hidden and the microphone off. Your position and unfinished dictation drafts live in local storage for the current browser or desktop profile and library directory. Clearing site data, changing the site address or moving the library can prevent recovery.

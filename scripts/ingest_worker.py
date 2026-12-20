@@ -4,7 +4,7 @@ Isolated, killable YouTube ingest & local Whisper ASR worker (ADR-0002).
 
 Subcommands:
   probe  --url <youtube_url>
-  import --url <youtube_url> --start <sec> --end <sec> --clip-id <slug>
+  import --url <youtube_url> --video-id <id> [--keep-video] --clip-id <slug>
          --title <title> --clips-dir <dir> [--kind podcast] [--whisper-model <dir>]
   self-test --wav <file> [--whisper-model <dir>]
 
@@ -15,6 +15,8 @@ Stderr emits flushed `PROGRESS:{...}` lines and error diagnostics.
 from __future__ import annotations
 
 import argparse
+import base64
+from functools import lru_cache
 import errno
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
@@ -51,10 +53,7 @@ EXTINF_RE = re.compile(r"^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)")
 SPLIT_ABBREV_INLINE_RE = re.compile(r"\b([A-Za-z])\s+\.([A-Za-z]\.)")
 
 MIN_CLIP_SEC = 10.0
-MAX_CLIP_SEC = 360.0
-DEFAULT_WINDOW_SEC = 180
-CHAPTER0_MIN_SEC = 30
-CHAPTER0_MAX_SEC = 240
+ASR_BATCH_SEC = 180
 
 ABBREVS = frozenset({
     "u.s.", "u.s.a.", "d.c.", "mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.",
@@ -384,9 +383,9 @@ def validate_import_window(start_sec: float, end_sec: float) -> tuple[float, flo
     if end_sec <= start_sec:
         raise ValidationError(f"end ({end_sec}) must be greater than start ({start_sec})")
     dur = end_sec - start_sec
-    if dur < MIN_CLIP_SEC or dur > MAX_CLIP_SEC:
+    if dur < MIN_CLIP_SEC:
         raise ValidationError(
-            f"selected window duration ({dur:.1f}s) must be between {MIN_CLIP_SEC:.0f}s and {MAX_CLIP_SEC:.0f}s"
+            f"selected window duration ({dur:.1f}s) must be at least {MIN_CLIP_SEC:.0f}s"
         )
     return float(start_sec), float(end_sec)
 
@@ -396,8 +395,8 @@ def build_probe_result(info: dict[str, Any]) -> dict[str, Any]:
         raise ValidationError("Live streams are not supported")
 
     video_id = str(info.get("id") or "").strip()
-    if not video_id:
-        raise MediaError("yt-dlp metadata missing video id")
+    if not YOUTUBE_ID_RE.fullmatch(video_id):
+        raise MediaError("yt-dlp metadata missing valid video id")
 
     raw_dur = info.get("duration")
     try:
@@ -433,21 +432,14 @@ def build_probe_result(info: dict[str, Any]) -> dict[str, Any]:
 
     chapters.sort(key=lambda c: (c.start_sec, c.end_sec))
 
-    if chapters and CHAPTER0_MIN_SEC <= (chapters[0].end_sec - chapters[0].start_sec) <= CHAPTER0_MAX_SEC:
-        default_start_sec = chapters[0].start_sec
-        default_end_sec = chapters[0].end_sec
-    else:
-        default_start_sec = 0
-        default_end_sec = min(duration_sec, DEFAULT_WINDOW_SEC)
-
-    suggested_clip_id = make_suggested_clip_id(video_id, default_start_sec, default_end_sec)
+    suggested_clip_id = validate_clip_id("yt-full-" + video_id.encode("ascii").hex())
     return {
         "video_id": video_id,
         "title": title,
         "channel": channel,
         "duration_sec": duration_sec,
-        "default_start_sec": default_start_sec,
-        "default_end_sec": default_end_sec,
+        "default_start_sec": 0,
+        "default_end_sec": duration_sec,
         "suggested_clip_id": suggested_clip_id,
         "chapters": [asdict(c) for c in chapters],
     }
@@ -802,17 +794,20 @@ def _run_ffmpeg_to_wav(
     src_path: Path,
     wav_path: Path,
     trim_offset: float,
-    trim_dur: float,
+    trim_dur: float | None,
     seek_before_input: bool = False,
 ) -> None:
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if trim_dur is None:
+        cmd.append("-xerror")
     if seek_before_input and trim_offset > 0.0:
         cmd.extend(["-ss", f"{trim_offset:.3f}"])
     cmd.extend(["-i", str(src_path)])
     if not seek_before_input and trim_offset > 0.0:
         cmd.extend(["-ss", f"{trim_offset:.3f}"])
+    if trim_dur is not None:
+        cmd.extend(["-t", f"{trim_dur:.3f}"])
     cmd.extend([
-        "-t", f"{trim_dur:.3f}",
         "-vn",
         "-ac", "1",
         "-ar", "16000",
@@ -918,27 +913,34 @@ def _download_hls_to_wav(
     )
 
 
-def _download_direct_to_wav(
-    url: str,
-    chosen: dict[str, Any],
-    start_sec: float,
-    end_sec: float,
-    tmp_dir: Path,
-    wav_path: Path,
-) -> None:
+def _download_source(url: str, fmt_id: str, tmp_dir: Path, keep_video: bool = False) -> Path:
     import yt_dlp  # type: ignore[import-not-found]
 
-    fmt_id = str(chosen.get("format_id") or "bestaudio")
+    last_update = time.monotonic()
+
+    def progress(data: dict[str, Any]) -> None:
+        nonlocal last_update
+        if time.monotonic() - last_update > 10:
+            last_update = time.monotonic()
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            ratio = min(1, (data.get("downloaded_bytes") or 0) / total) if total else 0
+            emit_progress("downloading", 15 + int(19 * ratio))
+
     out_tmpl = str(tmp_dir / "source.%(ext)s")
     opts = build_ytdl_base_options()
     opts.update({
         "noprogress": True,
+        "skip_unavailable_fragments": False,
+        "progress_hooks": [progress],
         "format": fmt_id,
         "outtmpl": out_tmpl,
     })
+    if keep_video:
+        opts.update(merge_output_format="mp4", ffmpeg_location=resolve_ffmpeg_exe())
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
+            if ydl.download([url]):
+                raise MediaError("Media download failed")
     except Exception as exc:
         raise MediaError(f"Media download failed: {_media_error_detail(exc)}") from None
 
@@ -949,11 +951,26 @@ def _download_direct_to_wav(
     if not downloaded:
         raise MediaError("yt-dlp finished without writing an audio file")
 
+    if len(downloaded) != 1 or (keep_video and downloaded[0].suffix != ".mp4"):
+        raise MediaError("Media download did not produce a single complete file")
+    return downloaded[0]
+
+
+def _download_direct_to_wav(
+    url: str,
+    chosen: dict[str, Any],
+    start_sec: float,
+    end_sec: float,
+    tmp_dir: Path,
+    wav_path: Path,
+) -> None:
+    fmt_id = str(chosen.get("format_id") or "bestaudio")
+    media = _download_source(url, fmt_id, tmp_dir)
     emit_progress("downloading", 35)
     ffmpeg = resolve_ffmpeg_exe()
     _run_ffmpeg_to_wav(
         ffmpeg,
-        downloaded[0],
+        media,
         wav_path,
         trim_offset=start_sec,
         trim_dur=(end_sec - start_sec),
@@ -1259,17 +1276,21 @@ def normalize_word_tokens(words: Sequence[WordTok]) -> list[WordTok]:
     return merged
 
 
-def transcribe_wav_local(audio: Any, model_path: str) -> list[WordTok]:
+@lru_cache(maxsize=1)
+def _whisper_model(model_path: str) -> Any:
     from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
     cpu_threads = min(8, os.cpu_count() or 4)
-    model = WhisperModel(
+    return WhisperModel(
         model_path,
         device="cpu",
         compute_type="int8",
         cpu_threads=cpu_threads,
     )
-    segs_iter, _info = model.transcribe(
+
+
+def transcribe_wav_local(audio: Any, model_path: str) -> list[WordTok]:
+    segs_iter, _info = _whisper_model(model_path).transcribe(
         audio,
         language="en",
         beam_size=5,
@@ -1290,6 +1311,38 @@ def transcribe_wav_local(audio: Any, model_path: str) -> list[WordTok]:
                     )
                 )
     return normalize_word_tokens(raw_words)
+
+
+def transcribe_recording(wav_path: Path, model_path: str) -> tuple[list[WordTok], Any]:
+    """Bound the PCM and Whisper working set. Keep absolute timings and 10 ms RMS."""
+    import numpy as np
+
+    words = []
+    levels = []
+    with wave.open(str(wav_path), "rb") as wav:
+        sr, total = wav.getframerate(), wav.getnframes()
+        batch = ASR_BATCH_SEC * sr
+        for start in range(0, total, batch):
+            end = min(start + batch, total)
+            # Include context on both sides. Only this batch owns words whose
+            # midpoint falls in [start, end), even across a sentence boundary.
+            left, right = max(0, start - 2 * sr), min(total, end + 2 * sr)
+            wav.setpos(left)
+            frames = wav.readframes(right - left)
+            if len(frames) != 2 * (right - left):
+                raise MediaError("Incomplete WAV audio")
+            audio = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+            levels.append(_compute_frame_rms(audio[start - left:end - left], sr, 10)[0])
+            if start:
+                emit_progress("transcribing", 50 + int(32 * start / total))
+            for word in transcribe_wav_local(audio, model_path):
+                midpoint = left + (word.start + word.end) * sr / 2
+                if start <= midpoint < end:
+                    words.append(WordTok(
+                        word.text, word.start + left / sr,
+                        min(word.end + left / sr, total / sr), word.prob,
+                    ))
+    return words, np.concatenate(levels)
 
 
 def _clean_tok(tok: str) -> str:
@@ -1367,6 +1420,7 @@ def segment_words_strategy_d(
     words: Sequence[WordTok],
     sr: int = 16000,
     duration_ms: int | None = None,
+    rms: Any = None,
 ) -> list[ClipSegment]:
     """
     Production Strategy D hybrid word-timestamp + clause/pause regrouping +
@@ -1480,7 +1534,9 @@ def segment_words_strategy_d(
         orig_bounds.append((s_ms, e_ms))
         prev_end_ms = e_ms
 
-    rms, dt = _compute_frame_rms(audio, sr=sr, frame_ms=10)
+    dt = 0.01
+    if rms is None:
+        rms, dt = _compute_frame_rms(audio, sr=sr, frame_ms=10)
 
     def snap_valley(t_sec: float, window_s: float = 0.05) -> int:
         if len(rms) == 0:
@@ -1613,6 +1669,10 @@ def write_clip_atomic(
     proper_nouns: Sequence[str],
     segments: Sequence[ClipSegment],
     wav_src_path: Path,
+    words: Sequence[WordTok] = (),
+    youtube: dict[str, Any] | None = None,
+    video_path: Path | None = None,
+    origin: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     validate_clip_id(clip_id)
     clean_title = title.strip()
@@ -1640,8 +1700,21 @@ def write_clip_atomic(
         "segments": [asdict(s) for s in segments],
     }
 
+    if origin:
+        clip_detail["origin"] = origin
+        clip_detail["transcript_complete"] = True
+    if youtube:
+        clip_detail["youtube"] = youtube
+    if words:
+        clip_detail["words"] = [
+            {"text": w.text, "start_ms": round(w.start * 1000), "end_ms": round(w.end * 1000)}
+            for w in words
+        ]
+
     try:
         shutil.copyfile(wav_src_path, stage_dir / "audio.wav")
+        if video_path:
+            shutil.move(video_path, stage_dir / "video.mp4")
         (stage_dir / "segments.json").write_text(
             json.dumps(clip_detail, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -1667,6 +1740,7 @@ def write_clip_atomic(
         "duration_ms": int(duration_ms),
         "segment_count": len(segments),
         "blindspot_count": 0,
+        **({"youtube": youtube} if youtube else {}),
     }
 
 
@@ -1693,10 +1767,30 @@ def cmd_probe(args: argparse.Namespace) -> dict[str, Any]:
     return build_probe_result(info)
 
 
+def _cached_thumbnail(video_id: str) -> str | None:
+    # Use a small, fixed YouTube preview. Missing artwork never blocks study.
+    limit = 128 * 1024
+    try:
+        with urllib.request.urlopen(
+            f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg", timeout=5
+        ) as response:
+            data = response.read(limit + 1)
+        if len(data) <= limit and data.startswith(bytes.fromhex("ffd8ff")):
+            return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+    except (OSError, http.client.HTTPException):
+        pass
+    return None
+
+
 def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
     url = validate_youtube_url(args.url)
     clip_id = validate_clip_id(args.clip_id)
-    start_sec, end_sec = validate_import_window(args.start, args.end)
+    if args.video_id is None:
+        if args.start is None or args.end is None or args.keep_video:
+            raise ValidationError("Expected --video-id or a start/end window")
+        start_sec, end_sec = validate_import_window(args.start, args.end)
+    elif args.start is not None or args.end is not None:
+        raise ValidationError("Whole videos cannot specify a clip window")
     title = args.title.strip()
     if not title:
         raise ValidationError("--title must not be empty")
@@ -1712,8 +1806,22 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
         raise ValidationError("Live streams are not supported")
     channel = str(info.get("channel") or info.get("uploader") or "YouTube").strip() or "YouTube"
 
+    youtube = None
     vid_dur_raw = info.get("duration")
-    if vid_dur_raw is not None:
+    if args.video_id is not None:
+        probe = build_probe_result(info)
+        if probe["video_id"] != args.video_id:
+            raise ValidationError("YouTube video changed after lookup")
+        url = f"https://www.youtube.com/watch?v={args.video_id}"
+        thumbnail = str(info.get("thumbnail") or "")
+        youtube = {
+            **{k: probe[k] for k in ("video_id", "title", "channel", "duration_sec", "chapters")},
+            "url": url,
+            "thumbnail": thumbnail if thumbnail.startswith("https://") else None,
+            "thumbnail_data": _cached_thumbnail(args.video_id),
+            "has_video": args.keep_video,
+        }
+    elif vid_dur_raw is not None:
         vid_dur = float(vid_dur_raw)
         if start_sec >= vid_dur:
             raise ValidationError(f"start ({start_sec}s) exceeds video duration ({vid_dur:.1f}s)")
@@ -1736,12 +1844,29 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
     ) as tmp_str:
         tmp_dir = Path(tmp_str)
         wav_path = tmp_dir / "audio.wav"
-        if "m3u8" in protocol:
+        video_path = None
+        if youtube:
+            fmt = str(chosen.get("format_id") or "bestaudio")
+            if args.keep_video:
+                if chosen.get("vcodec") == "none":
+                    fmt = f"bestvideo[ext=mp4]+{fmt}/best[ext=mp4]"
+                elif chosen.get("ext") != "mp4":
+                    fmt = "best[ext=mp4]"
+            media = _download_source(url, fmt, tmp_dir, args.keep_video)
+            emit_progress("downloading", 35)
+            _run_ffmpeg_to_wav(resolve_ffmpeg_exe(), media, wav_path, 0, None)
+            if args.keep_video:
+                video_path = media
+            else:
+                media.unlink()
+        elif "m3u8" in protocol:
             _download_hls_to_wav(chosen, start_sec, end_sec, tmp_dir, wav_path)
         else:
             _download_direct_to_wav(url, chosen, start_sec, end_sec, tmp_dir, wav_path)
 
-        audio, sr, duration_ms = load_wav_16k(wav_path)
+        duration_ms = verify_wav_16k_mono(wav_path)
+        if youtube and duration_ms + 1000 < float(vid_dur_raw) * 1000:
+            raise MediaError("Downloaded audio is shorter than the source")
 
         model_path: str | None = None
         if packaged_model_requested(args.whisper_model):
@@ -1752,18 +1877,18 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
         emit_progress("transcribing", 50)
         if model_path is None:
             model_path = resolve_whisper_model(args.whisper_model)
-        words = transcribe_wav_local(audio, model_path)
+        words, rms = transcribe_recording(wav_path, model_path)
         if not words:
-            raise MediaError("No speech detected in the selected audio window")
+            raise MediaError("No speech detected in the audio")
 
         emit_progress("segmenting", 82)
-        segments = segment_words_strategy_d(audio, words, sr=sr, duration_ms=duration_ms)
+        segments = segment_words_strategy_d(None, words, duration_ms=duration_ms, rms=rms)
         if not segments:
             raise MediaError("Segmentation produced zero segments")
         proper_nouns = extract_proper_nouns(segments, title=title, channel=channel)
 
         emit_progress("writing", 95)
-        source = format_source(channel, start_sec, end_sec)
+        source = f"YouTube · {channel}" if youtube else format_source(channel, start_sec, end_sec)
         meta = write_clip_atomic(
             clips_dir=clips_dir,
             clip_id=clip_id,
@@ -1774,6 +1899,13 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
             proper_nouns=proper_nouns,
             segments=segments,
             wav_src_path=wav_path,
+            words=words,
+            youtube=youtube,
+            video_path=video_path,
+            origin={
+                "source_id": f"youtube:{info['id']}",
+                "offset_ms": 0 if youtube else round(start_sec * 1000),
+            } if info.get("id") else None,
         )
     return meta
 
@@ -1847,10 +1979,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe = sub.add_parser("probe", help="Probe YouTube video metadata and chapters")
     p_probe.add_argument("--url", required=True, help="HTTPS YouTube video URL")
 
-    p_import = sub.add_parser("import", help="Download slice, transcribe, segment, and write clip")
+    p_import = sub.add_parser("import", help="Download, transcribe, segment, and save a video")
     p_import.add_argument("--url", required=True, help="HTTPS YouTube video URL")
-    p_import.add_argument("--start", required=True, type=float, help="Start offset in seconds")
-    p_import.add_argument("--end", required=True, type=float, help="End offset in seconds")
+    p_import.add_argument("--video-id", help="Original ID from probe for a whole video")
+    p_import.add_argument("--keep-video", action="store_true")
+    p_import.add_argument("--start", type=float, help="Start offset in seconds")
+    p_import.add_argument("--end", type=float, help="End offset in seconds")
     p_import.add_argument("--clip-id", required=True, help="Validated ClipId slug")
     p_import.add_argument("--title", required=True, help="Display title for the clip")
     p_import.add_argument("--clips-dir", required=True, help="Target clips root directory")

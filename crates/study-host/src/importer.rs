@@ -15,15 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use study_core::model::{ClipId, ClipMeta};
+pub use study_core::model::ChapterInfo;
+use study_core::model::{ClipId, ClipMeta, CoreError};
 use study_core::store::ClipStore;
 
 pub const DEFAULT_WORKER_SCRIPT: &str = "./scripts/ingest_worker.py";
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 45;
-pub const DEFAULT_IMPORT_TIMEOUT_SECS: u64 = 600;
+/// Maximum time without a progress report, independent of source length.
+pub const DEFAULT_IMPORT_TIMEOUT_SECS: u64 = 1800;
 
 const MIN_WINDOW_SECS: f64 = 10.0;
-const MAX_WINDOW_SECS: f64 = 360.0;
 const MAX_URL_BYTES: usize = 512;
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_ERROR_CHARS: usize = 300;
@@ -125,13 +126,6 @@ impl ImportConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChapterInfo {
-    pub title: String,
-    pub start_sec: u32,
-    pub end_sec: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub video_id: String,
     pub title: String,
@@ -141,14 +135,19 @@ pub struct ProbeResult {
     pub default_end_sec: u32,
     pub suggested_clip_id: String,
     #[serde(default)]
+    pub saved: bool,
+    #[serde(default)]
     pub chapters: Vec<ChapterInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImportClipRequest {
     pub url: String,
-    pub start_sec: f64,
-    pub end_sec: f64,
+    pub start_sec: Option<f64>,
+    pub end_sec: Option<f64>,
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub keep_video: bool,
     pub title: String,
     #[serde(default)]
     pub clip_id: Option<String>,
@@ -199,10 +198,15 @@ impl fmt::Display for ImportError {
 impl std::error::Error for ImportError {}
 
 #[derive(Debug, Clone)]
+enum ImportScope {
+    Whole { video_id: String, keep_video: bool },
+    Window { start: f64, end: f64 },
+}
+
+#[derive(Debug, Clone)]
 struct ValidatedImportRequest {
     url: String,
-    start_sec: f64,
-    end_sec: f64,
+    scope: ImportScope,
     title: String,
     clip_id: ClipId,
     kind: String,
@@ -238,8 +242,30 @@ impl ImportManager {
         jobs.get(job_id).cloned()
     }
 
+    fn saved_video(&self, id: &str) -> Result<Option<ClipMeta>, ImportError> {
+        self.store.youtube_source(id).map_err(|error| match error {
+            CoreError::AlreadyExists(_) => ImportError::Conflict("video in Trash".into()),
+            _ => ImportError::Conflict("Cannot read the saved video".into()),
+        })
+    }
+
     pub fn probe_url(&self, raw_url: &str) -> Result<ProbeResult, ImportError> {
         let url = validate_youtube_url(raw_url).map_err(ImportError::BadRequest)?;
+        if let Some(meta) = self.saved_video(&extract_video_slug(&url))? {
+            if let Some(source) = meta.youtube {
+                return Ok(ProbeResult {
+                    video_id: source.video_id,
+                    title: meta.title,
+                    channel: source.channel,
+                    duration_sec: source.duration_sec,
+                    chapters: source.chapters,
+                    default_start_sec: 0,
+                    default_end_sec: source.duration_sec,
+                    suggested_clip_id: meta.id.to_string(),
+                    saved: true,
+                });
+            }
+        }
         // A changed link can invalidate a pending UI request before yt-dlp exits.
         let _slot = self.probe_slot.try_lock().map_err(|_| {
             ImportError::Busy("A video lookup is in progress. Try again shortly.".into())
@@ -306,6 +332,22 @@ impl ImportManager {
 
     pub fn start_import(&self, req: ImportClipRequest) -> Result<ImportJobSnapshot, ImportError> {
         let validated = validate_import_request(req)?;
+        if let ImportScope::Whole { video_id, keep_video } = &validated.scope {
+            if let Some(clip) = self.saved_video(video_id)? {
+                if *keep_video && !clip.youtube.as_ref().is_some_and(|y| y.has_video) {
+                    return Err(ImportError::Conflict("Already saved as audio and transcript".into()));
+                }
+                return Ok(ImportJobSnapshot {
+                    job_id: String::new(),
+                    clip_id: clip.id.to_string(),
+                    status: ImportJobStatus::Done,
+                    stage: "saved".into(),
+                    progress_pct: 100,
+                    clip: Some(clip),
+                    error: None,
+                });
+            }
+        }
 
         let initial = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,18 +442,19 @@ fn run_import_job(
     };
 
     let stdout_handle = spawn_bounded_reader(worker.child.stdout.take(), MAX_PIPE_BYTES);
+    let activity = Arc::new(Mutex::new(Instant::now()));
     let stderr_handle = spawn_progress_stderr_reader(
+        Arc::clone(&activity),
         worker.child.stderr.take(),
         Arc::clone(&jobs),
         job_id.clone(),
     );
 
-    let deadline = Instant::now() + config.import_timeout;
     let exit_status = loop {
         match worker.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= config.import_timeout {
                     worker.close_tree();
                     let _ = worker.wait();
                     let _ = stdout_handle.join();
@@ -487,7 +530,22 @@ fn run_import_job(
         return;
     }
 
-    if let Err(e) = store.load_clip(&req.clip_id) {
+    let integrity = store.load_clip(&req.clip_id).and_then(|detail| {
+        if let ImportScope::Whole { video_id, keep_video } = &req.scope {
+            let valid = detail.id == req.clip_id
+                && detail.youtube == meta.youtube
+                && detail.youtube.as_ref().is_some_and(|y| {
+                    y.video_id == *video_id && y.has_video == *keep_video
+                })
+                && (!keep_video || store.clip_dir(&req.clip_id).join("video.mp4").is_file())
+                && !detail.segments.is_empty();
+            if !valid {
+                return Err(CoreError::Parse("incomplete or mismatched video".into()));
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = integrity {
         mark_job_error(
             &jobs,
             &job_id,
@@ -553,6 +611,7 @@ fn join_reader(handle: thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
 }
 
 fn spawn_progress_stderr_reader<R: Read + Send + 'static>(
+    activity: Arc<Mutex<Instant>>,
     stream: Option<R>,
     jobs: Arc<Mutex<HashMap<String, ImportJobSnapshot>>>,
     job_id: String,
@@ -573,6 +632,7 @@ fn spawn_progress_stderr_reader<R: Read + Send + 'static>(
             }
             if let Some(payload) = trimmed.strip_prefix("PROGRESS:") {
                 if let Ok(update) = serde_json::from_str::<ProgressUpdate>(payload.trim()) {
+                    *activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                     let stage = sanitize_text(&update.stage, 64);
                     let pct = update.progress_pct.min(100);
                     let mut map = jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -650,61 +710,39 @@ fn build_import_command(
     req: &ValidatedImportRequest,
     clips_dir: &Path,
 ) -> Command {
-    let start_str = format!("{}", req.start_sec);
-    let end_str = format!("{}", req.end_sec);
-
-    if let Some(worker_cmd) = &config.worker_cmd {
-        let mut cmd = desktop_command(config, worker_cmd);
-        cmd.args([
-            "import",
-            "--url",
-            &req.url,
-            "--start",
-            &start_str,
-            "--end",
-            &end_str,
-            "--clip-id",
-            req.clip_id.as_str(),
-            "--title",
-            &req.title,
-            "--clips-dir",
-        ])
-        .arg(clips_dir)
-        .args(["--kind", &req.kind]);
-        cmd
+    let mut cmd = if let Some(worker_cmd) = &config.worker_cmd {
+        desktop_command(config, worker_cmd)
     } else {
         let mut cmd = Command::new(resolve_uv_bin());
         cmd.args([
-            "run",
-            "--with",
-            "yt-dlp",
-            "--with",
-            "imageio-ffmpeg",
-            "--with",
-            "faster-whisper",
-            "--with",
-            "numpy",
-            "python3",
+            "run", "--with", "yt-dlp", "--with", "imageio-ffmpeg",
+            "--with", "faster-whisper", "--with", "numpy", "python3",
         ])
-        .arg(&config.worker_script)
-        .args([
-            "import",
-            "--url",
-            &req.url,
-            "--start",
-            &start_str,
-            "--end",
-            &end_str,
-            "--clip-id",
-            req.clip_id.as_str(),
-            "--title",
-            &req.title,
-            "--clips-dir",
-        ])
-        .arg(clips_dir)
-        .args(["--kind", &req.kind]);
+        .arg(&config.worker_script);
         cmd
+    };
+    cmd.args(["import", "--url", &req.url]);
+    match &req.scope {
+        ImportScope::Whole { video_id, keep_video } => {
+            // IDs can start with a dash.
+            cmd.arg(format!("--video-id={video_id}"));
+            if *keep_video {
+                cmd.arg("--keep-video");
+            }
+        }
+        ImportScope::Window { start, end } => {
+            cmd.args(["--start", &start.to_string(), "--end", &end.to_string()]);
+        }
     }
+    cmd.args(["--clip-id", req.clip_id.as_str()]);
+    if req.title.starts_with('-') {
+        cmd.arg(format!("--title={}", req.title));
+    } else {
+        cmd.args(["--title", &req.title]);
+    }
+    cmd.arg("--clips-dir").arg(clips_dir)
+        .args(["--kind", &req.kind]);
+    cmd
 }
 
 pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
@@ -763,23 +801,6 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
 fn validate_import_request(req: ImportClipRequest) -> Result<ValidatedImportRequest, ImportError> {
     let url = validate_youtube_url(&req.url).map_err(ImportError::BadRequest)?;
 
-    if !req.start_sec.is_finite() || req.start_sec < 0.0 {
-        return Err(ImportError::BadRequest(
-            "start_sec must be a finite number >= 0".to_string(),
-        ));
-    }
-    if !req.end_sec.is_finite() || req.end_sec <= req.start_sec {
-        return Err(ImportError::BadRequest(
-            "end_sec must be a finite number > start_sec".to_string(),
-        ));
-    }
-    let duration = req.end_sec - req.start_sec;
-    if !duration.is_finite() || !(MIN_WINDOW_SECS..=MAX_WINDOW_SECS).contains(&duration) {
-        return Err(ImportError::BadRequest(format!(
-            "import window duration must be between {MIN_WINDOW_SECS}s and {MAX_WINDOW_SECS}s"
-        )));
-    }
-
     let title = req.title.trim();
     if title.is_empty() {
         return Err(ImportError::BadRequest("title must not be empty".to_string()));
@@ -806,17 +827,39 @@ fn validate_import_request(req: ImportClipRequest) -> Result<ValidatedImportRequ
         }
     };
 
-    let clip_id = match req.clip_id.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => {
-            ClipId::parse(raw).map_err(|e| ImportError::BadRequest(e.to_string()))?
+    let (scope, clip_id) = match (req.start_sec, req.end_sec) {
+        (None, None) => {
+            let video_id = extract_video_slug(&url);
+            if !(3..=44).contains(&video_id.len())
+                || !video_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || req.video_id.as_ref().is_some_and(|id| id != &video_id)
+            {
+                return Err(ImportError::BadRequest("invalid or mismatched video ID".into()));
+            }
+            // Hex is reversible, URL-safe and distinct even on case-insensitive filesystems.
+            let hex: String = video_id.bytes().map(|b| format!("{b:02x}")).collect();
+            let id = ClipId::parse(&format!("yt-full-{hex}"))
+                .map_err(|e| ImportError::BadRequest(e.to_string()))?;
+            (ImportScope::Whole { video_id, keep_video: req.keep_video }, id)
         }
-        _ => derive_clip_id(&url, req.start_sec, req.end_sec),
+        (Some(start), Some(end)) if !req.keep_video && req.video_id.is_none() => {
+            if !start.is_finite() || start < 0.0 || !end.is_finite() || end - start < MIN_WINDOW_SECS {
+                return Err(ImportError::BadRequest("invalid import window".into()));
+            }
+            let id = match req.clip_id.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => {
+                    ClipId::parse(raw).map_err(|e| ImportError::BadRequest(e.to_string()))?
+                }
+                _ => derive_clip_id(&url, start, end),
+            };
+            (ImportScope::Window { start, end }, id)
+        }
+        _ => return Err(ImportError::BadRequest("expected a whole video or a start/end window".into())),
     };
 
     Ok(ValidatedImportRequest {
         url,
-        start_sec: req.start_sec,
-        end_sec: req.end_sec,
+        scope,
         title: title.to_string(),
         clip_id,
         kind,
@@ -856,14 +899,6 @@ fn extract_video_slug(url: &str) -> String {
         .split_once('?')
         .unwrap_or((path_and_query, ""));
 
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "v" && !v.is_empty() {
-                return v.to_string();
-            }
-        }
-    }
-
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if host.eq_ignore_ascii_case("youtu.be") {
         if let Some(first) = segments.first() {
@@ -873,7 +908,14 @@ fn extract_video_slug(url: &str) -> String {
     if segments.len() >= 2 && matches!(segments[0], "shorts" | "embed" | "live" | "v") {
         return segments[1].to_string();
     }
-    segments.last().copied().unwrap_or_default().to_string()
+    if segments.first() == Some(&"watch") {
+        for pair in query.split('&') {
+            if let Some(("v", v)) = pair.split_once('=') {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn sanitize_slug(raw: &str, max_len: usize) -> String {
@@ -958,8 +1000,10 @@ mod tests {
     fn valid_import_req() -> ImportClipRequest {
         ImportClipRequest {
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
-            start_sec: 30.0,
-            end_sec: 90.0,
+            start_sec: Some(30.0),
+            end_sec: Some(90.0),
+            video_id: None,
+            keep_video: false,
             title: "Sample Podcast Segment".into(),
             clip_id: None,
             kind: None,
@@ -1018,34 +1062,30 @@ mod tests {
         assert_eq!(ok.kind, "podcast");
         assert_eq!(ok.clip_id.as_str(), "yt-dqw4w9wgxcq-0030-0130");
 
-        // Boundary durations 10s and 360s succeed.
+        // Legacy windows still enforce a minimum, without a six-minute cap.
         let mut min_dur = valid_import_req();
-        min_dur.start_sec = 0.0;
-        min_dur.end_sec = 10.0;
+        min_dur.start_sec = Some(0.0);
+        min_dur.end_sec = Some(10.0);
         assert!(validate_import_request(min_dur).is_ok());
 
         let mut max_dur = valid_import_req();
-        max_dur.start_sec = 10.0;
-        max_dur.end_sec = 370.0;
+        max_dur.start_sec = Some(10.0);
+        max_dur.end_sec = Some(370.0);
         assert!(validate_import_request(max_dur).is_ok());
 
         // Duration < 10s rejected.
         let mut too_short = valid_import_req();
-        too_short.start_sec = 10.0;
-        too_short.end_sec = 19.9;
+        too_short.start_sec = Some(10.0);
+        too_short.end_sec = Some(19.9);
         assert!(matches!(
             validate_import_request(too_short),
             Err(ImportError::BadRequest(_))
         ));
 
-        // Duration > 360s rejected.
-        let mut too_long = valid_import_req();
-        too_long.start_sec = 0.0;
-        too_long.end_sec = 360.1;
-        assert!(matches!(
-            validate_import_request(too_long),
-            Err(ImportError::BadRequest(_))
-        ));
+        let mut long = valid_import_req();
+        long.start_sec = Some(0.0);
+        long.end_sec = Some(7200.0);
+        assert!(validate_import_request(long).is_ok());
 
         // start >= end or negative / non-finite rejected.
         for (s, e) in [
@@ -1056,8 +1096,8 @@ mod tests {
             (0.0, f64::INFINITY),
         ] {
             let mut req = valid_import_req();
-            req.start_sec = s;
-            req.end_sec = e;
+            req.start_sec = Some(s);
+            req.end_sec = Some(e);
             assert!(
                 matches!(validate_import_request(req), Err(ImportError::BadRequest(_))),
                 "expected ({s}, {e}) to fail"
@@ -1098,6 +1138,34 @@ mod tests {
             validate_import_request(huge_title),
             Err(ImportError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn whole_imports_preserve_identity_and_ignore_timestamps() {
+        let whole = |url: &str| ImportClipRequest {
+            url: url.into(),
+            title: "-Demo title".into(),
+            start_sec: None,
+            end_sec: None,
+            ..valid_import_req()
+        };
+        let original = validate_import_request(whole("https://youtu.be/-Ab_cd12345?t=60")).unwrap();
+        let second = validate_import_request(whole(
+            "https://www.youtube.com/watch?t=3000&v=-Ab_cd12345#t=1"
+        )).unwrap();
+        assert_eq!(original.clip_id, second.clip_id);
+        for alias in ["-ab_cd12345", "-Ab-cd12345", "_Ab_cd12345"] {
+            let req = whole(&format!("https://youtube.com/shorts/{alias}"));
+            assert_ne!(original.clip_id, validate_import_request(req).unwrap().clip_id);
+        }
+        let mut mismatch = whole("https://youtu.be/-Ab_cd12345");
+        mismatch.video_id = Some("-ab_cd12345".into());
+        assert!(validate_import_request(mismatch).is_err());
+
+        let cmd = build_import_command(&ImportConfig::default(), &original, Path::new("clips"));
+        assert!(cmd.get_args().any(|a| a == "--video-id=-Ab_cd12345"));
+        assert!(cmd.get_args().any(|a| a == "--title=-Demo title"));
+        assert!(!cmd.get_args().any(|a| a == "--keep-video" || a == "--end"));
     }
 
     #[test]
