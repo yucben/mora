@@ -118,7 +118,9 @@ def verify(driver, clips, gateway):
         by_id("coach-section-3").locator("summary").click()
         expect(page.locator("[data-study-example]").first).to_be_visible()
         page.screenshot(path=SHOT_DIR / "coach-lesson.png")
-        page.keyboard.press("Alt+ArrowRight")
+        # Returning to the first segment replaces any lookahead that hasn't started.
+        with page.expect_request("**/segments/87/coach", timeout=5000):
+            page.keyboard.press("Alt+ArrowRight")
         expect(by_id("deep-segment-text")).to_have_text(texts[1])
         page.keyboard.press("Alt+ArrowLeft")
         expect(by_id("deep-segment-text")).to_have_text(texts[0])
