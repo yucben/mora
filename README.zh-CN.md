@@ -40,6 +40,8 @@ cargo build --workspace --release --locked
 
 首次导入需要联网下载 Whisper 的 `base.en` 模型。从源码启动时，uv 还会下载导入依赖。Mora 在本机用 CPU 转写音频，按语句切分。片段保存后就可以离线练习。
 
+第一批句段就绪就能开始练习，剩下的内容会在后台转写。在「练习范围」里选章节，或输入起止时间。想从第 50 分钟开始，填入起点 `50:00`，点「从起点连续学」。如果那里还没有原文，Mora 会在当前批次完成后优先转写那一段。各范围分别保留位置和草稿。
+
 ### 2. 盲听
 
 选中片段，按 `Enter` 开始听写。原文会先隐藏。按 `Tab` 重听当前句，输入听到的内容，再按 `Enter` 批改。
@@ -56,7 +58,13 @@ cargo build --workspace --release --locked
 
 按 `Ctrl+3` 查看原句、前后文和中文讲解。在「弱读与缩读」里找找刚才漏听的词，再对照「语块搭配与语流节奏」按 `Tab` 重听。
 
-选中当前句段里的英文，按 `Ctrl+S` 保存到学习笔记。直接按 `Ctrl+S` 可以保存整句。笔记会带上原句、已有译文、来源、播放位置和这句话的原声。
+点英文单词查看原形、音标和释义。Mora 优先播放内置的美式读音，其他词可用设备上的美式英语语音。选中带有明确时间的词组，就能重听这段原声。
+
+如需 AI 讲解，打开「设置」里的「AI 精解设置」，选择讲解语言，填写兼容网关的地址、模型和密钥，勾选「本次启用 AI 精解」。启用后进入精解，Mora 会把当前句和后两句连同相邻文字发给网关。选中英文可翻译、问语法或继续追问。追问会附上选文、讲解和相关对话。点「生成整片精解」才会处理全片。
+
+盲听和背诵时，点「显示译文」可查看本句译文，10 秒后自动收起。若本机没有译文且已启用 AI，Mora 会向网关请求本句精解。网关可能收费。停用 AI 并保存设置、退出桌面应用或停止本地服务后，Mora 会清除密钥，已保存的讲解仍可离线阅读。
+
+按 `Ctrl+S` 保存选文或整句。在「笔记内容」里勾选想留下的译文、讲解和回答。原句笔记会保存来源、位置和原声。AI 例句只保存文字。
 
 从顶栏打开「学习笔记」，就能重听原声、写下自己的理解，或把复习状态改为「复习中」或「已掌握」。原片段移走后，仍可离线查看和播放。确认删除单条笔记时，对应的原声副本也会删除。
 
@@ -94,13 +102,17 @@ Windows 桌面版把片段存放在 `%LOCALAPPDATA%\com.yucben.mora\clips`，源
 | `segments.json` | 来源信息、章节、原文、句段和单词的起止时间 |
 | `blindspots.md` | 该片段的历史盲点和手动记录 |
 
-学习笔记单独存放在 `clips/.study-notes/`。每条笔记都有一份原声音频，备份时请包含这个隐藏目录。
+学习笔记单独存放在 `clips/.study-notes/`。备份时请包含这个隐藏目录和其中的原声音频。
 
 在「选片」中打开「回收站」，可以恢复片段。选择「清空回收站」并确认后，Mora 会永久删除其中的片段。学习笔记和笔记原声会保留。旧版盲点记录会移到 `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`。
 
 Mora 只清理当前学习库和当前浏览器或桌面应用配置里与已删片段对应的听写草稿、学习位置、收藏和自定义标题。清空期间新写或改过的草稿会保留。若无法读取本机存储，Mora 会保留已存的草稿。
 
 如果本机已有 faster-whisper 模型，可以在启动服务前用环境变量 `WHISPER_MODEL_DIR` 指定模型目录。要指定 uv 可执行文件的路径，设置 `STUDY_UV_BIN`。
+
+## 存储空间
+
+在学习库打开「设置」，可查看学习内容和回收站各占多少空间。桌面版还能清理导入临时文件，或单独移除英语转写模型。移除后，下次转写会重新下载约 148 MB。导入和视频解析结束后才能清理。已保存的素材、进度、笔记、原声和精解会保留。永久删除素材需进入回收站另行确认。网页端的外部模型由运行环境管理。
 
 ## 开发与验证
 
@@ -115,9 +127,12 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 uv run --with numpy python3 -m unittest scripts/test_ingest_worker.py
 node --check ui/i18n.js
 node --check ui/app.js
+node --test scripts/test*.mjs
 uv run --with playwright playwright install chromium
 uv run --with playwright python3 scripts/verify_e2e.py
 uv run --with playwright python3 scripts/verify_notes.py
+uv run --with playwright --with numpy python3 scripts/verify_transcription.py
+uv run --with playwright python3 scripts/verify_question_sources.py
 ```
 
 如果 Linux 缺少 Chromium 依赖，可将安装命令换成 `uv run --with playwright playwright install --with-deps chromium`。
@@ -126,6 +141,4 @@ uv run --with playwright python3 scripts/verify_notes.py
 
 Mora 采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）。Geist 和 Geist Mono 字体采用 [SIL 开放字体许可证 1.1](ui/fonts/OFL.txt)。
 
-### 存储空间
-
-在学习库打开「设置」，可查看学习内容和回收站各占多少空间。桌面版还能清理导入临时文件，或单独移除英语转写模型。移除后，下次转写会重新下载约 148 MB。导入和视频解析结束后才能清理。已保存的素材、进度、笔记、原声和精解会保留。永久删除素材需进入回收站另行确认。网页端的外部模型由运行环境管理。
+[离线词典、音标和录音的来源与许可](ui/assets/dictionary.txt)

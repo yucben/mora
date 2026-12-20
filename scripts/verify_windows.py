@@ -105,10 +105,13 @@ def exercise(playwright, exe, profile, restart):
                 expect(test("record-btn")).not_to_have_class(re.compile(r".*btn-danger-active.*"))
             else:
                 test("clip-item-" + CLIP_FIXTURES[0]["id"]).click(timeout=20000)
-            print(f"Library interactive in {time.monotonic() - start:.2f}s")
+            launch = "Restart" if restart else "First launch"
+            print(f"{launch} to interactive library {time.monotonic() - start:.3f}s")
             assert page.evaluate("isSecureContext && !!navigator.mediaDevices")
             if not restart:
                 test("start-blind-btn").click()
+                expect(test("waveform-time")).to_have_text(re.compile(r"^00:0(?:0\.[1-9]|[1-9]\.)"), timeout=8000)
+                print(f"Launch to 0.1s synthetic first sentence playback {time.monotonic() - start:.3f}s")
                 field = test("dictation-input")
                 field.fill(CLIP_FIXTURES[0]["segments"][0]["text"])
                 field.press("Enter")
@@ -135,12 +138,14 @@ def exercise(playwright, exe, profile, restart):
             test("open-notes-btn").click()
             expect(test("note-sentence")).to_have_text(CLIP_FIXTURES[0]["segments"][0]["text"])
             if restart:
+                play_start = time.monotonic()
                 test("note-play-btn").click()
                 page.wait_for_function("""() => {
                     const audio = document.querySelector('[data-testid="note-audio"]');
                     return audio && audio.currentTime > 0.1;
                 }""", timeout=8000)
-                print("Study note audio played after desktop restart and emptying Trash")
+                print(f"After restart and emptying Trash, note click to 0.1s playback "
+                      f"{time.monotonic() - play_start:.3f}s")
             test("close-notes-btn").click()
             if not restart:
                 test("stage-tab-4").click()
@@ -222,6 +227,15 @@ def exercise(playwright, exe, profile, restart):
                     app.kill()
 
 
+def tool_files(directory):
+    files = {}
+    for path in directory.rglob("*"):
+        if path.is_file():
+            stat = path.stat()
+            files[path] = (stat.st_size, stat.st_ino, stat.st_mtime_ns)
+    return files
+
+
 def main():
     if sys.platform != "win32" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("Run only on a disposable GitHub-hosted Windows runner")
@@ -235,7 +249,8 @@ def main():
     installer.with_suffix(".exe.sha256").write_text(
         f"{digest}  {installer.name}\n", encoding="ascii"
     )
-    print(f"Installer {installer.stat().st_size} bytes, SHA256 {digest}")
+    installer_bytes = installer.stat().st_size
+    print(f"Full NSIS installer {installer_bytes} bytes, SHA256 {digest}")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / "Mora 测试"
         # NSIS requires an unquoted /D argument at the end of the command line.
@@ -246,15 +261,21 @@ def main():
         subprocess.run([worker.parent / "_internal/deno.exe", "--version"], check=True, timeout=15)
         installed = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
         print("Installed bytes", installed)
-        print("Worker bytes", sum(p.stat().st_size for p in worker.parent.rglob("*") if p.is_file()))
+        app = dest / "mora.exe"
+        print("Installed UI executable bytes", app.stat().st_size)
+        tools = tool_files(worker.parent)
+        print("Worker bytes", sum(size for size, _, _ in tools.values()))
         create_fictional_clip(data / "clips", CLIP_FIXTURES[0])
         with sync_playwright() as playwright:
             for restart in (False, True):
-                exercise(playwright, dest / "mora.exe", Path(tmp) / "profile", restart)
+                exercise(playwright, app, Path(tmp) / "profile", restart)
+                assert tool_files(worker.parent) == tools, "Installed tools changed"
+        print(f"Unchanged file IDs, sizes and timestamps across restart for {len(tools)} tool files")
         assert not (data / "clips" / CLIP_FIXTURES[0]["id"]).exists()
         from benchmark_worker import benchmark
-        model = benchmark(worker)
-        print("Installer plus cached model bytes excluding media and WebView2", installer.stat().st_size + model)
+        model, media = benchmark(worker)
+        print("Installer plus cached model bytes excluding media and WebView2", installer_bytes + model)
+        print("Including sample media bytes, excluding WebView2", installer_bytes + model + media)
         print("Installed bytes including model", installed + model)
         print("PASS installed app, synthetic microphone, playback and restart")
 
