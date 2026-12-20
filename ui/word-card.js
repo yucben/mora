@@ -9,10 +9,13 @@ const message = key => t('dictionary.' + key);
 // intact so a drag selection can cross a weak-form highlight or span many words.
 function clickedWord(event, block) {
   const { clientX: x, clientY: y } = event;
-  const range = document.caretRangeFromPoint(x, y);
-  const node = range?.startContainer;
+  const caret = document.caretPositionFromPoint?.(x, y);
+  const legacy = caret ? null : document.caretRangeFromPoint?.(x, y);
+  const node = caret?.offsetNode ?? legacy?.startContainer;
+  const offset = caret?.offset ?? legacy?.startOffset;
+  const range = document.createRange();
   if (node?.nodeType !== Node.TEXT_NODE || !block.contains(node)) return null;
-  for (const pos of [range.startOffset, range.startOffset - 1]) {
+  for (const pos of [offset, offset - 1]) {
     if (pos < 0 || pos >= node.length || !/[a-z'’]/i.test(node.data[pos])) continue;
     range.setStart(node, pos);
     range.setEnd(node, pos + 1);

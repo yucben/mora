@@ -18,7 +18,6 @@ function dictionary() {
 const context = new Map(Object.entries({
   'run late': '进度落后，赶不上原定时间',
   'run out of': '用完了，耗尽了',
-  'mean to': '打算做某事',
   'keep it together': '稳住自己，保持镇定',
   'look forward to': '期待，盼望',
   'take care of': '照顾，处理',
@@ -51,6 +50,7 @@ const context = new Map(Object.entries({
   'turn out to be': '结果是，原来是',
 }));
 const phrases = new Map(Object.entries({
+  'mean to': '打算做某事；对某人刻薄',
   'so far': '到目前为止；这么远',
   'as long as': '只要；与……一样久',
   'take off': '起飞；脱下；迅速走红',
