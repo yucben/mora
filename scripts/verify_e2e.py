@@ -692,6 +692,9 @@ def verify_draft_after_list_failure(browser, base_url: str) -> None:
     try:
         imported = CLIP_FIXTURES[1]
         metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
+        # Keep interception active after the last one-shot route. Chromium
+        # can stall the immediate detail fetch during Fetch.disable.
+        page.route("**/api/clips/*", lambda route: route.continue_())
         page.route("**/api/clips", lambda route: route.fulfill(status=503, json={"error": "unavailable"}), times=2)
         page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
         page.route("**/api/import/clip", lambda route: route.fulfill(json={"status": "done", "clip": imported}), times=1)
@@ -778,11 +781,12 @@ def verify_slice_during_import(page, base_url: str) -> None:
 
     # Each edit must cancel auto-selection on its own. Use real, loadable clip
     # details so a mistaken switch cannot be masked by a failed clip request.
+    # Keep Fetch enabled between fixtures, including after the list mock.
+    def detail_passthrough(route):
+        route.continue_()
+    page.route("**/api/clips/*", detail_passthrough)
     for edit in ("start", "end", "title", "late-title", "empty", "stale-list", "bad-detail"):
         clear_study_session(page)
-        # Detach the previous fixture before installing one-shot network
-        # handlers. It can still be requesting its sentence waveform.
-        page.goto("about:blank")
         clips = [] if edit == "empty" else [original]
         page.goto(base_url)
         page.get_by_test_id("toggle-import-btn").click()
@@ -852,6 +856,7 @@ def verify_slice_during_import(page, base_url: str) -> None:
                 assert title.evaluate("input => [input.selectionStart, input.selectionEnd]") == [3, 11]
     page.unroute(index, list_clips)
 
+    page.unroute("**/api/clips/*", detail_passthrough)
 
 def verify_microphone(page, base_url: str) -> None:
     page.goto(base_url, wait_until="networkidle")
