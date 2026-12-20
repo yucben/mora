@@ -10,6 +10,8 @@ pub(crate) struct Usage {
     trash: u64,
     cache: Option<u64>,
     model: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tools: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -17,6 +19,7 @@ pub(crate) struct Usage {
 pub(crate) enum Target {
     Cache,
     Model,
+    Tools,
 }
 
 fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -238,6 +241,7 @@ pub(crate) fn clean(data: &Path, target: Target) -> io::Result<()> {
             }
             Ok(())
         }
+        Target::Tools => Err(io::ErrorKind::Unsupported.into()),
         Target::Model => remove_verified(&downloads(data)?.model),
     }
 }
