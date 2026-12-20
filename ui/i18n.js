@@ -74,6 +74,7 @@ export function refreshLabelStyle() {
 // ============================================================================
 const MESSAGES = {
   zh: {
+    'storage.coach': 'AI 精解设置',
     'app.title': 'Mora — 英语精听与极限背诵',
 
     // Topbar & Shell
@@ -469,6 +470,7 @@ const MESSAGES = {
   },
 
   en: {
+    'storage.coach': 'AI coach settings',
     'app.title': 'Mora — Intensive Listening & Recitation',
 
     // Topbar & Shell

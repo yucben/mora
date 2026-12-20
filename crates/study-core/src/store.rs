@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+mod lesson;
+pub use lesson::{Explanation, LessonCache};
 mod overview;
 mod progress;
 pub use progress::ClipProgress;
@@ -780,6 +782,111 @@ mod tests {
         assert!(store.empty_trash(confirmation(&store)).is_err());
         assert_eq!(fs::read(dir.join("practice/video.mp4")).unwrap(), b"personal");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn example_lesson() -> Explanation {
+        serde_json::from_value(serde_json::json!({
+            "translation": "谢谢邀请", "meaning": "an invitation", "structure": "for + gerund",
+            "examples": ["Thanks for having us."], "variation": "plural", "pronunciation": "stress"
+        })).unwrap()
+    }
+
+    #[test]
+    fn trash_only_removes_complete_marked_lessons_matching_the_filename() {
+        let (root, store) = make_temp_store("lesson-trash");
+        seed_test_clip(&root, "sample");
+        let id = ClipId::parse("sample").unwrap();
+        let key = "a".repeat(64);
+        let cache = store.lesson_cache(&id, &key).unwrap();
+        let context = store.load_clip(&id).unwrap().sentence_context(1).unwrap();
+        let path = store.clip_dir(&id).join(format!(".lesson-{key}.json"));
+        let unrelated = serde_json::to_vec(&example_lesson()).unwrap();
+        fs::write(&path, &unrelated).unwrap();
+        assert!(cache.save(1, &context, example_lesson()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), unrelated);
+        fs::remove_file(&path).unwrap();
+        cache.save(1, &context, example_lesson()).unwrap();
+        let valid = fs::read(&path).unwrap();
+        store.set_trashed(&id, true).unwrap();
+        let mut malformed: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        malformed["explanation"]["examples"] = serde_json::json!([]);
+        for bytes in [unrelated, serde_json::to_vec(&malformed).unwrap(), b"{}".to_vec()] {
+            fs::write(&path, &bytes).unwrap();
+            assert!(store.empty_trash(confirmation(&store)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(&path, &valid).unwrap();
+        let fake = store.clip_dir(&id).join(format!(".lesson-{}.json", "b".repeat(64)));
+        fs::copy(&path, &fake).unwrap();
+        assert!(store.empty_trash(confirmation(&store)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), valid);
+        fs::remove_file(fake).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = root.join("other.json");
+            fs::rename(&path, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(store.empty_trash(confirmation(&store)).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::hard_link(&outside, &path).unwrap();
+            assert!(store.empty_trash(confirmation(&store)).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::rename(&outside, &path).unwrap();
+        }
+        store.empty_trash(confirmation(&store)).unwrap();
+        assert!(!store.clip_dir(&id).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lesson_survives_backfill_before_its_neighbors() {
+        let (root, store) = make_temp_store("lesson-backfill");
+        seed_test_clip(&root, "sample");
+        let id = ClipId::parse("sample").unwrap();
+        let key = "b".repeat(64);
+        let cache = store.lesson_cache(&id, &key).unwrap();
+        let mut partial = store.load_clip(&id).unwrap();
+        partial.segments.remove(0);
+        let mut context = partial.sentence_context(3).unwrap();
+        assert_ne!(store.load_clip(&id).unwrap().sentence_context(3).unwrap().span, context.span);
+        context.previous = None;
+        assert!(cache.save(3, &context, example_lesson()).is_err());
+        let original = partial.sentence_context(3).unwrap();
+        cache.save(3, &original, example_lesson()).unwrap();
+        assert!(cache.load().unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_lesson_cannot_follow_a_deleted_or_replaced_clip() {
+        let (root, store) = make_temp_store("lesson-late");
+        seed_test_clip(&root, "sample");
+        let id = ClipId::parse("sample").unwrap();
+        let key = "a".repeat(64);
+        let cache = store.lesson_cache(&id, &key).unwrap();
+        let context = store.load_clip(&id).unwrap().sentence_context(1).unwrap();
+        let save = || cache.save(1, &context, example_lesson());
+        store.set_trashed(&id, true).unwrap();
+        assert!(save().is_err());
+        store.set_trashed(&id, false).unwrap();
+        let old = root.join(".old");
+        let dir = store.clip_dir(&id);
+        fs::rename(&dir, &old).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&old, &dir).unwrap();
+            assert!(save().is_err());
+            assert!(!old.join(format!(".lesson-{key}.json")).exists());
+            fs::remove_file(&dir).unwrap();
+        }
+        seed_test_clip(&root, "sample");
+        assert!(save().is_err());
+        assert!(!dir.join(format!(".lesson-{key}.json")).exists());
+        store.set_trashed(&id, true).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+        assert!(save().is_err());
+        assert!(!dir.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

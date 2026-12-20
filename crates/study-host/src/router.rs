@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use study_core::audio::{
     analyze_fluency_with_rates, extract_waveform_peaks, render_loop_wav,
 };
-use study_core::cues::{build_recall_cues, count_words, hint_for_level, DeepCoach, OfflineHeuristicCoach};
+use study_core::cues::{build_recall_cues, count_words, hint_for_level, OfflineHeuristicCoach};
 use study_core::diff::grade_dictation;
 use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport, LoopWindow};
 use study_core::store::{ClipStore, TrashItem};
@@ -21,6 +21,7 @@ pub struct AppContext {
     pub store: ClipStore,
     pub ui_dir: PathBuf,
     pub coach: OfflineHeuristicCoach,
+    pub(crate) online: crate::coach::Coach,
     pub importer: ImportManager,
 }
 
@@ -42,6 +43,7 @@ impl AppContext {
         let store = ClipStore::new(data_dir);
         let importer = ImportManager::new(store.clone(), import_config);
         Self {
+            online: crate::coach::Coach::new(store.clips_root()),
             store,
             ui_dir,
             coach: OfflineHeuristicCoach::from_optional_config(config_path),
@@ -123,6 +125,8 @@ pub enum Route {
         id: ClipId,
         seg_id: u32,
     },
+    CoachSettings,
+    Ask { id: ClipId, seg_id: u32 },
     SegmentCoach {
         id: ClipId,
         seg_id: u32,
@@ -513,7 +517,12 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 seg_id: parse_seg_id(seg_id)?,
             })
         }
-        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "coach"]) => {
+        (HttpMethod::Get | HttpMethod::Put, ["api", "coach"]) => Ok(Route::CoachSettings),
+        (HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "ask"]) => Ok(Route::Ask {
+            id: parse_clip_id(id)?,
+            seg_id: parse_seg_id(seg_id)?,
+        }),
+        (HttpMethod::Get | HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "coach"]) => {
             Ok(Route::SegmentCoach {
                 id: parse_clip_id(id)?,
                 seg_id: parse_seg_id(seg_id)?,
@@ -584,14 +593,6 @@ struct GradeRequest {
     hypothesis: String,
     #[serde(default)]
     auto_record_blindspots: bool,
-}
-
-#[derive(Serialize)]
-struct Lesson {
-    #[serde(flatten)]
-    report: study_core::model::CoachReport,
-    context: study_core::context::SentenceContext,
-    translation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1023,28 +1024,9 @@ pub fn dispatch(
             };
             HttpResponse::json(200, &build_recall_cues(seg))
         }
-        Route::SegmentCoach { id, seg_id } => {
-            let clip = match ctx.store.load_clip(&id) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let context = match clip.sentence_context(seg_id) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let segment = study_core::model::Segment {
-                id: seg_id,
-                text: context.sentence.clone(),
-                original_start_ms: context.start_ms,
-                original_end_ms: context.end_ms,
-                ..clip.segment(seg_id).expect("validated by sentence_context").clone()
-            };
-            HttpResponse::json(200, &Lesson {
-                report: ctx.coach.analyze_segment(&segment),
-                translation: ctx.store.context_translation(&clip, seg_id, &context),
-                context,
-            })
-        }
+        Route::CoachSettings => ctx.online.settings((*method == HttpMethod::Put).then_some(body)),
+        Route::Ask { id, seg_id } => crate::coach::respond(ctx, id, seg_id, false, Some(body)),
+        Route::SegmentCoach { id, seg_id } => crate::coach::respond(ctx, id, seg_id, *method == HttpMethod::Post, None),
         Route::ListNotes => match ctx.store.list_notes() {
             Ok(notes) => HttpResponse::json(200, &NotesResponse { notes }),
             Err(e) => HttpResponse::from_core_error(e),

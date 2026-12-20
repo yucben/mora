@@ -2041,6 +2041,17 @@ button.pill:hover:not(:disabled) {
   .stage-tab.is-active, .cue-tab.is-active { outline: 2px solid var(--accent); }
 }
 
+#ai-coach:empty { display: none; }
+#ai-coach .section-head { flex-wrap: wrap; gap: .5rem; }
+.coach-section {
+  border-bottom: 1px solid var(--line);
+  padding: .75rem 0;
+  font-size: var(--reading);
+  overflow-wrap: anywhere;
+}
+.coach-section summary { cursor: pointer; font-weight: 500; }
+.coach-section p { margin: .5rem 0 0; white-space: pre-wrap; line-height: 1.65; }
+.coach-section [lang=en] { color: var(--secondary); }
 /* A word lookup is scoped to Deep Understanding and leaves selection intact. */
 .deep-active-text, [data-study-example] { cursor: pointer; user-select: text; }
 .word-card {
