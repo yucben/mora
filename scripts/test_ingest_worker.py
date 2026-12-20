@@ -130,7 +130,7 @@ class TestClipIdAndProbe(unittest.TestCase):
                 with self.assertRaises(iw.ValidationError):
                     iw.validate_clip_id(bad)
 
-    def test_build_probe_result_uses_chapter0_when_in_range(self) -> None:
+    def test_probe_includes_the_whole_video_even_with_chapters(self) -> None:
         info = {
             "id": "8_DemoVid42",
             "title": "Software Factories with Nora Reed",
@@ -145,12 +145,12 @@ class TestClipIdAndProbe(unittest.TestCase):
         probe = iw.build_probe_result(info)
         self.assertEqual(probe["video_id"], "8_DemoVid42")
         self.assertEqual(probe["default_start_sec"], 0)
-        self.assertEqual(probe["default_end_sec"], 174)
-        self.assertEqual(probe["suggested_clip_id"], "yt-8-demovid42-0000-0254")
+        self.assertEqual(probe["default_end_sec"], 5561)
+        self.assertEqual(probe["suggested_clip_id"], "yt-full-" + b"8_DemoVid42".hex())
         self.assertEqual([c["start_sec"] for c in probe["chapters"]], [0, 174, 5500])
         self.assertEqual(probe["chapters"][-1]["end_sec"], 5561)
 
-    def test_build_probe_result_falls_back_to_180s_and_rejects_too_short(self) -> None:
+    def test_probe_ignores_short_chapter_and_rejects_too_short(self) -> None:
         info = {
             "id": "abc12345",
             "title": "Short Intro Chapter",
@@ -160,10 +160,152 @@ class TestClipIdAndProbe(unittest.TestCase):
         }
         probe = iw.build_probe_result(info)
         self.assertEqual(probe["channel"], "Fallback Channel")
-        self.assertEqual((probe["default_start_sec"], probe["default_end_sec"]), (0, 180))
+        self.assertEqual((probe["default_start_sec"], probe["default_end_sec"]), (0, 420))
 
         with self.assertRaises(iw.ValidationError):
             iw.build_probe_result({"id": "short123", "title": "Tiny", "duration": 7})
+
+
+class TestWholeSource(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clips = Path(tmp.name) / "clips"
+        self.info = {
+            "id": "-Ab_cD12345",
+            "title": "Original title",
+            "channel": "Demo channel",
+            "duration": 370,
+            "chapters": [{"title": "Intro", "start_time": 0, "end_time": 10}],
+            "thumbnail": "https://i.ytimg.com/vi/-Ab_cD12345/default.jpg",
+            "formats": [{"format_id": "140", "acodec": "aac", "vcodec": "none"}],
+        }
+
+    def import_source(self, video=False, duration=370):
+        def download(url, fmt, tmp, keep_video):
+            self.assertEqual(url, "https://www.youtube.com/watch?v=-Ab_cD12345")
+            self.assertEqual(keep_video, video)
+            self.assertEqual("bestvideo" in fmt, video)
+            path = tmp / ("source.mp4" if video else "source.m4a")
+            path.write_bytes(b"test media")
+            return path
+
+        def convert(ffmpeg, media, wav, offset, trim):
+            self.assertEqual((offset, trim), (0, None))
+            with wave.open(str(wav), "wb") as out:
+                out.setparams((1, 2, 16000, 0, "NONE", ""))
+                for _ in range(duration):
+                    out.writeframesraw(bytes(32000))
+
+        args = iw.build_parser().parse_args([
+            "import", "--url", "https://youtu.be/-Ab_cD12345?t=57",
+            "--video-id=-Ab_cD12345", "--clip-id", "example", "--title", "My title",
+            "--clips-dir", str(self.clips), *(["--keep-video"] if video else []),
+        ])
+        with (
+            mock.patch.object(iw, "_extract_youtube_info", return_value=self.info),
+            mock.patch.object(iw, "_download_source", side_effect=download),
+            mock.patch.object(iw, "resolve_ffmpeg_exe", return_value="ffmpeg"),
+            mock.patch.object(iw, "_run_ffmpeg_to_wav", side_effect=convert),
+            mock.patch.object(iw.urllib.request, "urlopen", return_value=io.BytesIO(bytes.fromhex("ffd8ff"))),
+            mock.patch.object(iw, "transcribe_wav_local", side_effect=[
+                [iw.WordTok("Early.", 1, 2), iw.WordTok("Overlap.", 179.9, 180.1)],
+                [iw.WordTok("Overlap.", 1.9, 2.1)],
+                [iw.WordTok("Late.", 11, 12)],
+            ]),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            return iw.cmd_import(args)
+
+    def test_full_audio_words_chapters_and_offline_thumbnail(self):
+        meta = self.import_source()
+        target = self.clips / "example"
+        self.assertFalse((target / "video.mp4").exists())
+        self.assertEqual(iw.verify_wav_16k_mono(target / "audio.wav"), 370000)
+        detail = json.loads((target / "segments.json").read_text())
+        self.assertEqual(detail["origin"], {"source_id": "youtube:-Ab_cD12345", "offset_ms": 0})
+        self.assertTrue(detail["transcript_complete"])
+        self.assertEqual(meta["youtube"], detail["youtube"])
+        self.assertFalse(meta["youtube"]["has_video"])
+        self.assertEqual(meta["youtube"]["title"], "Original title")
+        self.assertEqual(meta["youtube"]["thumbnail_data"], "data:image/jpeg;base64,/9j/")
+        self.assertEqual(meta["youtube"]["chapters"][0]["end_sec"], 10)
+        self.assertEqual(detail["words"], [
+            {"text": "Early.", "start_ms": 1000, "end_ms": 2000},
+            {"text": "Overlap.", "start_ms": 179900, "end_ms": 180100},
+            {"text": "Late.", "start_ms": 369000, "end_ms": 370000},
+        ])
+        self.assertEqual(detail["segments"][-1]["original_end_ms"], 370000)
+
+    def test_optional_video_is_published_with_audio(self):
+        self.assertTrue(self.import_source(True)["youtube"]["has_video"])
+        self.assertEqual((self.clips / "example/video.mp4").read_bytes(), b"test media")
+
+    def test_incomplete_download_and_changed_video_never_publish(self):
+        with self.assertRaises(iw.MediaError):
+            self.import_source(duration=300)
+        self.info["id"] = "different"
+        with self.assertRaises(iw.ValidationError):
+            self.import_source()
+        self.assertFalse((self.clips / "example").exists())
+
+    def test_near_boundary_words_survive_drift_in_either_direction(self):
+        path = self.clips.parent / "boundary.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", ""))
+            out.writeframes(bytes(185 * 32000))
+
+        for shift in (-0.02, 0.02):
+            with (
+                self.subTest(shift=shift),
+                mock.patch.object(iw, "transcribe_wav_local", side_effect=[
+                    [iw.WordTok("Go", 179.5, 179.7),
+                     iw.WordTok("go", 179.9 + shift, 180.1 + shift)],
+                    [iw.WordTok("Go,", 1.5, 1.7),
+                     iw.WordTok("go", 1.9 - shift, 2.1 - shift),
+                     iw.WordTok("now.", 2.2, 2.4)],
+                ]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                words, _ = iw.transcribe_recording(path, "mock")
+                self.assertEqual([word.text for word in words], ["Go", "go", "now."])
+                self.assertAlmostEqual(words[1].start, 179.9 + shift)
+                self.assertAlmostEqual(words[2].end, 180.4)
+
+    def test_overlap_distinguishes_repetitions_from_shared_words(self):
+        early = iw.WordTok("go", 179.65, 179.85)
+        late = iw.WordTok("go", 180.15, 180.35)
+        self.assertEqual(iw.merge_word_overlap([early], [late], 180), [early, late])
+        self.assertEqual(iw.merge_word_overlap([early, late], [], 180), [early, late])
+        left = iw.WordTok("Go!", 179.88, 180.08)
+        right = iw.WordTok("go", 179.92, 180.12)
+        self.assertEqual(iw.merge_word_overlap([left], [right], 180), [left])
+
+    def test_unique_short_word_can_drift_across_the_cut_in_either_direction(self):
+        a = iw.WordTok("Go!", 180.02, 180.10)
+        b = iw.WordTok("go", 179.90, 179.98)
+        for first, second in ((a, b), (b, a)):
+            self.assertEqual(iw.merge_word_overlap([first], [second], 180), [first])
+
+    def test_two_hours_use_bounded_pcm_and_absolute_times(self):
+        path = self.clips.parent / "test.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", ""))
+            for _ in range(120):
+                out.writeframesraw(bytes(32000 * 60))
+
+        def transcribe(samples, model):
+            self.assertLessEqual(len(samples), (iw.ASR_BATCH_SEC + 4) * 16000)
+            return [iw.WordTok("Here.", 122, 123)]
+
+        with (
+            mock.patch.object(iw, "transcribe_wav_local", side_effect=transcribe),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            words, rms = iw.transcribe_recording(path, "mock")
+        self.assertEqual(len(rms), 720000)
+        self.assertEqual(words[16].start, 50 * 60)
+        self.assertEqual(words[-1].start, 119 * 60)
 
 
 class TestAudioTrackSelection(unittest.TestCase):

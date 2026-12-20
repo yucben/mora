@@ -289,8 +289,8 @@ def cmd_probe(url: str) -> None:
         "channel": "Northlight Studio",
         "duration_sec": 5561,
         "default_start_sec": 0,
-        "default_end_sec": 174,
-        "suggested_clip_id": "yt-fictclip001-0000-0254",
+        "default_end_sec": 5561,
+        "suggested_clip_id": "yt-full-66696374636c6970303031",
         "chapters": [
             {{"title": "Opening: Calm teams as a working phrase", "start_sec": 0, "end_sec": 174}},
             {{"title": "Panel: Why small teams ship faster", "start_sec": 2365, "end_sec": 2859}},
@@ -330,10 +330,17 @@ def cmd_import(args) -> None:
         dst.writeframes(frames)
 
     dur_ms = 6000
+    if args.keep_video:
+        (target / "video.mp4").write_bytes(b"synthetic video")
     detail = {{
+        "youtube": {{
+            "video_id": args.video_id, "title": "Studio Session", "channel": "Northlight Studio",
+            "url": args.url, "duration_sec": 6, "has_video": args.keep_video,
+        }},
+        "words": [{{"text": "Calm", "start_ms": 200, "end_ms": 410}}],
         "id": args.clip_id,
         "title": args.title,
-        "source": "YouTube · Northlight Studio (00:00–02:54)",
+        "source": "YouTube · Northlight Studio",
         "kind": args.kind,
         "duration_ms": dur_ms,
         "proper_nouns": ["Northlight", "Calm", "Harbor"],
@@ -362,6 +369,7 @@ def cmd_import(args) -> None:
         "id": args.clip_id,
         "title": args.title,
         "source": detail["source"],
+        "youtube": detail["youtube"],
         "kind": args.kind,
         "duration_ms": dur_ms,
         "segment_count": 2,
@@ -375,8 +383,8 @@ def main() -> None:
     pr.add_argument("--url", required=True)
     im = sub.add_parser("import")
     im.add_argument("--url", required=True)
-    im.add_argument("--start", type=float, required=True)
-    im.add_argument("--end", type=float, required=True)
+    im.add_argument("--video-id", required=True)
+    im.add_argument("--keep-video", action="store_true")
     im.add_argument("--clip-id", required=True)
     im.add_argument("--title", required=True)
     im.add_argument("--clips-dir", required=True)
@@ -466,13 +474,16 @@ def verify_model_download(page, tmp_dir: Path) -> None:
 
     page.get_by_test_id("yt-title-input").fill("A quiet conversation")
     page.get_by_test_id("yt-kind-select").select_option("interview")
-    fields = ["yt-url-input", "yt-start-input", "yt-end-input", "yt-title-input", "yt-kind-select"]
+    fields = ["yt-url-input", "yt-title-input", "yt-kind-select"]
+    page.get_by_test_id("yt-keep-video").check()
     values = {name: page.get_by_test_id(name).input_value() for name in fields}
 
     with page.expect_request("**/api/import/clip") as first:
         submit.click()
     assert first.value.post_data_json["url"] == "https://www.youtube.com/watch?v=fictclip001"
-    assert first.value.post_data_json["clip_id"] == "yt-fictclip001-0000-0254"
+    assert first.value.post_data_json["video_id"] == "fictclip001"
+    assert first.value.post_data_json["keep_video"] is True
+    assert {"start_sec", "end_sec", "clip_id"}.isdisjoint(first.value.post_data_json)
     expect(stage).to_contain_text("First import")
     expect(stage).to_contain_text("caching the speech model locally")
     check_progress(36, "11-en-model-36-1024.png")
@@ -496,7 +507,7 @@ def verify_model_download(page, tmp_dir: Path) -> None:
     page.screenshot(path=SHOT_DIR / "13-zh-retry-1280.png")
     page.set_viewport_size({"width": 1024, "height": 700})
     toggle.click()
-    expect(error).to_contain_text("Your clip settings are unchanged")
+    expect(error).to_contain_text("Your import settings are unchanged")
     expect(error).to_be_in_viewport(ratio=1)
     expect(submit).to_have_text("Retry Import")
     expect(submit).to_be_in_viewport(ratio=1)
@@ -562,7 +573,6 @@ def verify_library_switch(browser, base_url):
 def verify_library(page, tmp_clips):
     first, second = (clip["id"] for clip in CLIP_FIXTURES)
     file = tmp_clips / first / "segments.json"
-    before = file.read_bytes()
     remote = "https://example.invalid/remote.jpg"
     requests = []
     def block_remote(route):
@@ -570,19 +580,34 @@ def verify_library(page, tmp_clips):
         route.abort()
 
     page.route(remote, block_remote)
+    # Apply the desktop policy to this real library page, including local images.
+    desktop = (ROOT / "src-tauri/src/main.rs").read_text(encoding="utf-8")
+    csp = desktop.split('const CSP: &str = "', 1)[1].split('"', 1)[0]
+
+    def desktop_headers(route):
+        response = route.fetch()
+        route.fulfill(response=response, headers={**response.headers, "content-security-policy": csp})
+
+    entry = page.url
+    page.route(entry, desktop_headers)
     thumbnail = base64.b64encode((UI_DIR / "assets/favicon-32.png").read_bytes()).decode()
 
-    def with_metadata(route):
-        data = route.fetch().json()
-        for clip in data["clips"]:
-            if clip["id"] == first:
-                clip["youtube"] = {"channel": "City Radio", "thumbnail": remote,
-                                   "thumbnail_data": "data:image/png;base64," + thumbnail}
-            else:
-                clip["youtube"] = {"thumbnail_data": remote}
-        route.fulfill(json=data)
-
-    page.route("**/api/clips", with_metadata)
+    # Exercise the real store -> /api/clips -> library, including a remote-only image.
+    originals = {}
+    for clip_id in (first, second):
+        descriptor = tmp_clips / clip_id / "segments.json"
+        originals[descriptor] = descriptor.read_bytes()
+        clip = json.loads(originals[descriptor])
+        clip["youtube"] = {
+            "video_id": "fictclip001" if clip_id == first else "fictclip002",
+            "title": clip["title"],
+            "duration_sec": 14, "channel": "City Radio" if clip_id == first else "",
+            "thumbnail": remote, "thumbnail_data": "data:image/png;base64," + thumbnail if clip_id == first else remote,
+            "has_video": False,
+        }
+        clip["youtube"]["url"] = "https://youtu.be/" + clip["youtube"]["video_id"]
+        descriptor.write_text(json.dumps(clip), encoding="utf-8")
+    before = file.read_bytes()
     page.reload(wait_until="networkidle")
     row = page.get_by_test_id("clip-item-" + first)
     neighbor = page.get_by_test_id("clip-item-" + second)
@@ -654,8 +679,10 @@ def verify_library(page, tmp_clips):
     expect(page.get_by_test_id("stage-view-4")).to_be_visible()
     assert SEG2_TEXT not in page.locator("#stage-viewport").inner_text()
     assert not requests
-    page.unroute("**/api/clips", with_metadata)
+    for descriptor, contents in originals.items():
+        descriptor.write_bytes(contents)
     page.unroute(remote)
+    page.unroute(entry, desktop_headers)
     clear_study_session(page)
 
 
@@ -803,6 +830,9 @@ def verify_slice_during_import(page, base_url: str) -> None:
             expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
             page.get_by_test_id("start-blind-btn").click()
             expect(page.get_by_test_id("dictation-input")).to_be_visible()
+            # Keep this exercise independent of the next case's restored stage.
+            page.keyboard.press("Control+1")
+            expect(page.get_by_test_id("toggle-import-btn")).to_be_visible()
         else:
             expect(page.locator("#topbar-clip-title")).to_have_text(original["title"])
             expect(start).to_have_value("2" if edit == "start" else "1")
@@ -946,7 +976,7 @@ def verify_microphone(page, base_url: str) -> None:
     clip = {"id": "background", "title": metadata["title"]}
     page.route("**/api/clips", lambda route: route.fulfill(json={"clips": [*CLIP_FIXTURES, clip]}), times=1)
     pending[0].fulfill(json={"status": "done", "clip": clip})
-    expect(status).to_contain_text("已导入本地片段")
+    expect(status).to_contain_text("已导入“Background clip”")
     expect(status).to_contain_text(clip["title"])
     assert track_states()[-1] == "live", "Import interrupted recording"
     expect(record).to_contain_text("停止录音")
@@ -1711,15 +1741,13 @@ def main() -> None:
             chapters_text = page.locator('[data-testid="yt-chapters-list"]').inner_text()
             assert "Calm teams" in chapters_text and "small teams" in chapters_text, f"Missing chapters: {chapters_text}"
 
-            # Clicking a >3min chapter clamps end to +3:00 (180s)
-            page.locator('[data-testid="yt-chapters-list"] button').nth(1).click()
-            page.wait_for_timeout(120)
-            assert page.locator('[data-testid="yt-start-input"]').input_value() == "39:25"
-            assert page.locator('[data-testid="yt-end-input"]').input_value() == "42:25"
-
-            # Click Chapter 1 (00:00 - 02:54)
-            page.locator('[data-testid="yt-chapters-list"] button').nth(0).click()
-            page.wait_for_timeout(120)
+            # Chapter times are informational. The source includes all chapters.
+            expect(page.get_by_test_id("yt-probe-result")).to_contain_text("1:32:41")
+            expect(page.get_by_test_id("yt-chapter-item-1")).to_contain_text("8:14")
+            page.get_by_test_id("yt-chapter-item-1").click()
+            expect(page.get_by_test_id("yt-title-input")).to_have_value("Studio Session: Calm Teams and Clear Habits")
+            expect(page.get_by_test_id("yt-start-input")).to_have_count(0)
+            expect(page.get_by_test_id("yt-keep-video")).not_to_be_checked()
             layout_report["1280_zh_yt_import"] = check_layout_metrics(page, "1280_zh_yt_import")
             page.screenshot(path=str(SHOT_DIR / "09-zh-yt-import-1280.png"))
 
@@ -1734,21 +1762,35 @@ def main() -> None:
             verify_model_download(page, tmp_dir)
             page.wait_for_selector('[data-testid="yt-import-progress"]', timeout=3000)
             page.locator('[data-testid="locale-toggle"]').click()
-            page.wait_for_selector('[data-testid="clip-item-yt-fictclip001-0000-0254"]', timeout=8000)
-            assert page.locator('[data-testid="clip-item-yt-fictclip001-0000-0254"]').evaluate("el => el.classList.contains('is-selected')")
+            page.wait_for_selector('[data-testid="clip-item-yt-full-66696374636c6970303031"]', timeout=8000)
+            assert page.locator('[data-testid="clip-item-yt-full-66696374636c6970303031"]').evaluate("el => el.classList.contains('is-selected')")
             page.keyboard.press("Control+2")
             page.wait_for_selector('[data-testid="dictation-input"]', timeout=3000)
             vp_imported_html = page.locator("#stage-viewport").inner_html().lower()
             assert "workshop" not in vp_imported_html, "SPOILER LEAK on freshly imported YouTube clip!"
 
             # Move the imported clip to Trash, reopen the app and restore it.
-            imported = "yt-fictclip001-0000-0254"
-            files = [tmp_clips / imported / name for name in ("audio.wav", "segments.json", "blindspots.md")]
+            imported = "yt-full-66696374636c6970303031"
+            files = [tmp_clips / imported / name for name in ("audio.wav", "segments.json", "blindspots.md", "video.mp4")]
+            stored = page.request.get(f"{base_url}/api/clips/{imported}").json()["clip"]
+            assert stored["youtube"]["has_video"] and stored["words"][0]["start_ms"] == 200
+            page.keyboard.press("Control+1")
+            page.get_by_test_id("toggle-import-btn").click()
+            page.get_by_test_id("yt-url-input").fill("https://youtu.be/fictclip001?t=3000")
+            page.get_by_test_id("yt-probe-btn").click()
+            expect(page.get_by_test_id("yt-import-submit-btn")).to_have_text("打开练习")
+            expect(page.get_by_test_id("yt-keep-video")).to_have_count(0)
+            with page.expect_response("**/api/import/clip") as reuse:
+                page.get_by_test_id("yt-import-submit-btn").click()
+            assert reuse.value.json()["stage"] == "saved"
+            expect(page.get_by_test_id("yt-import-submit-btn")).to_have_count(0)
             before = [file.read_bytes() for file in files]
             page.keyboard.press("Control+1")
             verify_trash_during_playback(page, imported)
             page.reload(wait_until="networkidle")
             expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
+            in_trash = page.request.post(f"{base_url}/api/import/probe", data={"url": "https://youtu.be/fictclip001?t=2"})
+            assert in_trash.status == 409 and in_trash.json()["error"] == "video in Trash"
             page.get_by_test_id("toggle-trash").press("Enter")
             expect(page.get_by_test_id("trash-list")).to_contain_text("MiB")
             page.screenshot(path=str(SHOT_DIR / "trash.png"))
@@ -1773,7 +1815,23 @@ def main() -> None:
             page.get_by_test_id("restore-" + interview_id).click()
             expect(page.get_by_test_id("clip-item-" + interview_id)).to_have_attribute("aria-current", "true")
 
+            # Keep a previously probed source open elsewhere across permanent deletion.
+            stale = browser.new_page()
+            stale.goto(base_url, wait_until="networkidle")
+            stale.get_by_test_id("toggle-import-btn").click()
+            stale.get_by_test_id("yt-url-input").fill("https://youtu.be/fictclip001?t=30")
+            stale.get_by_test_id("yt-probe-btn").click()
+            open_saved = stale.get_by_test_id("yt-import-submit-btn")
+            expect(open_saved).to_have_text("打开练习")
             verify_empty_trash(page, base_url, imported)
+            with stale.expect_response("**/api/import/clip") as missing:
+                open_saved.click()
+            assert missing.value.status == 409
+            assert missing.value.request.post_data_json["reuse_only"] is True
+            expect(stale.get_by_test_id("yt-import-error")).to_contain_text("重新解析")
+            expect(open_saved).to_have_count(0)
+            assert not (tmp_clips / imported).exists()
+            stale.close()
             browser.close()
 
         rss_kb = read_proc_rss_kb(proc.pid)
