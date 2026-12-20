@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+mod overview;
 mod progress;
 pub use progress::ClipProgress;
 mod trash;
@@ -161,10 +162,6 @@ impl ClipStore {
 
     pub fn load_audio(&self, id: &ClipId) -> Result<WavAudio, CoreError> {
         WavAudio::from_file(self.audio_path(id)?)
-    }
-
-    pub fn overview(&self, id: &ClipId, bars: usize) -> Result<Vec<f32>, CoreError> {
-        crate::audio::file_waveform(&self.audio_path(id)?, bars)
     }
 
     pub fn load_window(&self, id: &ClipId, win: LoopWindow) -> Result<WavAudio, CoreError> {
@@ -1026,6 +1023,34 @@ mod tests {
         assert_eq!(parse_blindspots_markdown(&markdown), entries);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overview_survives_restart_and_recovers_from_stale_or_corrupt_cache() {
+        let (dir, store) = make_temp_store("overview");
+        let id = ClipId::parse("speech").unwrap();
+        seed_test_clip(&dir, id.as_str());
+        let path = store.clip_dir(&id).join(overview::NAME);
+        let peaks = store.overview(&id, 240).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let store = ClipStore::new(&dir);
+        assert_eq!(store.overview(&id, 240).unwrap(), peaks);
+        fs::write(&path, &saved[..saved.len() / 2]).unwrap();
+        assert_eq!(store.overview(&id, 240).unwrap(), peaks);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::write(store.audio_path(&id).unwrap(), encode_wav_16bit(&[0.; 1600], 16000)).unwrap();
+        assert_eq!(store.overview(&id, 240).unwrap(), vec![0.; 240]);
+        let fresh = fs::read(&path).unwrap();
+        fs::write(&path, b"unrelated").unwrap();
+        assert_eq!(store.overview(&id, 240).unwrap(), vec![0.; 240]);
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+        store.set_trashed(&id, true).unwrap();
+        assert!(store.empty_trash(confirmation(&store)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+        fs::write(&path, fresh).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
