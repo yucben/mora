@@ -31,7 +31,10 @@ test('phrases match the clicked occurrence across speech boundaries but stop at 
   assert.equal((await read('late', 'late', { previous: 'I was running' })).phrase.text, 'running late');
   assert.equal((await read('run and run late', 'run')).phrase, null);
   assert.equal((await read('I went running.', 'running', { next: 'Late again?' })).phrase, null);
-  assert.equal((await read('I meant to call you', 'meant')).phrase.meaning, '打算做某事');
+  assert.match((await read('I meant to call you', 'meant')).phrase.meaning, /打算做某事/);
+  const ambiguous = (await read('He was mean to people', 'mean')).phrase;
+  assert.equal(ambiguous.contextual, false);
+  assert.match(ambiguous.meaning, /刻薄/);
   assert.equal((await read('What does it mean to you?', 'mean')).phrase, null);
   assert.equal((await read('She looked up.', 'up')).phrase.contextual, false);
   assert.equal((await read('I ran out of time', 'of')).phrase.text, 'ran out of');

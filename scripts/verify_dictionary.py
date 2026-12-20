@@ -53,6 +53,7 @@ def main():
         with session(driver, clips) as page:
             page.set_viewport_size({'width': 1024, 'height': 700})
             by_id = page.get_by_test_id
+            page.evaluate('document.caretRangeFromPoint = undefined')
             durations = page.evaluate("""async files => {
                 const context = new AudioContext();
                 const durations = [];

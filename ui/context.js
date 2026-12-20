@@ -22,8 +22,8 @@ export function lessonSelection() {
   return '';
 }
 
-// Align against the whole available run of timed words, so a repeated word
-// resolves to the selected occurrence. A partial run must have a unique match.
+// Missing timings can occur anywhere, even between two timed words.
+// A timestamp is unambiguous only if its earliest and latest matches agree.
 function letters(text) {
   return text.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
 }
@@ -43,17 +43,24 @@ export function selectionWindow(context, words, selection) {
     if (word.start_ms < prev || word.end_ms <= word.start_ms) return null;
     prev = word.end_ms;
   }
-  const run = timed.map(w => letters(w.text));
-  let offset = -1;
-  for (let i = 0; i <= tokens.length - timed.length; i++) {
-    if (!run.every((text, j) => tokens[i + j].text === text)) continue;
-    if (offset !== -1) return null;
-    offset = i;
+  const earliest = [];
+  let pos = 0;
+  for (const word of timed) {
+    const text = letters(word.text);
+    while (pos < tokens.length && tokens[pos].text !== text) pos++;
+    if (pos === tokens.length) return null;
+    earliest.push(pos++);
   }
-  if (offset === -1) return null;
+  pos = tokens.length - 1;
+  for (let i = timed.length - 1; i >= 0; i--) {
+    const text = letters(timed[i].text);
+    while (tokens[pos].text !== text) pos--;
+    if (earliest[i] === pos) tokens[pos].timing = timed[i];
+    pos--;
+  }
   const selected = token => token.end > start && token.start < end &&
     letters(sentence.slice(Math.max(start, token.start), Math.min(end, token.end)));
-  const first = timed[tokens.findIndex(selected) - offset];
-  const last = timed[tokens.findLastIndex(selected) - offset];
-  return first && last ? { start_ms: first.start_ms, end_ms: last.end_ms } : null;
+  const span = tokens.filter(selected);
+  if (!span.length || span.some(token => !token.timing)) return null;
+  return { start_ms: span[0].timing.start_ms, end_ms: span.at(-1).timing.end_ms };
 }
