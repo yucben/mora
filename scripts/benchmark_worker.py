@@ -83,6 +83,7 @@ def benchmark(exe):
             print(mode, json.dumps(stats), result["text"])
             if not stats["cache_bytes"] or stats["word_errors"] > 3:
                 raise ValueError("Check the model cache and transcript")
+        return stats["cache_bytes"]
 
 
 if __name__ == "__main__":

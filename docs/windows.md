@@ -9,6 +9,7 @@ Use a Windows x64 developer machine with the Visual Studio C++ build tools, Wind
 ```powershell
 cargo test --workspace --locked
 .\packaging\worker\build.ps1
+python packaging/worker/package.py
 npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis --ci -- --locked
 ```
 
@@ -22,7 +23,13 @@ Get-FileHash .\Mora_*_x64-setup.exe -Algorithm SHA256
 
 ## Import and offline practice
 
-The installer carries a [PyInstaller directory](../packaging/worker/) containing the CPU transcriber, Python runtime, FFmpeg, yt-dlp, EJS and Deno. Keep the worker and its support files together. The Rust host starts one import at a time and uses a Windows job object to stop the worker and descendants when the window closes or an import times out.
+The small installer embeds a manifest for a separate [tools package](../packaging/worker/) containing the CPU transcriber, Python runtime, FFmpeg, yt-dlp, EJS and Deno. The GitHub preview has no public release mirror. Extract `mora-worker.tar.xz` from the matching **Mora-import-tools-windows-x64** artifact into `%USERPROFILE%\Downloads`. Keep the tar.xz file intact. The first new video lookup verifies the package, extracts it into private staging, checks every file and publishes it atomically. Reopening a saved video skips preparation.
+
+For a managed deployment set `MORA_WORKER_MIRROR` to the HTTPS URL of this exact archive at build time. `MORA_WORKER_SOURCE` at runtime can point to an HTTPS URL or absolute local archive path. An interrupted transfer can be retried by probing again. A changed or damaged worker is preserved in an unverified directory when replaced. Settings lets the learner remove a verified copy. Reuse the same `worker-package` directory on UI-only updates to keep the same tool identity. CI caches this directory by worker inputs and measures first use separately from updates.
+
+To build the previous full offline-tools installer after running `build.ps1`, set `$env:MORA_BUNDLE_WORKER = '1'` and pass `--config packaging/worker/full.json` before `--bundles`. Clear the variable before making a small installer.
+
+The Rust host starts one import at a time and uses a Windows job object to stop the worker and descendants when the window closes or an import times out.
 
 The first import downloads four [base.en files](https://huggingface.co/Systran/faster-whisper-base.en/tree/3d3d5dee26484f91867d81cb899cfcf72b96be6c) and verifies the size and SHA-256 of each. Downloaded files live in `%LOCALAPPDATA%\com.yucben.mora\models\base.en`. A retry reuses valid files. Saved clips in the sibling `clips` directory work offline. Check access to YouTube for video errors and Hugging Face for model errors. For microphone errors, check Windows microphone privacy settings and the WebView2 permission prompt.
 

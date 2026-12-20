@@ -74,6 +74,7 @@ export function refreshLabelStyle() {
 // ============================================================================
 const MESSAGES = {
   zh: {
+    'storage.coach': 'AI 精解设置',
     'app.title': 'Mora — 英语精听与极限背诵',
 
     // Topbar & Shell
@@ -83,6 +84,12 @@ const MESSAGES = {
     'topbar.noClipsFound': '未找到本地片段',
     'topbar.backendOffline': '本地服务未连接',
     'topbar.stageRailAria': '学习阶段',
+    'transcription.done': '整片转写 {percent}%',
+    'transcription.priority': '优先转写 {time}',
+    'transcription.resume': '继续转写',
+    'transcription.ready': '“{title}”已有句段可练',
+    'transcription.finished': '整片转写完成',
+    'transcription.pinFailed': '未能保存这句的练习版本',
     'progress.complete': '本句完成',
     'progress.unavailable': '无法读取进度',
     'progress.failed': '进度保存失败，请重新打开片段后再试。',
@@ -257,6 +264,9 @@ const MESSAGES = {
     'storage.cache': '临时缓存',
     'storage.trash': '回收站',
     'storage.external': '由桌面版管理',
+    'storage.tools': '离线资源 · 导入工具',
+    'storage.removeTools': '移除工具',
+    'storage.confirmTools': '下次解析新视频时需要重新获取导入工具。已有素材仍可离线练习。',
     'storage.remove': '移除模型',
     'storage.clear': '清理缓存',
     'storage.review': '查看回收站',
@@ -301,6 +311,21 @@ const MESSAGES = {
 
     // Stage 3: Deep Understanding
     'stage3.selectClipFirst': '请先选择一个精学片段。',
+    'dictionary.context': '语境义',
+    'dictionary.phrase': '短语词典义',
+    'dictionary.senses': '词典义',
+    'dictionary.lemma': '原形',
+    'dictionary.details': '更多释义',
+    'dictionary.close': '关闭释义',
+    'dictionary.play': '听美音',
+    'dictionary.replay': '听原句',
+    'dictionary.recording': '美式真人录音',
+    'dictionary.system': '系统美式语音',
+    'dictionary.unavailable': '设备上没有可用的美式语音。',
+    'dictionary.missing': '基础词典未收录这个词。',
+    'dictionary.error': '离线词典加载失败。',
+    'dictionary.sources': '词典与录音来源',
+    'dictionary.question': '追问这个词',
     'stage3.segHeading': '句段 #{id} · {start} – {end}',
     'stage3.replayBtn': '播放整句 (Tab)',
     'stage3.playSelection': '播放选文',
@@ -464,6 +489,7 @@ const MESSAGES = {
   },
 
   en: {
+    'storage.coach': 'AI coach settings',
     'app.title': 'Mora — Intensive Listening & Recitation',
 
     // Topbar & Shell
@@ -473,6 +499,12 @@ const MESSAGES = {
     'topbar.noClipsFound': 'No clips found',
     'topbar.backendOffline': 'Backend offline',
     'topbar.stageRailAria': 'Study stages',
+    'transcription.done': 'Transcribed {percent}%',
+    'transcription.priority': 'Next at {time}',
+    'transcription.resume': 'Resume transcription',
+    'transcription.ready': 'Start practicing “{title}”',
+    'transcription.finished': 'Transcription complete',
+    'transcription.pinFailed': 'Could not save this version of the segment',
     'progress.complete': 'Segment complete',
     'progress.unavailable': 'Progress unavailable',
     'progress.failed': 'Couldn’t save progress. Reopen the clip and try again.',
@@ -647,6 +679,9 @@ const MESSAGES = {
     'storage.cache': 'Temporary cache',
     'storage.trash': 'Trash',
     'storage.external': 'Managed in the desktop app',
+    'storage.tools': 'Offline resources · Import tools',
+    'storage.removeTools': 'Remove tools',
+    'storage.confirmTools': 'The next new video lookup will need a fresh copy of the tools. Saved lessons stay available offline.',
     'storage.remove': 'Remove model',
     'storage.clear': 'Clear cache',
     'storage.review': 'View Trash',
@@ -691,6 +726,21 @@ const MESSAGES = {
 
     // Stage 3: Deep Understanding
     'stage3.selectClipFirst': 'Select a clip first.',
+    'dictionary.context': 'In context',
+    'dictionary.phrase': 'Phrase senses',
+    'dictionary.senses': 'Dictionary senses',
+    'dictionary.lemma': 'Base form',
+    'dictionary.details': 'Details',
+    'dictionary.close': 'Close dictionary',
+    'dictionary.play': 'US audio',
+    'dictionary.replay': 'Replay segment',
+    'dictionary.recording': 'US recording',
+    'dictionary.system': 'US system voice',
+    'dictionary.unavailable': 'No local US voice available.',
+    'dictionary.missing': 'Word not in the offline dictionary.',
+    'dictionary.error': 'Could not load the offline dictionary.',
+    'dictionary.sources': 'Sources and licenses',
+    'dictionary.question': 'Ask about this word',
     'stage3.segHeading': 'Segment #{id} · {start} – {end}',
     'stage3.replayBtn': 'Play sentence (Tab)',
     'stage3.playSelection': 'Play selection',

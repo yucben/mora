@@ -768,12 +768,19 @@ def verify_slice_during_import(page, base_url: str) -> None:
     start = page.get_by_test_id("slice-start-select")
     end = page.get_by_test_id("slice-end-select")
     title = page.get_by_test_id("slice-title-input")
+    # Keep interception active as the real clip detail starts loading.
+    # Removing the final one-shot route mid-fetch can stall that request.
+    index = base_url + "/api/clips"
+    library = page.request.get(index).json()["library_key"]
+    def list_clips(route):
+        route.fulfill(json={"clips": clips, "library_key": library})
+    page.route(index, list_clips)
+
     # Each edit must cancel auto-selection on its own. Use real, loadable clip
     # details so a mistaken switch cannot be masked by a failed clip request.
     for edit in ("start", "end", "title", "late-title", "empty", "stale-list", "bad-detail"):
         clear_study_session(page)
         clips = [] if edit == "empty" else [original]
-        page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         page.goto(base_url)
         page.get_by_test_id("toggle-import-btn").click()
         page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
@@ -798,7 +805,6 @@ def verify_slice_during_import(page, base_url: str) -> None:
         if edit == "bad-detail":
             page.route(f"**/api/clips/{imported['id']}", lambda route: route.fulfill(
                 json={}), times=1)
-        page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         done = {"status": "done", "clip": imported}
         if edit == "late-title":
             # Hold the real detail request after the list refresh, then edit the original slice.
@@ -841,6 +847,7 @@ def verify_slice_during_import(page, base_url: str) -> None:
             if edit == "late-title":
                 expect(title).to_be_focused()
                 assert title.evaluate("input => [input.selectionStart, input.selectionEnd]") == [3, 11]
+    page.unroute(index, list_clips)
 
 
 def verify_microphone(page, base_url: str) -> None:

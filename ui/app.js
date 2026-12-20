@@ -1,9 +1,11 @@
+import { createCoach, showCoachSettings } from './coach.js';
 import { showStorage } from './storage.js';
 // Mora — Minimalist Geek Single-Window UI
 // Vanilla ES2022, zero external dependencies, 100% offline local.
 
 import { lessonSelection, selectionWindow } from './context.js';
 import { questionPanel } from './questions.js';
+import { attachDictionary, stopWord } from './word-card.js';
 import { showStudyNotes } from './notes.js';
 import {
   getLocale,
@@ -64,6 +66,7 @@ const state = {
   speed: 1.0,
 
   // Stage 1: Clip slicing & preview
+  previewSlice: false,
   sliceStartId: null,
   sliceEndId: null,
   sliceTitle: '',
@@ -542,6 +545,7 @@ class AudioEngine {
   }
 
   stopNative(resetOffset = false) {
+    stopWord();
     // A play request may still be resuming the context, fetching or decoding.
     this.playSeq++;
     if (this.source) {
@@ -1181,7 +1185,7 @@ function getMainWaveformPeaks() {
 
 function computeStage1SliceBand() {
   if (state.stage !== 1 || !state.clip || !state.clip.duration_ms) return null;
-  if (state.practiceRange) {
+  if (state.practiceRange && !state.previewSlice) {
     const { startMs, endMs } = state.practiceRange;
     return { start: startMs / state.clip.duration_ms, end: endMs / state.clip.duration_ms };
   }
@@ -1332,19 +1336,10 @@ let pendingJump = null;
 
 function waitForTranscript(startMs, endMs, backward, retry) {
   const at = transcriptionGap(state.clip, startMs, endMs, backward);
-  if (at === null || typeof prioritizeTranscript !== 'function') return false;
+  if (at === null) return false;
   pendingJump = { at, retry };
-  void prioritizeTranscript(at).then(ready => {
-    if (ready && pendingJump?.retry === retry) onTranscriptReady(at);
-  });
+  void resumeTranscript();
   return true;
-}
-
-function onTranscriptReady(startMs) {
-  if (pendingJump?.at !== startMs) return;
-  const { retry } = pendingJump;
-  pendingJump = null;
-  retry();
 }
 
 function onTranscriptUpdated() {
@@ -1352,6 +1347,11 @@ function onTranscriptUpdated() {
   const segments = state.clip.segments;
   if (!segments.some(s => s.id === state.sliceStartId)) state.sliceStartId = segments[0]?.id;
   if (!segments.some(s => s.id === state.sliceEndId)) state.sliceEndId = segments.at(-1)?.id;
+  if (!pendingJump) return;
+  const { at, retry } = pendingJump;
+  if (transcriptionGap(state.clip, at, at + 1) !== null) return;
+  pendingJump = null;
+  retry();
 }
 
 function practiceRange(range, jumpMs = null) {
@@ -1368,6 +1368,7 @@ function practiceRange(range, jumpMs = null) {
   if (index < 0) return setStatus(t('range.empty'), 'info');
 
   state.practiceRange = range;
+  state.previewSlice = false;
   state.rangeEdit = null;
   state.stage = saved?.stage ?? 2;
   if (state.stage === 4) {
@@ -1387,6 +1388,7 @@ function seekPreview(targetMs) {
   if (index < 0) return setStatus(t('range.empty'), 'info');
   const { first, last } = rangeBounds(clip.segments, state.practiceRange);
   if (index < first || index > last) state.practiceRange = null;
+  state.previewSlice = false;
   state.rangeEdit = null;
   goToSegment(index, { force: true, autoPlay: true });
 }
@@ -1427,6 +1429,7 @@ function rangeForm(clip) {
   preset.value = String(state.rangeEdit?.index ?? options.findIndex(o => sameRange(o.range, current)));
   function edit(index) {
     pendingJump = null;
+    renderTranscription();
     state.ytImport.autoSelect = false;
     preset.value = String(index);
     state.rangeEdit = { start: start.value, end: end.value, index };
@@ -1462,8 +1465,19 @@ function rangeForm(clip) {
   ]);
 }
 
+// Bind writes to the library that supplied this snapshot, even across host restarts.
+function clipProgress(data) {
+  return data.progress && data.library_key ? { ...data.progress, library_key: data.library_key } : null;
+}
+
 function rememberPosition() {
   state.session.remember(state.clip, currentSegment(), state.stage, state.practiceRange);
+  const key = state.progress?.keys[state.segmentIdx];
+  if (state.stage !== 1 && state.clip?.transcription && key) {
+    void apiJson('/api/clips/' + enc(state.clip.id) + '/practice', {
+      method: 'PUT', body: JSON.stringify({ library_key: state.progress.library_key, key }),
+    }).catch(() => setStatus(t('transcription.pinFailed'), 'error'));
+  }
 }
 
 async function selectClip(clipId, opts = {}) {
@@ -1494,10 +1508,8 @@ async function selectClip(clipId, opts = {}) {
     audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
-    // A later list refresh can point to a different library at the same address.
-    state.progress = data.progress && data.library_key
-      ? { ...data.progress, library_key: data.library_key }
-      : null;
+    state.progress = clipProgress(data);
+    watchTranscript(opts.transcriptionJob);
     selection.loading = false;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
     state.blindspots = Array.isArray(data.blindspots) ? data.blindspots : [];
@@ -1509,6 +1521,7 @@ async function selectClip(clipId, opts = {}) {
     }
     pendingJump = null;
     state.practiceRange = saved?.range ?? null;
+    state.previewSlice = false;
     state.rangeEdit = null;
     state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
@@ -1604,6 +1617,7 @@ async function setStage(nextStage) {
   }
 
   if (state.stage === 3 || s === 3) audio.stopNative(true);
+  if (s === 3) state.coach = { key: null };
   state.stage = s;
   rememberPosition();
   renderAll();
@@ -1712,6 +1726,7 @@ async function loadStageResources() {
             if (state.stage === 3) {
               renderStage3Context();
               renderStage3Coach();
+              onlineCoach.prepare();
             }
           }
         })
@@ -2383,7 +2398,120 @@ function syncTransportUi() {
   dom.playToggleBtn.classList.toggle('is-playing', audio.isPlaying);
 }
 
+// Transcription follows the active source independently of the import panel.
+// Closing that panel or changing stages must never stop the local worker.
+let transcription = null;
+
+function transcriptionLabel(clip) {
+  const plan = clip?.transcription;
+  if (!plan || !clip.duration_ms) return '';
+  const done = plan.completed.reduce((sum, index) =>
+    sum + Math.min(plan.batch_ms, clip.duration_ms - index * plan.batch_ms), 0);
+  return t('transcription.done', { percent: Math.floor(100 * done / clip.duration_ms) });
+}
+
+function renderTranscription() {
+  const button = document.getElementById('transcription');
+  const clip = state.clip;
+  button.hidden = !clip?.transcription || clip.transcript_complete;
+  if (button.hidden) return;
+  const paused = transcription?.paused;
+  const position = pendingJump?.at;
+  button.disabled = !paused;
+  const action = paused ? t('transcription.resume')
+    : position != null ? t('transcription.priority', { time: formatMs(position) }) : '';
+  button.textContent = [transcriptionLabel(clip), action].filter(Boolean).join(' · ');
+}
+
+function watchTranscript(job) {
+  clearTimeout(transcription?.timer);
+  transcription = null;
+  if (state.clip?.transcription && !state.clip.transcript_complete) {
+    transcription = { clip: state.clip, libraryKey: state.libraryKey, paused: false };
+    void pollTranscript(transcription, job);
+  }
+}
+
+async function resumeTranscript() {
+  if (!transcription) return;
+  clearTimeout(transcription.timer);
+  transcription = { ...transcription, jobId: null, paused: false };
+  renderTranscription();
+  await pollTranscript(transcription);
+}
+
+async function pollTranscript(watch, job) {
+  const { clip } = watch;
+  const current = () => transcription === watch && state.clip === clip;
+  if (!current()) return;
+  try {
+    if (!job) {
+      job = watch.jobId
+        ? await api.getYoutubeImportJob(watch.jobId)
+        : await apiJson('/api/clips/' + enc(clip.id) + '/transcription', {
+            method: 'POST', body: JSON.stringify({ library_key: watch.libraryKey, priority_ms: pendingJump?.at ?? null }),
+          });
+    }
+    if (!current()) return;
+    if (job.status !== 'running' || job.published_batches > clip.transcription.completed.length) {
+      await refreshTranscript(watch);
+      if (!current() || clip.transcript_complete) return;
+    }
+    if (job.status !== 'running') throw new Error(job.error);
+    watch.jobId = job.job_id;
+    watch.timer = setTimeout(() => pollTranscript(watch), YT_POLL_INTERVAL_MS);
+  } catch {
+    if (current()) {
+      watch.paused = true;
+      renderTranscription();
+    }
+  }
+}
+
+async function refreshTranscript(watch) {
+  const { clip } = watch;
+  while (state.progressWrite) await state.progressWrite;
+  const previous = state.progress;
+  const data = await api.getClip(clip.id);
+  if (transcription !== watch || state.clip !== clip) return;
+  if (!data.library_key || data.library_key !== watch.libraryKey) throw new Error('Library changed');
+  if (state.progressWrite || previous !== state.progress) return refreshTranscript(watch);
+
+  // Keep the active object alive for playback, microphone and editing callbacks.
+  const active = currentSegment();
+  const key = previous?.keys[state.segmentIdx];
+  const index = key && data.progress ? data.progress.keys.indexOf(key)
+    : data.clip.segments.findIndex(s => s.id === active.id);
+  if (index < 0 || data.clip.segments[index].text !== active.text) throw new Error();
+  const neighbors = () => [clip.segments[state.segmentIdx - 1]?.id, clip.segments[state.segmentIdx + 1]?.id].join('/');
+  const oldContext = neighbors();
+  data.clip.segments[index] = Object.assign(active, data.clip.segments[index]);
+  Object.assign(clip, data.clip);
+  state.segmentIdx = index;
+  state.progress = clipProgress(data);
+  const row = state.clips.find(c => c.id === clip.id);
+  if (row) Object.assign(row, {
+    transcription: clip.transcription, segment_count: clip.segments.length, progress: data.progress,
+  });
+  if (oldContext !== neighbors() && typeof onTranscriptContextChanged === 'function') onTranscriptContextChanged();
+  onTranscriptUpdated();
+  updateShellHeaderAndTelemetry();
+  if (state.stage === 1) {
+    const saved = captureEditableFocus();
+    const scroll = dom.stageViewport.scrollTop;
+    const list = document.querySelector('.seg-preview-list')?.scrollTop;
+    renderStageContent();
+    restoreEditableFocus(saved);
+    dom.stageViewport.scrollTop = scroll;
+    if (list) document.querySelector('.seg-preview-list')?.scrollTo(0, list);
+  } else if (state.stage === 3 && oldContext !== neighbors()) {
+    renderStage3Context();
+  }
+  if (clip.transcript_complete) setStatus(t('transcription.finished'), 'ok');
+}
+
 function renderProgress() {
+  renderTranscription();
   const { progress, stage, segmentIdx } = state;
   dom.progress.hidden = !stageNames[stage] || !currentSegment();
   if (dom.progress.hidden) return;
@@ -2595,6 +2723,7 @@ function hideTranslation() {
 
 function renderStageContent() {
   hideTranslation();
+  stopWord();
   const prevChaptersScroll =
     state.stage === 1
       ? document.querySelector('[data-testid="yt-chapters-list"]')?.scrollTop ?? null
@@ -2620,11 +2749,22 @@ function isYtImportRunning() {
   return state.ytImport.job?.status === 'running';
 }
 
+function openCoachSettings() {
+  audio.stopAll();
+  showCoachSettings(dom.settings, {
+    el, apiJson,
+    onSave: () => {
+      onlineCoach.reset();
+      onTranscriptContextChanged();
+    },
+  });
+}
+
 function openSettings() {
   hideTranslation();
   audio.stopAll();
   showStorage(dom.settings, {
-    el, apiJson,
+    el, apiJson, openCoachSettings,
     openTrash: () => {
       state.trash = null;
       toggleTrash();
@@ -2662,6 +2802,7 @@ async function removeFromLibrary(ids) {
     pendingJump = null;
     state.practiceRange = null;
     state.clip = null;
+    watchTranscript();
     state.clipWaveformPeaks = [];
     state.segmentWaveform = null;
     state.blindspots = [];
@@ -2894,6 +3035,7 @@ function libraryEntry(clip) {
       el('span', { className: 'clip-row-title', text: title, title }),
       el('span', { className: 'clip-row-source', text: source + ' · ' + formatDurationShort(clip.duration_ms) }),
       el('span', { className: 'muted-note', text: lastStudyLabel(study) }),
+      clip.transcription ? el('span', { className: 'muted-note', text: transcriptionLabel(clip) }) : null,
       el('span', { className: 'clip-progress', text: formatClipProgress(clip.progress) }),
     ]),
   ]);
@@ -3066,7 +3208,7 @@ function renderStage1() {
     const sliceEnd = segs.findIndex(s => s.id === state.sliceEndId);
     const { first, last } = rangeBounds(segs, state.practiceRange);
     segs.forEach((s, idx) => {
-      const inSlice = state.practiceRange ? idx >= first && idx <= last : idx >= sliceStart && idx <= sliceEnd;
+      const inSlice = state.practiceRange && !state.previewSlice ? idx >= first && idx <= last : idx >= sliceStart && idx <= sliceEnd;
       const durSec = Math.max(0, (s.original_end_ms - s.original_start_ms) / 1000).toFixed(1);
       segList.appendChild(
         el(
@@ -3077,6 +3219,7 @@ function renderStage1() {
             'aria-current': String(idx === state.segmentIdx),
             onClick: () => {
               if (idx < first || idx > last) state.practiceRange = null;
+              state.previewSlice = false;
               state.rangeEdit = null;
               goToSegment(idx, { force: true });
             },
@@ -3108,6 +3251,7 @@ function renderStage1() {
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceStartId = Number(e.target.value);
           if (sliceEnd < e.target.selectedIndex) state.sliceEndId = state.sliceStartId;
           renderStageContent();
@@ -3129,6 +3273,7 @@ function renderStage1() {
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceEndId = Number(e.target.value);
           if (sliceStart > e.target.selectedIndex) state.sliceStartId = state.sliceEndId;
           renderStageContent();
@@ -3667,7 +3812,7 @@ async function finalizeYoutubeImportDone(job) {
 
   let openFailed = false;
   if (state.stage === 1 && targetClipId && yt.autoSelect) {
-    const opened = await selectClip(targetClipId, { fromImport: true });
+    const opened = await selectClip(targetClipId, { fromImport: true, transcriptionJob: job.published_batches ? job : null });
     openFailed = opened === false && yt.autoSelect;
   }
   // Editing a slice can cancel auto-selection while details are loading.
@@ -3678,6 +3823,7 @@ async function finalizeYoutubeImportDone(job) {
   }
   const message = openFailed ? 'status.ytOpenFailed'
     : refreshFailed ? 'status.ytRefreshFailed'
+    : job.published_batches && job.status !== 'done' ? 'transcription.ready'
     : job.stage === 'saved' ? 'status.ytSaved' : 'status.ytImportDone';
   setStatus(t(message, { title: targetTitle }), openFailed || refreshFailed ? 'info' : 'ok', 6000);
 }
@@ -3730,7 +3876,7 @@ async function pollYoutubeImportJob(jobId) {
     yt.pollErrorCount = 0;
     yt.job = nextJob;
 
-    if (nextJob.status === 'done') {
+    if (nextJob.status === 'done' || nextJob.published_batches) {
       await finalizeYoutubeImportDone(nextJob);
       return;
     }
@@ -4224,6 +4370,7 @@ function renderStage3() {
   renderStage3Context();
   renderStage3Coach();
   renderStage3Blindspots();
+  attachDictionary(root, { el, audio, onQuestion: root.onQuestion });
 }
 
 function extractWeakFormPhrase(item) {
@@ -4270,6 +4417,28 @@ function buildHighlightedTextNodes(text, weakPhrases) {
   }
   return nodes;
 }
+
+const onlineCoach = createCoach({
+  state, el, apiJson, currentLesson, openSettings: openCoachSettings,
+  update(data) {
+    // Keep the learner's selection, comment and checkboxes during generation.
+    const options = document.getElementById('note-options');
+    if (!options) return;
+    let translation = document.querySelector('#deep-context-card .note-translation');
+    if (!translation) {
+      translation = el('div', { className: 'note-translation', dataset: { studyText: true } });
+      options.before(translation);
+    }
+    translation.textContent = data.translation;
+    const input = options.querySelector('input[name=translation]');
+    if (input) input.value = data.translation;
+    else options.querySelector('.note-extras').before(
+      includeOption('translation', data.translation, t('notes.translation'), true)
+    );
+    renderStage3Coach();
+    updateSaveNoteButton();
+  },
+});
 
 function currentLesson() {
   return state.coach.key === segKey() ? state.coach.data : null;
@@ -4402,12 +4571,13 @@ function openStudyNotes() {
 function renderStage3Context() {
   const card = document.getElementById('deep-context-card');
   if (!card) return;
-  // Preserve a draft through locale switches and arriving transcript batches.
-  const draft = card.querySelector('#note-options textarea');
-  if (draft) card.commentDraft = draft.value;
-  const savedRange = card.lessonKey && card.lessonKey === currentLesson()?.lesson_key
-    ? noteSelection() : null;
-  card.lessonKey = currentLesson()?.lesson_key;
+  // A transcript update may render a loading state between two lessons.
+  // Keep the draft on this card only. Navigation mounts a fresh card.
+  const previous = card.querySelector('#note-options');
+  if (previous) {
+    previous.savedRange = noteSelection() || null;
+    card.draft = previous;
+  }
   card.replaceChildren();
 
   const seg = currentSegment();
@@ -4470,10 +4640,20 @@ function renderStage3Context() {
   );
   if (translation) card.append(el('div', { className: 'note-translation', dataset: { studyText: true }, text: translation }));
   const options = renderNoteOptions(translation);
-  options.savedRange = savedRange;
-  if (card.commentDraft) {
-    options.querySelector('textarea').value = card.commentDraft;
-    options.open = true;
+  options.segmentKey = segKey();
+  options.sentence = sentence;
+  const draft = card.draft;
+  card.draft = null;
+  if (draft?.segmentKey === options.segmentKey) {
+    options.querySelector('textarea').value = draft.querySelector('textarea').value;
+    options.open = draft.open;
+    if (draft.sentence === sentence) {
+      const range = draft.savedRange;
+      if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
+      const translated = options.querySelector('[name=translation]');
+      if (translated) translated.checked = draft.querySelector('[name=translation]')?.checked ?? true;
+      if (coach) options.querySelector('.note-extras').replaceWith(draft.querySelector('.note-extras'));
+    }
   }
   card.append(options);
   updateSaveNoteButton();
@@ -4584,7 +4764,8 @@ function renderStage3Coach() {
       explanations.push(data.summary);
       notesBody.appendChild(el('div', { className: 'coach-summary', text: data.summary }));
     }
-    const items = [...(data.explanations || [])];
+    const items = data.ai_ready ? [] : [...(data.explanations || [])];
+    if (data.ai_ready) explanations.push(...data.explanations.filter(Boolean), ...data.examples);
     for (const c of data.collocations || []) {
       items.push(
         typeof c === 'string'
@@ -4631,11 +4812,28 @@ function renderStage3Coach() {
 
   const extras = document.querySelector('#note-options .note-extras');
   if (data && extras) {
+    // A locale switch changes labels but preserves the order of this report.
+    // A new report can change the order, so match only unchanged content.
+    const choice = (input, i, report) => {
+      if (input.name === 'answer') {
+        const { question, answer } = report.answers[input.value];
+        return JSON.stringify([question, answer]);
+      }
+      return extras.report === data ? i : 'explanation:' + input.value;
+    };
+    const checked = new Set();
+    extras.querySelectorAll('input').forEach((input, i) => {
+      if (input.checked) checked.add(choice(input, i, extras.report));
+    });
     extras.replaceChildren(
       ...[...explanations, ...weakExplanations].map(text => includeOption('explanation', text, text)),
       ...(data.answers || []).map(({ question }, i) => includeOption('answer', i, question)),
     );
-    for (const example of data.examples || []) {
+    extras.querySelectorAll('input').forEach((input, i) => {
+      input.checked = checked.has(choice(input, i, data));
+    });
+    extras.report = data;
+    for (const example of data.ai_ready ? [] : data.examples || []) {
       notesBody.append(el('p', { lang: 'en', dataset: { studyExample: true }, text: example }));
     }
     for (const { question, answer } of data.answers || []) {
@@ -4650,6 +4848,7 @@ function renderStage3Coach() {
     item.dataset.studyText = 'true';
   }
   document.querySelector('.lesson-questions').sync(data, extras);
+  onlineCoach.render();
 }
 
 function renderStage3Blindspots() {
@@ -5610,6 +5809,7 @@ function executePaletteCommand(cmd) {
 // Shell Controls & Global Conflict-Free Keyboard Map
 // ============================================================================
 function bindShellEvents() {
+  document.getElementById('transcription').addEventListener('click', resumeTranscript);
   if (!supportsFieldSizing) {
     window.addEventListener('resize', () => autoResizeTextarea(document.getElementById('dictation-input')));
   }
@@ -5831,7 +6031,7 @@ function bindGlobalKeyboard() {
       const target = e.target;
       const inDictation = target && target.id === 'dictation-input';
       const inAuxiliaryForm =
-        target && !inDictation && Boolean(target.closest('.deep-context-card, .lesson-questions, .blindspot-form, .slice-form, .import-panel'));
+        target && !inDictation && Boolean(target.closest('.deep-context-card, .lesson-questions, .word-card, .blindspot-form, .slice-form, .import-panel'));
       if (inDictation || (state.stage >= 2 && !inAuxiliaryForm)) {
         e.preventDefault();
         audio.replay();

@@ -6,13 +6,14 @@ function size(bytes) {
   return (bytes / 1048576).toFixed(2) + ' MiB';
 }
 
-export function showStorage(dialog, { el, apiJson, openTrash }) {
+export function showStorage(dialog, { el, apiJson, openTrash, openCoachSettings }) {
   const button = (key, onClick) => el('button', { type: 'button', className: 'btn', text: t(key), onClick });
   const list = el('div', { className: 'notes-list storage-list' });
   const message = el('p', { role: 'status', className: 'muted-note' });
   const close = button('notes.close', () => dialog.close());
   dialog.replaceChildren(el('div', { className: 'section-head' }, [
-    el('h2', { id: 'storage-title', className: 'section-title', text: t('storage.title') }), close,
+    el('h2', { id: 'storage-title', className: 'section-title', text: t('storage.title') }),
+    el('div', { className: 'section-head-actions' }, [button('storage.coach', openCoachSettings), close]),
   ]), list);
   dialog.showModal();
   refresh();
@@ -36,6 +37,7 @@ export function showStorage(dialog, { el, apiJson, openTrash }) {
       const rows = [
         row('learning', usage.learning),
         row('model', usage.model, 'remove'),
+        ...(usage.tools == null ? [] : [row('tools', usage.tools, 'removeTools')]),
         row('cache', usage.cache, 'clear'),
         row('trash', usage.trash, 'review'),
       ];
@@ -66,10 +68,10 @@ export function showStorage(dialog, { el, apiJson, openTrash }) {
           manage.disabled = false;
           manage.focus();
         });
-        const confirm = button('storage.remove', () => refresh(key));
+        const confirm = button('storage.' + action, () => refresh(key));
         confirm.classList.add('btn-danger-active');
         const prompt = el('div', { className: 'storage-confirm' }, [
-          el('p', { text: t('storage.confirm') }),
+          el('p', { text: t(key === 'tools' ? 'storage.confirmTools' : 'storage.confirm') }),
           el('div', { className: 'section-head' }, [confirm, cancel]),
         ]);
         manage.disabled = true;

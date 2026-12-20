@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use study_core::audio::{
     analyze_fluency_with_rates, extract_waveform_peaks, render_loop_wav,
 };
-use study_core::cues::{build_recall_cues, count_words, hint_for_level, DeepCoach, OfflineHeuristicCoach};
+use study_core::cues::{build_recall_cues, count_words, hint_for_level, OfflineHeuristicCoach};
 use study_core::diff::grade_dictation;
 use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport, LoopWindow};
 use study_core::store::{ClipStore, TrashItem};
@@ -21,6 +21,7 @@ pub struct AppContext {
     pub store: ClipStore,
     pub ui_dir: PathBuf,
     pub coach: OfflineHeuristicCoach,
+    pub(crate) online: crate::coach::Coach,
     pub importer: ImportManager,
 }
 
@@ -42,6 +43,7 @@ impl AppContext {
         let store = ClipStore::new(data_dir);
         let importer = ImportManager::new(store.clone(), import_config);
         Self {
+            online: crate::coach::Coach::new(store.clips_root()),
             store,
             ui_dir,
             coach: OfflineHeuristicCoach::from_optional_config(config_path),
@@ -111,6 +113,8 @@ pub enum Route {
         seg_id: u32,
         level: u8,
     },
+    Transcribe { id: ClipId },
+    RememberPractice { id: ClipId },
     SetProgress { id: ClipId },
     GradeSegment {
         id: ClipId,
@@ -120,6 +124,8 @@ pub enum Route {
         id: ClipId,
         seg_id: u32,
     },
+    CoachSettings,
+    Ask { id: ClipId, seg_id: u32 },
     SegmentCoach {
         id: ClipId,
         seg_id: u32,
@@ -347,8 +353,22 @@ fn is_valid_job_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+pub fn dictionary_asset_type(path: &str) -> Option<&'static str> {
+    match path {
+        "assets/dictionary.json" => Some("application/json; charset=utf-8"),
+        "assets/dictionary.txt" => Some("text/plain; charset=utf-8"),
+        "assets/En-us-go.ogg" | "assets/En-us-late.ogg" | "assets/En-us-mean.ogg"
+        | "assets/En-us-run.ogg" | "assets/En-us-running.ogg" | "assets/En-us-you.ogg" => {
+            Some("audio/ogg")
+        }
+        _ => None,
+    }
+}
+
 fn static_content_type(filename: &str) -> Option<&'static str> {
-    if filename.ends_with(".html") {
+    if let Some(mime) = dictionary_asset_type(filename) {
+        Some(mime)
+    } else if filename.ends_with(".html") {
         Some("text/html; charset=utf-8")
     } else if filename.ends_with(".css") {
         Some("text/css; charset=utf-8")
@@ -403,7 +423,7 @@ fn is_safe_static_path(rel_path: &str) -> bool {
 
     is_safe_static_segment(first)
         && is_safe_static_segment(filename)
-        && static_content_type(filename).is_some()
+        && static_content_type(rel_path).is_some()
 }
 
 /// Parses and validates an HTTP method + raw URL into a strongly typed `Route`.
@@ -474,6 +494,12 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 level: parse_u8_range(&query, "level", 1, 1, 4)?,
             })
         }
+        (HttpMethod::Post, ["api", "clips", id, "transcription"]) => Ok(Route::Transcribe {
+            id: parse_clip_id(id)?,
+        }),
+        (HttpMethod::Put, ["api", "clips", id, "practice"]) => Ok(Route::RememberPractice {
+            id: parse_clip_id(id)?,
+        }),
         (HttpMethod::Put, ["api", "clips", id, "progress"]) => Ok(Route::SetProgress {
             id: parse_clip_id(id)?,
         }),
@@ -489,7 +515,12 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 seg_id: parse_seg_id(seg_id)?,
             })
         }
-        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "coach"]) => {
+        (HttpMethod::Get | HttpMethod::Put, ["api", "coach"]) => Ok(Route::CoachSettings),
+        (HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "ask"]) => Ok(Route::Ask {
+            id: parse_clip_id(id)?,
+            seg_id: parse_seg_id(seg_id)?,
+        }),
+        (HttpMethod::Get | HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "coach"]) => {
             Ok(Route::SegmentCoach {
                 id: parse_clip_id(id)?,
                 seg_id: parse_seg_id(seg_id)?,
@@ -560,14 +591,6 @@ struct GradeRequest {
     hypothesis: String,
     #[serde(default)]
     auto_record_blindspots: bool,
-}
-
-#[derive(Serialize)]
-struct Lesson {
-    #[serde(flatten)]
-    report: study_core::model::CoachReport,
-    context: study_core::context::SentenceContext,
-    translation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -901,6 +924,41 @@ pub fn dispatch(
                 },
             )
         }
+        Route::Transcribe { id } => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request {
+                library_key: String,
+                priority_ms: Option<u32>,
+            }
+            let Ok(req) = serde_json::from_slice::<Request>(body) else {
+                return HttpResponse::error(400, "Invalid transcription request");
+            };
+            if req.library_key != ctx.store.library_key() {
+                return HttpResponse::error(409, "study library changed");
+            }
+            match ctx.importer.transcribe(id, req.priority_ms) {
+                Ok(job) => HttpResponse::json(202, &job),
+                Err(e) => HttpResponse::from_import_error(e),
+            }
+        }
+        Route::RememberPractice { id } => {
+            #[derive(Deserialize)]
+            struct Request {
+                library_key: String,
+                key: String,
+            }
+            let Ok(req) = serde_json::from_slice::<Request>(body) else {
+                return HttpResponse::error(400, "Expected a segment key");
+            };
+            if req.library_key != ctx.store.library_key() {
+                return HttpResponse::error(409, "study library changed");
+            }
+            match ctx.store.remember_practice(&id, &req.key) {
+                Ok(()) => HttpResponse::json(200, &true),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
+        }
         Route::SetProgress { id } => {
             #[derive(Deserialize)]
             struct Change {
@@ -960,28 +1018,9 @@ pub fn dispatch(
             };
             HttpResponse::json(200, &build_recall_cues(seg))
         }
-        Route::SegmentCoach { id, seg_id } => {
-            let clip = match ctx.store.load_clip(&id) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let context = match clip.sentence_context(seg_id) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let segment = study_core::model::Segment {
-                id: seg_id,
-                text: context.sentence.clone(),
-                original_start_ms: context.start_ms,
-                original_end_ms: context.end_ms,
-                ..clip.segment(seg_id).expect("validated by sentence_context").clone()
-            };
-            HttpResponse::json(200, &Lesson {
-                report: ctx.coach.analyze_segment(&segment),
-                translation: ctx.store.context_translation(&clip, seg_id, &context),
-                context,
-            })
-        }
+        Route::CoachSettings => ctx.online.settings((*method == HttpMethod::Put).then_some(body)),
+        Route::Ask { id, seg_id } => crate::coach::respond(ctx, id, seg_id, false, Some(body)),
+        Route::SegmentCoach { id, seg_id } => crate::coach::respond(ctx, id, seg_id, *method == HttpMethod::Post, None),
         Route::ListNotes => match ctx.store.list_notes() {
             Ok(notes) => HttpResponse::json(200, &NotesResponse { notes }),
             Err(e) => HttpResponse::from_core_error(e),
@@ -1240,6 +1279,7 @@ print(json.dumps({
         .unwrap();
 
         let detail = ClipDetail {
+            transcription: None,
             origin: None,
             transcript_complete: true,
             youtube: None,
@@ -1329,6 +1369,20 @@ print(json.dumps({
         let current = detail(&b);
         assert_eq!(old["progress"]["keys"], current["progress"]["keys"]);
         assert_ne!(old["library_key"], current["library_key"]);
+
+        for (method, path, mut request) in [
+            (HttpMethod::Put, "/api/clips/sample-clip/practice",
+                serde_json::json!({"key": old["progress"]["keys"][0]})),
+            (HttpMethod::Post, "/api/clips/sample-clip/transcription",
+                serde_json::json!({"priority_ms": 100})),
+        ] {
+            let send = |body: &serde_json::Value| {
+                dispatch(&b, &method, path, &serde_json::to_vec(body).unwrap(), None).status
+            };
+            assert_eq!(send(&request), 400);
+            request["library_key"] = old["library_key"].clone();
+            assert_eq!(send(&request), 409);
+        }
 
         let put = |request: &serde_json::Value| {
             let body = serde_json::to_vec(request).unwrap();
@@ -1822,6 +1876,7 @@ print(json.dumps({
             worker_cmd: Some(worker_path),
             desktop_data: None,
             desktop_scratch: None,
+            tools: None,
             probe_timeout,
             import_timeout,
         };
@@ -2491,6 +2546,13 @@ sys.exit("reached end of recording")
             Route::StaticAsset("fonts/geist-latin.woff2".into())
         );
 
+        for resource in ["dictionary.json", "dictionary.txt", "En-us-running.ogg"] {
+            let path = format!("assets/{resource}");
+            assert_eq!(
+                parse_route(&HttpMethod::Get, &format!("/{path}")).unwrap(),
+                Route::StaticAsset(path)
+            );
+        }
         let oversized_path = format!("/assets/{}.png", "a".repeat(93));
         let rejected = [
             "/assets/../index.html",
@@ -2500,6 +2562,9 @@ sys.exit("reached end of recording")
             "/assets/sub/deep.png",
             "/api/health.png",
             "/assets/shell.sh",
+            "/assets/missing.ogg",
+            "/fonts/En-us-run.ogg",
+            "/assets/private.txt",
             "/assets/",
             "//assets/favicon-32.png",
             "/assets//favicon-32.png",

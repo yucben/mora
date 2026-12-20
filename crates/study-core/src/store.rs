@@ -146,6 +146,9 @@ impl ClipStore {
             source.has_video = source.has_video && self.clip_dir(id).join("video.mp4")
                 .symlink_metadata().is_ok_and(|meta| meta.is_file());
         }
+        if detail.id == *id && detail.transcription.is_some() {
+            self.restore_practiced(&mut detail);
+        }
         Ok(detail)
     }
 
@@ -373,6 +376,7 @@ impl ClipStore {
         origin.offset_ms = origin.offset_ms.checked_add(base_start_ms)
             .ok_or_else(|| CoreError::InvalidParameter("invalid source offset".into()))?;
         let new_detail = ClipDetail {
+            transcription: None,
             origin: Some(origin),
             transcript_complete: parent.transcript_complete,
             youtube: None,
@@ -628,6 +632,7 @@ mod tests {
         fs::write(clip_dir.join("audio.wav"), encode_wav_16bit(&samples, sr)).unwrap();
 
         let detail = ClipDetail {
+            transcription: None,
             origin: None,
             transcript_complete: true,
             youtube: None,
@@ -1191,6 +1196,72 @@ mod tests {
         assert_eq!(store.progress(&snapshot).unwrap().summary.blind_dictation, 1);
         assert!(store.set_complete(&child, &key, BlindDictation, true).is_err());
         assert_eq!(fs::read(&descriptor).unwrap(), replacement);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn practice_and_priority_survive_restore_without_claiming_unrelated_files() {
+        let (dir, store) = make_temp_store("transcription-trash");
+        seed_test_clip(&dir, "source");
+        let id = ClipId::parse("source").unwrap();
+        let mut clip = store.load_clip(&id).unwrap();
+        clip.transcription = Some(crate::model::Transcription { batch_ms: 1000, completed: vec![0] });
+        clip.transcript_complete = false;
+        fs::write(dir.join("source/segments.json"), serde_json::to_vec(&clip).unwrap()).unwrap();
+        let key = store.progress(&clip).unwrap().keys[0].clone();
+        let path = store.clip_dir(&id).join(super::progress::PRACTICE);
+        fs::write(&path, b"personal").unwrap();
+        assert!(store.prioritize_transcription(&id, 1200).is_err());
+        assert!(store.remember_practice(&id, &key).is_err());
+        store.set_trashed(&id, true).unwrap();
+        assert!(store.empty_trash(confirmation(&store)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"personal");
+        store.set_trashed(&id, false).unwrap();
+        fs::remove_file(&path).unwrap();
+        store.remember_practice(&id, &key).unwrap();
+        store.prioritize_transcription(&id, 1200).unwrap();
+        store.set_trashed(&id, true).unwrap();
+        assert!(store.prioritize_transcription(&id, 1300).is_err());
+        store.set_trashed(&id, false).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["priority_ms"], 1200);
+        assert_eq!(saved["mora_practice_v1"][&key]["segment"]["text"], clip.segments[0].text);
+        store.set_trashed(&id, true).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+        assert!(!store.clip_dir(&id).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn practicing_without_a_mark_preserves_a_split_version_only_for_its_source() {
+        use crate::model::{SegmentOrigin, Transcription};
+        let (dir, store) = make_temp_store("practice-split");
+        seed_test_clip(&dir, "interview");
+        let id = ClipId::parse("interview").unwrap();
+        let mut clip = store.load_clip(&id).unwrap();
+        let save = |clip: &ClipDetail| {
+            fs::write(dir.join("interview/segments.json"), serde_json::to_vec(clip).unwrap()).unwrap();
+        };
+        clip.origin = Some(SegmentOrigin { source_id: "youtube:one".into(), offset_ms: 0 });
+        clip.transcription = Some(Transcription { batch_ms: clip.duration_ms, completed: vec![0] });
+        save(&clip);
+        let key = store.progress(&clip).unwrap().keys[0].clone();
+        store.remember_practice(&id, &key).unwrap();
+        let original = clip.segments[0].clone();
+        let mid = (original.original_start_ms + original.original_end_ms) / 2;
+        clip.segments[0].original_end_ms = mid;
+        clip.segments[0].text = "We left.".into();
+        clip.segments.insert(1, Segment {
+            id: 21, revision: 1, text: "Early.".into(), original_start_ms: mid, ..original.clone()
+        });
+        save(&clip);
+        let restored = ClipStore::new(&dir).load_clip(&id).unwrap();
+        assert_eq!(restored.segments[0], original);
+        assert_eq!(store.progress(&restored).unwrap().summary.blind_dictation, 0);
+        assert_eq!(store.progress(&restored).unwrap().keys[0], key);
+        clip.origin.as_mut().unwrap().source_id = "youtube:other".into();
+        save(&clip);
+        assert_eq!(store.load_clip(&id).unwrap().segments, clip.segments);
         fs::remove_dir_all(dir).unwrap();
     }
 

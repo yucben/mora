@@ -235,7 +235,15 @@ pub struct TimedWord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transcription {
+    pub batch_ms: u32,
+    pub completed: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription: Option<Transcription>,
     #[serde(default)]
     pub progress: Option<ProgressSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +269,8 @@ fn complete() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription: Option<Transcription>,
     #[serde(default)]
     pub origin: Option<SegmentOrigin>,
     #[serde(default = "complete")]
@@ -282,6 +292,7 @@ pub struct ClipDetail {
 impl ClipDetail {
     pub fn to_meta(&self, blindspot_count: usize) -> ClipMeta {
         ClipMeta {
+            transcription: self.transcription.clone(),
             progress: None,
             youtube: self.youtube.clone(),
             id: self.id.clone(),
