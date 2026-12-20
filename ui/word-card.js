@@ -112,6 +112,7 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
         el('a', {
           className: 'btn', text: message('cambridge'), dataset: { testid: 'word-cambridge' },
           onClick: () => audio.stopNative(false),
+          onAuxClick: event => { if (event.button === 1) audio.stopNative(false); },
           href: result.cambridgeUrl, target: '_blank', rel: 'noopener noreferrer',
         }),
         !example ? button('replay', () => audio.replay()) : null,

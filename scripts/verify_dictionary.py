@@ -33,13 +33,13 @@ def click_word(page, block, token):
     page.mouse.click(*point)
 
 
-def check_external_link(page, slug, label):
+def check_external_link(page, slug, label, button='left'):
     link = page.get_by_test_id('word-cambridge')
     expect(link).to_have_accessible_name(label)
     expect(link).to_have_attribute('href', CAMBRIDGE + slug)
     before = page.url
     with page.context.expect_page() as opened:
-        link.click()
+        link.click(button=button)
     tab = opened.value
     tab.wait_for_load_state()
     assert tab.url == CAMBRIDGE + slug
@@ -121,12 +121,14 @@ def main():
             expect(by_id('word-details')).to_have_count(0)
             expect(by_id('word-question')).to_be_visible()
             page.screenshot(path=SHOT_DIR / 'dictionary-an.png')
-            by_id('word-replay').click()
             clock = by_id('waveform-time')
             progressed = re.compile(r'^00:0(?:0\.[1-9]|[1-9]\.)')
-            expect(clock).to_have_text(progressed)
-            check_external_link(page, 'an', '查剑桥词典 ↗')
-            expect(page.locator('.transport-btn.is-playing')).to_have_count(0, timeout=1000)
+            for button in ('left', 'middle'):
+                by_id('word-replay').click()
+                expect(page.locator('.transport-btn.is-playing')).to_be_visible()
+                expect(clock).to_have_text(progressed)
+                check_external_link(page, 'an', '查剑桥词典 ↗', button)
+                expect(page.locator('.transport-btn.is-playing')).to_have_count(0, timeout=1000)
             # The clock paints on the next frame after the transport button changes.
             page.evaluate("() => new Promise(requestAnimationFrame)")
             expect(clock).to_have_text(progressed)
