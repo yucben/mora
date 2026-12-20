@@ -5,11 +5,14 @@ mod config;
 use crate::config::{parse_cli_args, CliOutcome};
 use study_host::importer::ImportConfig;
 use study_host::router::{dispatch, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
-use std::io::Read;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::{body::{Bytes, Incoming}, server::conn::http1, service::service_fn, Request, Response};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use std::convert::Infallible;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::thread;
-use tiny_http::{Header, Request, Response, Server, StatusCode};
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const WORKER_THREADS: usize = 4;
 
@@ -34,14 +37,6 @@ fn main() -> ExitCode {
     }
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
-    let server = match Server::http(&bind_addr) {
-        Ok(s) => Arc::new(s),
-        Err(err) => {
-            eprintln!("failed to bind {bind_addr}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let import_cfg = ImportConfig::from_worker_settings(
         cfg.worker_script.clone(),
         cfg.worker_cmd.clone(),
@@ -51,58 +46,108 @@ fn main() -> ExitCode {
         cfg.ui_dir.clone(),
         import_cfg,
     ));
-    eprintln!(
-        "study-host listening on http://{bind_addr} (data={}, ui={})",
-        cfg.data_dir.display(),
-        cfg.ui_dir.display()
-    );
-
-    let mut handles = Vec::with_capacity(WORKER_THREADS);
-    for _ in 0..WORKER_THREADS {
-        let srv = Arc::clone(&server);
-        let app = Arc::clone(&ctx);
-        handles.push(thread::spawn(move || {
-            for request in srv.incoming_requests() {
-                handle_tiny_http_request(&app, request);
-            }
-        }));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(WORKER_THREADS)
+        .build()
+        .expect("HTTP runtime");
+    match runtime.block_on(serve(&bind_addr, ctx)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("failed to serve {bind_addr}: {err}");
+            ExitCode::FAILURE
+        }
     }
-
-    for h in handles {
-        let _ = h.join();
-    }
-    ExitCode::SUCCESS
 }
 
-fn handle_tiny_http_request(ctx: &AppContext, mut req: Request) {
-    let method = HttpMethod::parse(req.method().as_str());
-    let url = req.url().to_string();
-    let x_sample_rate = req
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("x-sample-rate"))
-        .map(|h| h.value.as_str().to_string());
+// Idle keep-alive connections must not occupy the threads handling requests.
+async fn serve(addr: &str, ctx: Arc<AppContext>) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!("study-host listening on http://{addr} (data={}, ui={})",
+        ctx.store.clips_root().display(), ctx.ui_dir.display());
+    accept(listener, ctx).await
+}
 
-    let mut body = Vec::new();
-    let read_result = req
-        .as_reader()
-        .take((MAX_BODY_BYTES + 1) as u64)
-        .read_to_end(&mut body);
+async fn accept(listener: tokio::net::TcpListener, ctx: Arc<AppContext>) -> std::io::Result<()> {
+    let slots = Arc::new(Semaphore::new(WORKER_THREADS));
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let app = Arc::clone(&ctx);
+        let slots = Arc::clone(&slots);
+        tokio::spawn(async move {
+            let service = service_fn(move |req| handle(app.clone(), slots.clone(), req));
+            let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(30))
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+    }
+}
 
-    let resp = match read_result {
-        Err(e) => HttpResponse::error(400, format!("failed to read request body: {e}")),
-        Ok(_) if body.len() > MAX_BODY_BYTES => {
-            HttpResponse::error(413, "request body exceeds 16 MiB limit")
-        }
-        Ok(_) => dispatch(ctx, &method, &url, &body, x_sample_rate.as_deref()),
+async fn handle(
+    ctx: Arc<AppContext>,
+    slots: Arc<Semaphore>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let permit = slots.acquire_owned().await.expect("open request semaphore");
+    let (parts, body) = req.into_parts();
+    let body = Limited::new(body, MAX_BODY_BYTES);
+    let resp = match tokio::time::timeout(Duration::from_secs(30), body.collect()).await {
+        Err(_) => HttpResponse::error(408, "request body timeout"),
+        Ok(Err(e)) if e.is::<LengthLimitError>() =>
+            HttpResponse::error(413, "request body exceeds 16 MiB limit"),
+        Ok(Err(_)) => HttpResponse::error(400, "failed to read request body"),
+        Ok(Ok(body)) => tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let method = HttpMethod::parse(parts.method.as_str());
+            let url = parts.uri.path_and_query().map_or("/", |value| value.as_str());
+            let rate = parts.headers.get("x-sample-rate").and_then(|v| v.to_str().ok());
+            dispatch(&ctx, &method, url, &body.to_bytes(), rate)
+        }).await.unwrap_or_else(|_| HttpResponse::error(500, "request failed")),
     };
+    Ok(Response::builder()
+        .status(resp.status)
+        .header("Content-Type", resp.content_type)
+        .header("Cache-Control", "no-store")
+        .body(Full::new(Bytes::from(resp.body)))
+        .expect("valid local response"))
+}
 
-    let mut tiny_resp = Response::from_data(resp.body).with_status_code(StatusCode(resp.status));
-    if let Ok(ct) = Header::from_bytes("Content-Type", resp.content_type) {
-        tiny_resp = tiny_resp.with_header(ct);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn parallel_requests_finish_while_other_connections_stay_idle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let ctx = Arc::new(AppContext::new("unused/clips".into(), "unused/ui".into()));
+            let server = tokio::spawn(accept(listener, ctx));
+            tokio::task::spawn_blocking(move || {
+                // Browsers can open spare connections before fetching modules.
+                let _idle: Vec<_> = (0..8).map(|_| TcpStream::connect(addr).unwrap()).collect();
+                let mut pending = Vec::new();
+                for _ in 0..12 {
+                    let mut tcp = TcpStream::connect(addr).unwrap();
+                    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    tcp.write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+                    pending.push(tcp);
+                }
+                for mut tcp in pending {
+                    let mut response = String::new();
+                    tcp.read_to_string(&mut response).unwrap();
+                    assert!(response.starts_with("HTTP/1.1 200"));
+                    assert!(response.to_lowercase().contains("cache-control: no-store"));
+                }
+            }).await.unwrap();
+            server.abort();
+        });
     }
-    if let Ok(cc) = Header::from_bytes("Cache-Control", "no-store") {
-        tiny_resp = tiny_resp.with_header(cc);
-    }
-    let _ = req.respond(tiny_resp);
 }
