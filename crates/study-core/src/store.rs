@@ -30,6 +30,12 @@ impl ClipStore {
         &self.clips_root
     }
 
+    /// Stable local namespace for browser drafts. Keep the directory path off the wire.
+    pub fn library_key(&self) -> String {
+        let path = self.clips_root.canonicalize().unwrap_or_else(|_| self.clips_root.clone());
+        format!("{:016x}", crate::model::fnv1a64(path.as_os_str().as_encoded_bytes()))
+    }
+
     pub fn clip_dir(&self, id: &ClipId) -> PathBuf {
         self.clips_root.join(id.as_str())
     }

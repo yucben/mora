@@ -529,6 +529,7 @@ struct HealthResponse {
 
 #[derive(Serialize)]
 struct ClipsListResponse {
+    library_key: String,
     clips: Vec<ClipMeta>,
 }
 
@@ -666,7 +667,10 @@ pub fn dispatch(
             },
         ),
         Route::ListClips => match ctx.store.list_clips() {
-            Ok(clips) => HttpResponse::json(200, &ClipsListResponse { clips }),
+            Ok(clips) => HttpResponse::json(200, &ClipsListResponse {
+                library_key: ctx.store.library_key(),
+                clips,
+            }),
             Err(e) => HttpResponse::from_core_error(e),
         },
         Route::GetClip { id } => {
@@ -1180,6 +1184,10 @@ print(json.dumps({
         assert_eq!(clips.status, 200);
         let cv: serde_json::Value = serde_json::from_slice(&clips.body).unwrap();
         assert_eq!(cv["clips"].as_array().unwrap().len(), 1);
+        let key = ctx.store.library_key();
+        assert_eq!(cv["library_key"], key);
+        assert_eq!(key, ClipStore::new(ctx.store.clips_root()).library_key());
+        assert_ne!(key, ClipStore::new(base.join("elsewhere")).library_key());
 
         let detail = dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None);
         assert_eq!(detail.status, 200);

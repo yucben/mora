@@ -1038,6 +1038,12 @@ def main() -> None:
             verify_microphone(page, base_url)
             verify_microphone_input(browser, base_url, console_errors, page_errors)
 
+            # Separate the fresh-profile assertions from prior microphone practice.
+            page.evaluate("""() => {
+                for (const key of Object.keys(localStorage)) {
+                    if (key.startsWith('mora.study.')) localStorage.removeItem(key);
+                }
+            }""")
             # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)
             page.goto(base_url, wait_until="networkidle")
             page.wait_for_selector('[data-testid="locale-toggle"]')
@@ -1148,6 +1154,8 @@ def main() -> None:
                 assert pw.lower() not in vp_en_html, f"SPOILER LEAK after ZH->EN switch: '{pw}'"
             layout_report["1280_en_s2"] = check_layout_metrics(page, "1280_en_s2")
 
+            page.keyboard.press("Alt+u")
+            expect(page.get_by_test_id("spoiler-unlocked-text")).not_to_be_empty()
             # Locale and reading size survive a reload. Return to default for screenshots.
             page.reload(wait_until="networkidle")
             page.wait_for_selector('[data-testid="locale-toggle"]')
@@ -1160,11 +1168,10 @@ def main() -> None:
             page.wait_for_timeout(120)
             assert "盲听" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "Switch back to ZH failed"
 
-            # Return to Stage 2 seg 2 in ZH for blind dictation & diff checks
-            page.keyboard.press("Control+2")
-            page.wait_for_selector('[data-testid="dictation-input"]')
-            page.keyboard.press("Alt+ArrowRight")
-            page.wait_for_timeout(200)
+            # Resume the same sentence and draft without restoring the unlocked answer.
+            expect(page.get_by_test_id("stage-tab-2")).to_have_attribute("aria-pressed", "true")
+            expect(page.get_by_test_id("dictation-input")).to_have_value(draft)
+            expect(page.get_by_test_id("spoiler-unlocked-text")).to_be_empty()
             vp_zh_html = page.locator("#stage-viewport").inner_html().lower()
             for pw in probe_words:
                 assert pw.lower() not in vp_zh_html, f"SPOILER LEAK in ZH Stage 2: '{pw}'"
@@ -1299,6 +1306,7 @@ def main() -> None:
             # 7. Stage 1 YouTube Import flow (real study-host + mock isolated worker)
             page.set_viewport_size({"width": 1280, "height": 800})
             page.goto(base_url, wait_until="networkidle")
+            page.keyboard.press("Control+1")
             page.wait_for_selector('[data-testid="toggle-import-btn"]')
             # Open via Ctrl+K bilingual search
             page.keyboard.press("Control+k")

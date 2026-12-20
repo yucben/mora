@@ -22,6 +22,7 @@ import {
   translateCadenceItems,
   translateFluencyFlags,
 } from './i18n.js';
+import { studySession } from './resume.js';
 
 const SPEEDS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3];
 const TARGET_REC_SR = 16000;
@@ -82,7 +83,7 @@ const state = {
   peekSeq: 0,
   dictationMode: 'full', // 'full' | 'cloze'
   clozeHint: null, // { key, text }
-  drafts: new Map(), // `${clipId}:${segId}` -> string
+  session: studySession(null),
   lastGrade: null, // { key, hypothesis, report }
   passedSegments: new Set(),
   hintCache: new Map(), // `${clipId}:${segId}:${level}` -> { level, hint_text, word_count }
@@ -1306,10 +1307,14 @@ async function init() {
 
   try {
     const data = await api.listClips();
+    state.session = studySession(data.library_key, () => {
+      setStatus(t('status.sessionOnly'), 'error', 6000);
+    });
     state.clips = Array.isArray(data.clips) ? data.clips : [];
     if (state.clips.length > 0) {
       state.clipLoadState = 'ready';
-      await selectClip(state.clips[0].id, { autoStage: 1 });
+      const last = state.session.lastClip(state.clips);
+      await selectClip((last || state.clips[0]).id, { resume: Boolean(last) });
     } else {
       state.clipLoadState = 'empty';
       renderAll();
@@ -1319,6 +1324,10 @@ async function init() {
     setStatus(t('status.backendFailed', { error: err.message }), 'error', 0);
     renderAll();
   }
+}
+
+function rememberPosition() {
+  state.session.remember(state.clip, currentSegment(), state.stage);
 }
 
 async function selectClip(clipId, opts = {}) {
@@ -1337,7 +1346,8 @@ async function selectClip(clipId, opts = {}) {
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
     state.blindspots = Array.isArray(data.blindspots) ? data.blindspots : [];
     state.blindspotsMarkdown = '';
-    state.segmentIdx = 0;
+    const saved = state.session.position(state.clip);
+    state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
     state.lastGrade = null;
     state.clozeHint = null;
@@ -1351,13 +1361,24 @@ async function selectClip(clipId, opts = {}) {
     state.sliceEndId = segs[Math.min(segs.length - 1, 5)]?.id ?? segs[segs.length - 1]?.id ?? null;
     state.sliceTitle = '';
 
-    if (opts.autoStage) {
+    if (opts.resume && saved) {
+      state.stage = saved.stage;
+      // A restored recitation starts concealed and never opens the microphone.
+      if (state.stage === 4) state.cueLevel = 3;
+    } else if (opts.autoStage) {
       state.stage = opts.autoStage;
     }
+    rememberPosition();
 
     renderAll();
     await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
+    if (state.stage === 2) focusDictationInput();
   } catch (err) {
+    // A missing recording in the last clip must not block the rest of the library.
+    if (!state.clip) {
+      state.stage = 1;
+      renderAll();
+    }
     setStatus(t('status.clipLoadFailed', { error: err.message }), 'error');
   }
 }
@@ -1414,6 +1435,7 @@ async function setStage(nextStage) {
   }
 
   state.stage = s;
+  rememberPosition();
   renderAll();
   if (s === 4) void refreshMicInputs();
   await loadStageResources();
@@ -1438,6 +1460,7 @@ async function goToSegment(nextIdx, opts = {}) {
   audio.stopAll(true);
 
   state.segmentIdx = clamped;
+  rememberPosition();
   resetRecordingForSegment();
   updateShellHeaderAndTelemetry();
 
@@ -1735,6 +1758,10 @@ async function submitDictationGrade() {
     state.lastGrade = { key, hypothesis, report };
     if (report.passed) {
       state.passedSegments.add(key);
+      // A late response must not erase edits made after submission.
+      if (state.session.draft(state.clip, seg).trim() === hypothesis) {
+        state.session.saveDraft(state.clip, seg, '');
+      }
       setStatus(t('status.gradePass'), 'ok', 2800);
     } else {
       setStatus(
@@ -2398,6 +2425,7 @@ function renderStage1() {
             'aria-current': String(idx === state.segmentIdx),
             onClick: () => {
               state.segmentIdx = idx;
+              rememberPosition();
               updateShellHeaderAndTelemetry();
               renderStageContent();
             },
@@ -3236,8 +3264,6 @@ function buildStage2BarHints() {
 }
 
 function renderStage2() {
-  const key = segKey();
-
   const root = el('section', {
     className: 'stage-container stage-blind',
     dataset: { testid: 'stage-view-2' },
@@ -3326,9 +3352,9 @@ function renderStage2() {
     autocomplete: 'off',
     autocorrect: 'off',
     autocapitalize: 'off',
-    value: state.drafts.get(key) || '',
+    value: state.session.draft(state.clip, currentSegment()),
     onInput: (e) => {
-      state.drafts.set(segKey(), e.target.value);
+      state.session.saveDraft(state.clip, currentSegment(), e.target.value);
       autoResizeTextarea(e.target);
     },
     onKeydown: (e) => {
@@ -3429,10 +3455,9 @@ function focusDictationInput() {
 }
 
 function syncStage2OnSegmentChange() {
-  const key = segKey();
   const ta = document.getElementById('dictation-input');
   if (ta) {
-    ta.value = state.drafts.get(key) || '';
+    ta.value = state.session.draft(state.clip, currentSegment());
     autoResizeTextarea(ta);
     ta.focus();
   }

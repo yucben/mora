@@ -325,6 +325,7 @@ const MESSAGES = {
     // Status Toasts & Errors
     'status.audioError': '音频加载失败：{error}',
     'status.backendFailed': '无法连接本地 study-host 服务：{error}',
+    'status.sessionOnly': '本机存储不可用，学习位置和草稿仅在本次打开期间保留。',
     'status.clipLoadFailed': '加载精学片段失败：{error}',
     'status.blindspotsSyncFailed': '同步盲点列表失败：{error}',
     'status.speedSet': '语速已调至 {speed}x',
@@ -607,6 +608,7 @@ const MESSAGES = {
     // Status Toasts & Errors
     'status.audioError': 'Audio error: {error}',
     'status.backendFailed': 'Failed to connect to study-host: {error}',
+    'status.sessionOnly': 'Local storage is unavailable. Your place and drafts will last only for this session.',
     'status.clipLoadFailed': 'Failed to load clip: {error}',
     'status.blindspotsSyncFailed': 'Blind spots sync failed: {error}',
     'status.speedSet': 'Speed {speed}x',
