@@ -38,3 +38,34 @@ test('lookahead stops at a missing batch and drops stale picks on navigation', a
   await new Promise(setImmediate);
   assert.deepEqual(ids, [0, 3]);
 });
+
+test('a failed stale request leaves the new queue intact and newly available speech can be prepared', async () => {
+  globalThis.document = { getElementById: () => null };
+  const segments = [0, 3000000, 3240000].map((start, id) => ({
+    id, original_start_ms: start, original_end_ms: start + 900,
+  }));
+  const data = { coach_enabled: true, lesson_key: 'active', ai_ready: false };
+  const state = {
+    activeClipId: 'fixture', stage: 3, segmentIdx: 0, coach: { data },
+    clip: { segments, transcription: { batch_ms: 180000, completed: [0, 16, 18] } },
+  };
+  const ids = [];
+  const controller = createCoach({
+    state, currentLesson: () => state.coach.data, update() {},
+    async apiJson(path) {
+      const id = Number(path.split('/').at(-2));
+      ids.push(id);
+      if (id === 0) throw new Error('stale');
+      return { lesson_key: id === 1 ? 'active' : 'other' };
+    },
+  });
+  controller.prepare();
+  state.segmentIdx = 1;
+  controller.prepare();
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [0, 1]);
+  state.clip.transcript_complete = true;
+  controller.prepare(false, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [0, 1, 2]);
+});

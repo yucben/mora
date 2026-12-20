@@ -96,7 +96,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     clipId = state.activeClipId;
   }
 
-  function prepare(whole = false) {
+  function prepare(whole = false, transcriptUpdate = false) {
     const data = currentLesson();
     if (!data?.coach_enabled || state.stage !== 3) return;
     if (clipId !== state.activeClipId) reset();
@@ -110,6 +110,8 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
         segments[index].original_end_ms, segment.original_start_ms) !== null) break;
       priority.push(segment.id);
     }
+    // Background transcription must not silently retry a failed paid call.
+    if (transcriptUpdate && (failed || batch)) return render();
     if (whole) batch = true;
     // Navigation replaces automatic lookahead. Only a requested full lesson
     // may continue to process segments outside the new window.
@@ -125,7 +127,8 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     if (busy) return;
     busy = true;
     while (pending.length && state.activeClipId === clipId && (batch || (state.stage === 3 && currentLesson()?.coach_enabled))) {
-      const id = pending.shift();
+      const queue = pending;
+      const id = queue.shift();
       const started = revision;
       try {
         const path = '/api/clips/' + encodeURIComponent(clipId) + '/segments/' + id + '/coach';
@@ -144,7 +147,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
           if (state.stage === 3) update(state.coach.data);
         }
       } catch {
-        if (started === revision) {
+        if (started === revision && queue === pending) {
           pending = [];
           failed = true;
         }
