@@ -6,7 +6,7 @@ use crate::model::{
 };
 use std::f32::consts::PI;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -15,74 +15,123 @@ pub struct WavAudio {
     pub samples: Vec<f32>, // mono normalized [-1.0, 1.0]
 }
 
-impl WavAudio {
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
-        let mut bytes = Vec::new();
-        File::open(path)?.read_to_end(&mut bytes)?;
-        Self::from_bytes(&bytes)
-    }
+/// Locate PCM without decoding the rest of a recording. The data chunk may
+/// follow metadata, and its length must be bounded by the actual file length.
+struct PcmReader<R> {
+    stream: R,
+    sample_rate: u32,
+    channels: u16,
+    offset: u64,
+    frames: u64,
+}
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
-        if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+impl<R: Read + Seek> PcmReader<R> {
+    fn open(mut stream: R) -> Result<Self, CoreError> {
+        let length = stream.seek(SeekFrom::End(0))?;
+        stream.rewind()?;
+        let mut header = [0; 12];
+        if length < 44 {
             return Err(CoreError::Parse("not a RIFF/WAVE file".into()));
         }
-        let mut pos = 12usize;
-        let mut audio_format = 1u16;
-        let mut sample_rate = 0u32;
-        let mut channels = 0u16;
-        let mut bits_per_sample = 0u16;
-        let mut data_slice: Option<&[u8]> = None;
-
-        while pos + 8 <= bytes.len() {
-            let chunk_id = &bytes[pos..pos + 4];
-            let chunk_size =
-                u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-            let body_start = pos + 8;
-            let body_end = body_start.saturating_add(chunk_size).min(bytes.len());
-            if chunk_id == b"fmt " && body_end - body_start >= 16 {
-                audio_format =
-                    u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().unwrap());
-                channels =
-                    u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().unwrap());
-                sample_rate =
-                    u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().unwrap());
-                bits_per_sample = u16::from_le_bytes(
-                    bytes[body_start + 14..body_start + 16].try_into().unwrap(),
-                );
-            } else if chunk_id == b"data" {
-                data_slice = Some(&bytes[body_start..body_end]);
-            }
-            pos = body_end.saturating_add(chunk_size & 1);
+        stream.read_exact(&mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Err(CoreError::Parse("not a RIFF/WAVE file".into()));
         }
 
-        if audio_format != 1 || bits_per_sample != 16 {
+        let mut pos = 12;
+        let mut fmt = None;
+        let mut data = None;
+        while pos + 8 <= length {
+            stream.seek(SeekFrom::Start(pos))?;
+            let mut chunk = [0; 8];
+            stream.read_exact(&mut chunk)?;
+            let size = u32::from_le_bytes(chunk[4..].try_into().unwrap()) as u64;
+            let start = pos + 8;
+            let available = size.min(length - start);
+            match &chunk[..4] {
+                b"fmt " if available >= 16 => {
+                    let mut bytes = [0; 16];
+                    stream.read_exact(&mut bytes)?;
+                    fmt = Some(bytes);
+                }
+                b"data" => data = Some((start, available)),
+                _ => {}
+            }
+            pos = start + size + (size & 1);
+        }
+        let fmt = fmt.ok_or_else(|| CoreError::Parse("missing WAV fmt chunk".into()))?;
+        let format = u16::from_le_bytes([fmt[0], fmt[1]]);
+        let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+        let sample_rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+        let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+        if format != 1 || bits != 16 {
             return Err(CoreError::Parse(format!(
-                "unsupported WAV format (format={audio_format}, bits={bits_per_sample}); 16-bit PCM required"
+                "unsupported WAV format (format={format}, bits={bits}); 16-bit PCM required"
             )));
         }
         if channels == 0 || sample_rate == 0 {
-            return Err(CoreError::Parse(
-                "invalid WAV fmt chunk (zero channels or sample rate)".into(),
-            ));
+            return Err(CoreError::Parse("invalid WAV fmt chunk (zero channels or sample rate)".into()));
         }
+        let (offset, size) = data.ok_or_else(|| CoreError::Parse("missing WAV data chunk".into()))?;
+        Ok(Self { stream, sample_rate, channels, offset, frames: size / (channels as u64 * 2) })
+    }
 
-        let raw = data_slice.ok_or_else(|| CoreError::Parse("missing WAV data chunk".into()))?;
-        let frame_stride = (channels as usize) * 2;
-        let n_frames = raw.len() / frame_stride;
-        let mut samples = Vec::with_capacity(n_frames);
-        for f in 0..n_frames {
-            let base = f * frame_stride;
-            let mut sum = 0.0f32;
-            for ch in 0..(channels as usize) {
-                let s = i16::from_le_bytes([raw[base + ch * 2], raw[base + ch * 2 + 1]]);
-                sum += (s as f32) / 32768.0;
+    fn visit(&mut self, start: u64, end: u64, mut sample: impl FnMut(f32)) -> Result<(), CoreError> {
+        let stride = self.channels as usize * 2;
+        let mut remaining = end.saturating_sub(start) as usize;
+        self.stream.seek(SeekFrom::Start(self.offset + start * stride as u64))?;
+        let batch = (65536 / stride).max(1).min(remaining);
+        let mut buffer = vec![0; batch * stride];
+        while remaining > 0 {
+            let count = remaining.min(batch);
+            let bytes = &mut buffer[..count * stride];
+            self.stream.read_exact(bytes)?;
+            for frame in bytes.chunks_exact(stride) {
+                let sum: f32 = frame.chunks_exact(2)
+                    .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0)
+                    .sum();
+                sample(sum / self.channels as f32);
             }
-            samples.push(sum / (channels as f32));
+            remaining -= count;
         }
-        Ok(Self {
-            sample_rate,
-            samples,
-        })
+        Ok(())
+    }
+
+    fn read(&mut self, start: u64, end: u64) -> Result<WavAudio, CoreError> {
+        let mut samples = Vec::with_capacity(end.saturating_sub(start) as usize);
+        self.visit(start, end, |value| samples.push(value))?;
+        Ok(WavAudio { sample_rate: self.sample_rate, samples })
+    }
+
+    fn window(&mut self, win: LoopWindow) -> Result<WavAudio, CoreError> {
+        let frame = |ms: u32| (ms as u64 * self.sample_rate as u64 / 1000).min(self.frames);
+        self.read(frame(win.start_ms), frame(win.end_ms))
+    }
+}
+
+impl WavAudio {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let mut reader = PcmReader::open(File::open(path)?)?;
+        reader.read(0, reader.frames)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
+        let mut reader = PcmReader::open(Cursor::new(bytes))?;
+        reader.read(0, reader.frames)
+    }
+
+    pub(crate) fn from_window(path: impl AsRef<Path>, win: LoopWindow) -> Result<Self, CoreError> {
+        PcmReader::open(File::open(path)?)?.window(win)
+    }
+
+    pub(crate) fn from_selection(
+        path: impl AsRef<Path>,
+        select: impl FnOnce(u32) -> LoopWindow,
+    ) -> Result<(LoopWindow, Self), CoreError> {
+        let mut reader = PcmReader::open(File::open(path)?)?;
+        let duration = (reader.frames * 1000 / reader.sample_rate as u64) as u32;
+        let win = select(duration);
+        Ok((win, reader.window(win)?))
     }
 
     pub fn duration_ms(&self) -> u32 {
@@ -125,37 +174,43 @@ pub fn encode_wav_16bit(samples: &[f32], sr: u32) -> Vec<u8> {
 
 /// Extracts `bars` normalized RMS peak amplitudes in `[0.0, 1.0]` spanning the full buffer.
 pub fn extract_waveform_peaks(samples: &[f32], bars: usize) -> Vec<f32> {
-    if bars == 0 {
-        return vec![];
-    }
-    if samples.is_empty() {
-        return vec![0.0; bars];
-    }
-    let len = samples.len() as u64;
-    let bars_u64 = bars as u64;
     let mut peaks = Vec::with_capacity(bars);
-    let mut global_max = 1e-6f32;
-    for b in 0..bars {
-        let start = ((b as u64 * len) / bars_u64) as usize;
-        let end = ((((b as u64 + 1) * len) / bars_u64) as usize)
-            .max(start + 1)
-            .min(samples.len());
-        if start >= samples.len() {
-            peaks.push(0.0);
-            continue;
-        }
-        let mut sum_sq = 0.0f32;
-        for &s in &samples[start..end] {
-            sum_sq += s * s;
-        }
-        let rms = (sum_sq / ((end - start) as f32)).sqrt();
-        if rms > global_max {
-            global_max = rms;
-        }
-        peaks.push(rms);
+    for (start, end) in waveform_ranges(samples.len() as u64, bars) {
+        peaks.push(rms(&samples[start as usize..end as usize]));
     }
-    for p in &mut peaks {
-        *p = (*p / global_max).clamp(0.0, 1.0);
+    normalize(peaks)
+}
+
+/// Read one display column at a time instead of allocating an entire decoded track.
+pub(crate) fn file_waveform(path: &Path, bars: usize) -> Result<Vec<f32>, CoreError> {
+    let mut reader = PcmReader::open(File::open(path)?)?;
+    let mut peaks = Vec::with_capacity(bars);
+    for (start, end) in waveform_ranges(reader.frames, bars) {
+        let mut sum = 0.0;
+        reader.visit(start, end, |x| sum += x * x)?;
+        peaks.push((sum / (end - start).max(1) as f32).sqrt());
+    }
+    Ok(normalize(peaks))
+}
+
+fn waveform_ranges(frames: u64, bars: usize) -> impl Iterator<Item = (u64, u64)> {
+    let bars = bars as u64;
+    (0..bars).map(move |i| {
+        let start = i * frames / bars;
+        let end = ((i + 1) * frames / bars).max(start + 1).min(frames);
+        (start, end)
+    })
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    let sum = samples.iter().fold(0.0, |sum, x| sum + x * x);
+    (sum / samples.len().max(1) as f32).sqrt()
+}
+
+fn normalize(mut peaks: Vec<f32>) -> Vec<f32> {
+    let max = peaks.iter().copied().fold(1e-6f32, f32::max);
+    for peak in &mut peaks {
+        *peak = (*peak / max).clamp(0.0, 1.0);
     }
     peaks
 }
@@ -380,13 +435,13 @@ pub fn render_segment_wav(
         pad_end_ms,
     )?;
     let raw = slice_raw_ms(&audio.samples, audio.sample_rate, win.start_ms, win.end_ms);
-    let mut pcm = if (speed - 1.0).abs() > 0.01 {
-        time_stretch_ola(raw, speed, audio.sample_rate)
-    } else {
-        raw.to_vec()
-    };
-    apply_cosine_fade(&mut pcm, audio.sample_rate, 15);
-    Some(encode_wav_16bit(&pcm, audio.sample_rate))
+    Some(render_loop_wav(raw, speed, audio.sample_rate))
+}
+
+pub fn render_loop_wav(raw: &[f32], speed: f32, sample_rate: u32) -> Vec<u8> {
+    let mut pcm = time_stretch_ola(raw, speed, sample_rate);
+    apply_cosine_fade(&mut pcm, sample_rate, 15);
+    encode_wav_16bit(&pcm, sample_rate)
 }
 
 /// Linear resampler used when browser microphone sample rate differs from clip WAV sample rate.
@@ -618,6 +673,43 @@ mod tests {
         }
         let dur_s = ((end - start) as f32) / (sr as f32);
         (crossings as f32) / (2.0 * dur_s)
+    }
+
+    #[test]
+    fn seek_handles_odd_metadata_stereo_and_partial_last_frame() {
+        let mut wav = encode_wav_16bit(&[0.5, -0.5, 0.25, 0.75, 0.125, 0.375, 0.75], 1000);
+        wav[22..24].copy_from_slice(&2u16.to_le_bytes());
+        wav[28..32].copy_from_slice(&4000u32.to_le_bytes());
+        wav[32..34].copy_from_slice(&4u16.to_le_bytes());
+        wav.splice(36..36, *b"JUNK\x01\0\0\0x\0");
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        let mut reader = PcmReader::open(Cursor::new(wav)).unwrap();
+        let part = reader.window(LoopWindow { start_ms: 1, end_ms: 99 }).unwrap();
+        assert_eq!(part.samples, [0.5, 0.25]);
+        assert!(reader.window(LoopWindow { start_ms: 9, end_ms: 10 }).unwrap().samples.is_empty());
+    }
+
+    #[test]
+    fn reading_a_loop_skips_unrelated_audio() {
+        struct Counted(Cursor<Vec<u8>>, usize);
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        let bytes = encode_wav_16bit(&vec![0.5; 160_000], 16_000);
+        let mut reader = PcmReader::open(Counted(Cursor::new(bytes), 0)).unwrap();
+        let part = reader.window(LoopWindow { start_ms: 9010, end_ms: 9110 }).unwrap();
+        assert_eq!(part.samples.len(), 1600);
+        assert_eq!(reader.stream.1, 44 + 3200);
     }
 
     #[test]
