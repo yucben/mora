@@ -630,6 +630,7 @@ mod tests {
     fn unpunctuated_transcripts_have_bounded_excerpts_and_respect_silence() {
         let mut segments: Vec<_> = (0..120)
             .map(|id| Segment {
+                revision: 0,
                 id,
                 text: "still talking".into(),
                 original_start_ms: id * 1000,

@@ -55,6 +55,7 @@ jobs:
         run: |
           node --check ui/i18n.js
           node --check ui/app.js
+          node --test scripts/test_resume.mjs scripts/test_progress.mjs
 
       - name: Install Playwright Chromium
         run: uv run --with playwright playwright install --with-deps --only-shell chromium

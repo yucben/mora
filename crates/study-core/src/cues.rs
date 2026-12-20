@@ -660,6 +660,7 @@ mod tests {
 
     fn sample_segment() -> Segment {
         Segment {
+            revision: 0,
             id: 2,
             original_start_ms: 1620,
             original_end_ms: 7140,
@@ -712,6 +713,7 @@ mod tests {
     fn coach_report_emits_structured_codes_for_contractions_chunks_weak_forms_and_cadence() {
         let coach = OfflineHeuristicCoach::default();
         let seg = Segment {
+            revision: 0,
             id: 7,
             original_start_ms: 0,
             original_end_ms: 5000,
@@ -807,6 +809,7 @@ mod tests {
 
         // Check natural and measured pace thresholds as well.
         let natural_seg = Segment {
+            revision: 0,
             id: 8,
             original_start_ms: 0,
             original_end_ms: 3000,
@@ -819,6 +822,7 @@ mod tests {
         assert_eq!(natural.cadence_items[0].args, vec![natural.estimated_wpm.to_string()]);
 
         let measured_seg = Segment {
+            revision: 0,
             id: 9,
             original_start_ms: 0,
             original_end_ms: 3000,

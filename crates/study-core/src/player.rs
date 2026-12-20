@@ -254,6 +254,7 @@ mod tests {
     fn sample_segments() -> Vec<Segment> {
         vec![
             Segment {
+                revision: 0,
                 id: 1,
                 original_start_ms: 500,
                 original_end_ms: 3500,
@@ -262,6 +263,7 @@ mod tests {
                 text: "There's something so demoralizing about that attitude.".into(),
             },
             Segment {
+                revision: 0,
                 id: 2,
                 original_start_ms: 3600,
                 original_end_ms: 7200,

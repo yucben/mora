@@ -36,7 +36,10 @@ export function studySession(libraryKey, onWriteFailure) {
   // Sequential segment ids can change after transcription fills an earlier gap.
   // Never attach a draft to a different sentence after a split or correction.
   function anchor(clip, seg) {
-    return JSON.stringify([clip.id, clip.source, seg.original_start_ms, seg.original_end_ms, seg.text]);
+    const parts = [clip.id, clip.source, seg.original_start_ms, seg.original_end_ms, seg.text];
+    // Preserve the original key for libraries created before revisions.
+    if (seg.revision) parts.push(seg.revision);
+    return JSON.stringify(parts);
   }
 
   function snapshotClips(ids) {
