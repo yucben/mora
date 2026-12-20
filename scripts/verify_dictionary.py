@@ -68,7 +68,7 @@ def main():
             print("Decoded", durations)
             page.keyboard.press('Control+3')
             sentence = by_id('deep-segment-text')
-            expect(sentence).to_have_text('I was running')
+            expect(sentence).to_have_text('I was running late for another meeting.')
             # A pending lookup must never reopen or speak after changing stages.
             delayed = []
             page.route("**/assets/dictionary.json", lambda route: delayed.append(route))
@@ -81,7 +81,7 @@ def main():
             card = by_id('word-card')
             expect(card).to_have_count(0)
             page.keyboard.press('Control+3')
-            expect(sentence).to_have_text('I was running')
+            expect(sentence).to_have_text('I was running late for another meeting.')
             click_word(page, sentence, 'running')
             expect(card).to_be_visible()
             expect(card).to_contain_text('running late')
@@ -105,7 +105,7 @@ def main():
             expect(card).to_have_count(0)
             assert 'running' not in page.locator('body').inner_text()
             page.keyboard.press('Control+3')
-            expect(sentence).to_have_text('I was running')
+            expect(sentence).to_have_text('I was running late for another meeting.')
             example = page.locator('[data-study-example]').last
             page.evaluate("""() => {
                 const node = document.createElement('p');
