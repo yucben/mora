@@ -3745,6 +3745,7 @@ async function saveStudyNote() {
   try {
     await api.saveNote(state.activeClipId, seg.id, {
       selected_text: selection || seg.text,
+      ...(selection ? {} : { whole_sentence: true }),
       translation: translation?.trim() || null,
     });
     setStatus(t('notes.saved'), 'ok');

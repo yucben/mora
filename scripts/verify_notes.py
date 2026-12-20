@@ -109,10 +109,15 @@ def main():
             expect(by_id("note-selected-text")).to_have_text(phrase)
             expect(by_id("note-translation")).to_have_count(0)
             expect(by_id("note-status")).to_have_value("pending")
-            by_id("note-comment").fill(comment)
+            # Another window saves a comment after this one loaded the note.
+            # Changing only its status here must preserve that newer comment.
+            note_id = by_id("note-item").get_attribute("data-note-id")
+            updated = page.request.post(f"{page.url}api/notes/{note_id}", data={"comment": comment})
+            assert updated.ok
             by_id("note-status").select_option("reviewing")
             by_id("note-update-btn").click()
             expect(by_id("note-feedback")).to_contain_text("已保存更改")
+            expect(by_id("note-comment")).to_have_value(comment)
             assert legacy.read_bytes() == old_bytes
 
         shutil.rmtree(original)
@@ -136,6 +141,7 @@ def main():
                 return audio && !audio.paused && audio.currentTime > 0.1;
             }""", timeout=5000)
             page.screenshot(path=SHOT_DIR / "offline-playback.png")
+            by_id("note-comment").fill("跟读完成")
             by_id("note-status").select_option("mastered")
             by_id("note-update-btn").click()
             expect(by_id("note-feedback")).to_contain_text("已保存更改")
@@ -144,6 +150,7 @@ def main():
             by_id("locale-toggle").click()
             by_id("open-notes-btn").click()
             expect(by_id("note-status")).to_have_value("mastered")
+            expect(by_id("note-comment")).to_have_value("跟读完成")
             expect(by_id("notes-dialog")).to_contain_text("Study Notes")
             by_id("note-delete-btn").click()
             by_id("note-cancel-delete-btn").click()

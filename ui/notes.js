@@ -115,7 +115,10 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
           (neighbor?.querySelector('button') || close).focus();
           return;
         }
-        note = await api.updateNote(note.id, { comment: comment.value, status: status.value });
+        const changes = {};
+        if (comment.value !== note.comment) changes.comment = comment.value;
+        if (status.value !== note.status) changes.status = status.value;
+        note = await api.updateNote(note.id, changes);
         comment.value = note.comment;
         status.value = note.status;
         trackChanges();

@@ -520,13 +520,15 @@ struct GradeRequest {
 #[derive(Deserialize)]
 struct CreateNoteRequest {
     selected_text: String,
+    #[serde(default)]
+    whole_sentence: bool,
     translation: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct UpdateNoteRequest {
-    comment: String,
-    status: ReviewStatus,
+    comment: Option<String>,
+    status: Option<ReviewStatus>,
 }
 
 #[derive(Serialize)]
@@ -864,7 +866,8 @@ pub fn dispatch(
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
             };
-            match ctx.store.create_note(&id, seg_id, &req.selected_text, req.translation.as_deref()) {
+            let selection = (!req.whole_sentence).then_some(req.selected_text.as_str());
+            match ctx.store.create_note(&id, seg_id, selection, req.translation.as_deref()) {
                 Ok(note) => HttpResponse::json(201, &note),
                 Err(e) => HttpResponse::from_core_error(e),
             }
@@ -874,7 +877,7 @@ pub fn dispatch(
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
             };
-            match ctx.store.update_note(&id, &req.comment, req.status) {
+            match ctx.store.update_note(&id, req.comment.as_deref(), req.status) {
                 Ok(note) => HttpResponse::json(200, &note),
                 Err(e) => HttpResponse::from_core_error(e),
             }
@@ -1538,6 +1541,8 @@ print(json.dumps({
         let get = |url| dispatch(&ctx, &HttpMethod::Get, url, &[], None);
         let update = |body: &[u8]| dispatch(&ctx, &HttpMethod::Post, &url, body, None);
         let delete = |url| dispatch(&ctx, &HttpMethod::Delete, url, &[], None);
+        let library: serde_json::Value = serde_json::from_slice(&get("/api/clips").body).unwrap();
+        assert_eq!(library["clips"], serde_json::json!([]));
         assert_eq!(get("/api/notes/../audio.wav").status, 400);
         assert_eq!(delete("/api/notes/..%2Fsample-clip").status, 400);
         assert_eq!(update(br#"{"comment":"x","status":"unknown"}"#).status, 400);
@@ -1546,7 +1551,9 @@ print(json.dumps({
         let audio = get(&audio_url);
         assert_eq!((audio.status, audio.content_type), (200, "audio/wav"));
         assert!(audio.body.starts_with(b"RIFF"));
-        let edited = update(br#"{"comment":"stress","status":"reviewing"}"#);
+        assert_eq!(update(br#"{}"#).status, 400);
+        assert_eq!(update(br#"{"comment":"stress"}"#).status, 200);
+        let edited = update(br#"{"status":"reviewing"}"#);
         assert_eq!(edited.status, 200);
         let mut expected = note;
         expected["status"] = "reviewing".into();

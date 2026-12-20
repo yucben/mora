@@ -116,7 +116,7 @@ def exercise(playwright, exe, profile, restart):
             expect(test("blindspot-list")).to_contain_text("重启测试")
             if not restart:
                 test("save-note-btn").click()
-                expect(test("status-message")).to_have_class(re.compile(r".*is-ok.*"))
+                expect(test("status-message")).to_have_text(re.compile("已保存到学习笔记|Saved to Study Notes"))
             test("open-notes-btn").click()
             expect(test("note-sentence")).to_have_text(CLIP_FIXTURES[0]["segments"][0]["text"])
             if restart:
