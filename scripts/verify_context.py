@@ -87,8 +87,16 @@ def main():
             expect(by_id("include-explanation").first).to_be_checked()
             expect(by_id("include-answer").first).to_be_checked()
             expect(by_id("include-answer").last).not_to_be_checked()
-            with page.expect_response("**/segments/76/notes") as saved:
+            pending = []
+            page.route("**/segments/76/notes", pending.append, times=1)
+            with page.expect_request("**/segments/76/notes"):
                 by_id("save-note-btn").click()
+            by_id("locale-toggle").click()
+            expect(by_id("save-note-btn")).to_be_disabled()
+            with page.expect_response("**/segments/76/notes") as saved:
+                pending.pop().continue_()
+            expect(by_id("save-note-btn")).to_be_enabled()
+            expect(by_id("new-note-comment")).to_have_value("")
             switched = saved.value.json()
             assert switched["selected_text"] == phrase and switched["comment"] == comment
             assert switched["translation"] is None
@@ -96,7 +104,6 @@ def main():
             assert phrase in switched["explanations"][0]
             assert switched["answers"][0]["question"] == "Why running?"
             assert page.request.delete(f"{page.url}api/notes/{switched['id']}").ok
-            by_id("locale-toggle").click()
             select_text(active, phrase)
             by_id("note-options").click()
             by_id("include-explanation").first.check()
