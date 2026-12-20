@@ -1344,6 +1344,23 @@ def main() -> None:
             vp_imported_html = page.locator("#stage-viewport").inner_html().lower()
             assert "workshop" not in vp_imported_html, "SPOILER LEAK on freshly imported YouTube clip!"
 
+            # Move the imported clip to Trash, reopen the app and restore it.
+            imported = "yt-fictclip001-0000-0254"
+            files = [tmp_clips / imported / name for name in ("audio.wav", "segments.json", "blindspots.md")]
+            before = [file.read_bytes() for file in files]
+            page.keyboard.press("Control+1")
+            page.get_by_test_id("trash-" + imported).click()
+            expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
+            page.reload(wait_until="networkidle")
+            expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
+            page.get_by_test_id("toggle-trash").click()
+            expect(page.get_by_test_id("trash-list")).to_contain_text("MiB")
+            page.screenshot(path=str(SHOT_DIR / "trash.png"))
+            page.get_by_test_id("restore-" + imported).click()
+            expect(page.get_by_test_id("clip-item-" + imported)).to_have_attribute("aria-current", "true")
+            expect(page.get_by_test_id("restore-" + imported)).to_have_count(0)
+            assert [file.read_bytes() for file in files] == before
+
             browser.close()
 
         rss_kb = read_proc_rss_kb(proc.pid)

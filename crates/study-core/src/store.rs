@@ -19,6 +19,18 @@ pub struct ClipStore {
     clips_root: PathBuf,
 }
 
+// An empty directory is the only object changed by trash / restore. Keeping
+// the original directory reserves the clip ID for drafts and prevents reimport
+// or slicing from overwriting the original study material.
+const TRASH_MARKER: &str = ".mora-trashed-v1";
+
+#[derive(serde::Serialize)]
+pub struct TrashedClip {
+    pub id: ClipId,
+    pub title: String,
+    pub bytes: u64,
+}
+
 impl ClipStore {
     pub fn new(clips_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -42,7 +54,7 @@ impl ClipStore {
         for entry in fs::read_dir(&self.clips_root)? {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_dir() {
+            if !path.is_dir() || path.join(TRASH_MARKER).is_dir() {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -62,7 +74,70 @@ impl ClipStore {
         Ok(metas)
     }
 
+    pub fn set_trashed(&self, id: &ClipId, trashed: bool) -> Result<(), CoreError> {
+        let dir = self.clip_dir(id);
+        if !dir.try_exists()? || !dir.symlink_metadata()?.is_dir() {
+            return Err(CoreError::NotFound(format!("clip '{id}'")));
+        }
+        let marker = dir.join(TRASH_MARKER);
+        let present = match marker.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => true,
+            Ok(_) => return Err(CoreError::AlreadyExists("trash marker in use".into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if present == trashed {
+            return Ok(());
+        }
+        if trashed {
+            if self.load_clip(id)?.id != *id {
+                return Err(CoreError::InvalidParameter("clip ID mismatch".into()));
+            }
+            fs::create_dir(marker)?;
+        } else {
+            // Never remove files, even if a marker contains unexpected data.
+            fs::remove_dir(marker)?;
+        }
+        Ok(())
+    }
+
+    pub fn list_trash(&self) -> Result<Vec<TrashedClip>, CoreError> {
+        let mut items = Vec::new();
+        if !self.clips_root.try_exists()? {
+            return Ok(items);
+        }
+        for entry in fs::read_dir(&self.clips_root)? {
+            let entry = entry?;
+            let Ok(id) = ClipId::parse(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let dir = entry.path();
+            if !entry.file_type()?.is_dir() || !dir.join(TRASH_MARKER).is_dir() {
+                continue;
+            }
+            // Even damaged metadata must leave a way to restore the directory.
+            let title = self.read_clip(&id).map(|c| c.title).unwrap_or_else(|_| id.to_string());
+            let mut bytes = 0;
+            for file in fs::read_dir(dir)? {
+                let file = file?;
+                if file.file_type()?.is_file() {
+                    bytes += file.metadata()?.len();
+                }
+            }
+            items.push(TrashedClip { id, title, bytes });
+        }
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(items)
+    }
+
     pub fn load_clip(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
+        if self.clip_dir(id).join(TRASH_MARKER).is_dir() {
+            return Err(CoreError::NotFound(format!("clip '{id}'")));
+        }
+        self.read_clip(id)
+    }
+
+    fn read_clip(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
         let seg_path = self.clip_dir(id).join("segments.json");
         if !seg_path.is_file() {
             return Err(CoreError::NotFound(format!("clip '{}'", id.as_str())));

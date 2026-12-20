@@ -42,6 +42,9 @@ const state = {
   clips: [],
   clipLoadState: 'loading', // 'loading' | 'ready' | 'empty' | 'offline'
   activeClipId: null,
+  trash: null,
+  trashBusy: false,
+  selection: 0,
   clip: null,
   clipWaveformPeaks: [],
   segmentIdx: 0,
@@ -483,6 +486,10 @@ const api = {
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/cues`),
   getSegmentCoach: (clipId, segId) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/coach`),
+  listTrash: () => apiJson('/api/trash'),
+  setTrashed: (id, trashed) => apiJson('/api/trash/' + enc(id), {
+    method: trashed ? 'PUT' : 'DELETE',
+  }),
   getBlindspots: (clipId) => apiJson(`/api/clips/${enc(clipId)}/blindspots`),
   addBlindspot: (clipId, payload) =>
     apiJson(`/api/clips/${enc(clipId)}/blindspots`, {
@@ -1322,6 +1329,7 @@ async function init() {
 }
 
 async function selectClip(clipId, opts = {}) {
+  const selection = ++state.selection;
   if (!opts.fromImport) state.ytImport.autoSelect = false;
   cancelRecording();
   stopChorusing();
@@ -1330,6 +1338,7 @@ async function selectClip(clipId, opts = {}) {
 
   try {
     const data = await api.getClip(clipId);
+    if (selection !== state.selection) return;
     if (opts.fromImport && !state.ytImport.autoSelect) return;
     if (opts.fromImport) state.stage1RevealText = false;
     state.activeClipId = clipId;
@@ -2279,6 +2288,90 @@ function isYtImportRunning() {
   return state.ytImport.job?.status === 'running';
 }
 
+async function toggleTrash() {
+  if (state.trashBusy) return;
+  state.trashBusy = true;
+  try {
+    state.trash = state.trash ? null : await api.listTrash();
+  } catch {
+    setStatus(t('stage1.trashRefreshFailed'), 'error');
+  } finally {
+    state.trashBusy = false;
+    if (state.stage === 1) renderStageContent();
+  }
+}
+
+async function changeTrash(id, trashed) {
+  if (state.trashBusy || isYtImportRunning() || state.ytImport.submitting) return;
+  state.trashBusy = true;
+  let committed = false;
+  try {
+    const result = await api.setTrashed(id, trashed);
+    if (result?.trashed !== trashed) throw new Error('Unexpected trash response');
+    committed = true;
+    if (trashed) {
+      state.clips = state.clips.filter(c => c.id !== id);
+      state.clipLoadState = state.clips.length ? 'ready' : 'empty';
+      if (state.activeClipId === id) {
+        ++state.selection;
+        stopChorusing();
+        audio.stopAll(true);
+        resetRecordingForSegment();
+        releasePeek(true);
+        state.activeClipId = null;
+        state.clip = null;
+        state.clipWaveformPeaks = [];
+        state.segmentWaveform = null;
+        state.blindspots = [];
+        state.stage = 1;
+        if (state.clips.length) await selectClip(state.clips[0].id);
+      }
+    } else {
+      state.trash = state.trash.filter(c => c.id !== id);
+      const list = await api.listClips();
+      if (!list.clips?.some(c => c.id === id)) throw new Error('Clip unavailable');
+      state.clips = list.clips;
+      state.clipLoadState = 'ready';
+      if (state.stage === 1) await selectClip(id);
+    }
+    if (trashed && state.trash) state.trash = await api.listTrash();
+    setStatus(t(trashed ? 'stage1.moved' : 'stage1.restored'), 'ok');
+  } catch {
+    if (committed) state.trash = null;
+    setStatus(t(committed ? 'stage1.trashRefreshFailed' : 'stage1.trashFailed'), 'error', 6000);
+  } finally {
+    state.trashBusy = false;
+    if (state.stage === 1) renderAll();
+  }
+}
+
+function trashAction(clip, trashed) {
+  const label = t(trashed ? 'stage1.move' : 'stage1.restore');
+  return el('button', {
+    type: 'button', className: 'btn btn-ghost',
+    text: label, 'aria-label': label + ' · ' + (clip.title || clip.id),
+    dataset: { testid: (trashed ? 'trash-' : 'restore-') + clip.id },
+    disabled: state.trashBusy || isYtImportRunning() || state.ytImport.submitting,
+    onClick: () => changeTrash(clip.id, trashed),
+  });
+}
+
+function renderTrash() {
+  const panel = el('div', { className: 'clip-list', dataset: { testid: 'trash-list' } });
+  const bytes = state.trash.reduce((sum, c) => sum + c.bytes, 0);
+  panel.appendChild(el('div', {
+    className: 'trash-summary muted-note',
+    text: bytes ? t('stage1.trashSize', { mb: (bytes / 1048576).toFixed(2) }) : t('stage1.trashEmpty'),
+  }));
+  for (const clip of state.trash) {
+    panel.appendChild(el('div', { className: 'trash-item' }, [
+      el('span', { className: 'clip-row-title', text: clip.title || clip.id }),
+      trashAction(clip, false),
+    ]));
+  }
+  return panel;
+}
+
 function renderStage1() {
   const root = el('section', {
     className: 'stage-container',
@@ -2290,6 +2383,12 @@ function renderStage1() {
   const head = el('div', { className: 'section-head' }, [
     el('h2', { className: 'section-title', text: t('stage1.clipsHeading', { count: state.clips.length }) }),
     el('div', { className: 'section-head-actions' }, [
+      el('button', {
+        type: 'button', className: 'btn btn-ghost',
+        text: t('stage1.trash'), onClick: toggleTrash,
+        'aria-expanded': String(Boolean(state.trash)),
+        dataset: { testid: 'toggle-trash' },
+      }),
       el('button', {
         type: 'button',
         className: `btn${showImportPanel ? ' is-active' : ''}`,
@@ -2321,7 +2420,8 @@ function renderStage1() {
   } else {
     for (const c of state.clips) {
       const isSelected = c.id === state.activeClipId;
-      clipList.appendChild(
+      const row = el('div', { className: 'clip-entry' });
+      row.appendChild(
         el(
           'button',
           {
@@ -2346,10 +2446,13 @@ function renderStage1() {
           ]
         )
       );
+      row.appendChild(trashAction(c, true));
+      clipList.appendChild(row);
     }
   }
 
   root.appendChild(head);
+  if (state.trash) root.appendChild(renderTrash());
   if (showImportPanel) {
     root.appendChild(buildYoutubeImportPanel());
   }
