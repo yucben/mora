@@ -89,7 +89,11 @@ Windows 桌面版把片段存放在 `%LOCALAPPDATA%\com.yucben.mora\clips`，源
 | `segments.json` | 片段信息、每句的原文和起止时间 |
 | `blindspots.md` | 该片段的历史盲点和手动记录 |
 
-学习笔记单独存放在 `clips/.study-notes/`。每条笔记都有一份原声音频，备份时请包含这个隐藏目录。原有的盲点记录保留在各自的片段里。
+学习笔记单独存放在 `clips/.study-notes/`。每条笔记都有一份原声音频，备份时请包含这个隐藏目录。
+
+**清空回收站**
+
+`clips/<id>/blindspots.md` → `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`
 
 如果本机已有 faster-whisper 模型，可以在启动服务前用环境变量 `WHISPER_MODEL_DIR` 指定模型目录。要指定 uv 可执行文件的路径，设置 `STUDY_UV_BIN`。
 

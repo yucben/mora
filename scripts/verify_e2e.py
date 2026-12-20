@@ -1078,6 +1078,13 @@ def verify_empty_trash(page, base_url, clip_id):
     empty.dblclick()
     expect(confirm).to_be_visible()
     page.reload(wait_until="networkidle")
+
+    # A reused host address can point to a different library with the same IDs.
+    foreign = [{**before[0], "library_key": "another-library"}]
+    page.route(trash, lambda route: route.fulfill(json=foreign), times=1)
+    toggle.click()
+    expect(page.locator("#status-message.is-error")).to_contain_text("重新打开")
+    expect(empty).to_have_count(0)
     toggle.click()
     expect(empty).to_be_visible()
     expect(confirm).to_be_hidden()
@@ -1095,6 +1102,16 @@ def verify_empty_trash(page, base_url, clip_id):
     expect(restore).to_be_enabled()
     assert has_draft()
 
+    # Another window moves our active clip to Trash while this library stays open.
+    restore.click()
+    active = page.get_by_test_id("clip-item-" + clip_id)
+    expect(active).to_have_attribute("aria-current", "true")
+    toggle.click()
+    assert page.request.put(trash + "/" + clip_id).ok
+    toggle.click()
+    expect(restore).to_be_visible()
+    before = page.request.get(trash).json()
+
     # Hold the real DELETE while the user presses the button twice.
     pending = []
     page.route(trash, pending.append)
@@ -1111,6 +1128,8 @@ def verify_empty_trash(page, base_url, clip_id):
     expect(empty).to_have_count(0)
     assert page.request.get(trash).json() == []
     assert not has_draft()
+    expect(active).to_have_count(0)
+    expect(page.locator('[data-testid^="clip-item-"][aria-current="true"]')).to_have_count(1)
 
 
 def main() -> None:

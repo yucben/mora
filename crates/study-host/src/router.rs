@@ -1189,6 +1189,51 @@ print(json.dumps({
         (base, ctx)
     }
 
+    fn sample_trash_confirmation(ctx: &AppContext) -> Vec<u8> {
+        let list = dispatch(ctx, &HttpMethod::Get, "/api/trash", &[], None);
+        assert_eq!(list.status, 200);
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&list.body).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "sample-clip");
+        assert_eq!(items[0]["library_key"], ctx.store.library_key());
+        assert!(items[0]["token"].is_string());
+        serde_json::to_vec(&serde_json::json!({
+            "items": [{"id": items[0]["id"], "token": items[0]["token"]}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn damaged_trash_marker_blocks_emptying_but_not_restoring_other_clips() {
+        let (base, ctx) = setup_fixture("damaged-marker");
+        let marker = ctx.store.clips_root().join("broken/.mora-trashed-v1");
+        fs::create_dir_all(&marker).unwrap();
+        fs::write(marker.join("token-0123456789abcdef"), b"").unwrap();
+        fs::write(marker.join("extra"), b"keep").unwrap();
+
+        let url = "/api/trash/sample-clip";
+        assert_eq!(dispatch(&ctx, &HttpMethod::Put, url, &[], None).status, 200);
+        let body = sample_trash_confirmation(&ctx);
+        assert_eq!(dispatch(&ctx, &HttpMethod::Delete, "/api/trash", &body, None).status, 400);
+        assert_eq!(dispatch(&ctx, &HttpMethod::Delete, url, &[], None).status, 200);
+        assert_eq!(dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None).status, 200);
+        assert_eq!(fs::read(marker.join("extra")).unwrap(), b"keep");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn trash_confirmation_does_not_follow_a_library_to_another_directory() {
+        let (base, ctx) = setup_fixture("moved-trash");
+        let url = "/api/trash/sample-clip";
+        assert_eq!(dispatch(&ctx, &HttpMethod::Put, url, &[], None).status, 200);
+        let body = sample_trash_confirmation(&ctx);
+        let moved = base.join("moved");
+        fs::rename(ctx.store.clips_root(), &moved).unwrap();
+        let other = AppContext::new(moved.clone(), ctx.ui_dir.clone());
+        assert_eq!(dispatch(&other, &HttpMethod::Delete, "/api/trash", &body, None).status, 409);
+        assert!(moved.join("sample-clip/audio.wav").is_file());
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn trash_survives_restart_without_rewriting_study_files() {
         let (base, ctx) = setup_fixture("trash");
@@ -1675,17 +1720,9 @@ print(json.dumps({
         let url = format!("/api/notes/{}", note["id"].as_str().unwrap());
         let audio_url = format!("{url}/audio.wav");
         let move_clip = |method| dispatch(&ctx, &method, "/api/trash/sample-clip", &[], None);
-        let confirmation = || {
-            let response = dispatch(&ctx, &HttpMethod::Get, "/api/trash", &[], None);
-            let trash: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-            assert!(trash[0]["token"].is_string());
-            serde_json::to_vec(&serde_json::json!({
-                "items": [{"id": trash[0]["id"], "token": trash[0]["token"]}]
-            })).unwrap()
-        };
         let empty = |body: &[u8]| dispatch(&ctx, &HttpMethod::Delete, "/api/trash", body, None);
         assert_eq!(move_clip(HttpMethod::Put).status, 200);
-        let stale = confirmation();
+        let stale = sample_trash_confirmation(&ctx);
         assert_eq!(move_clip(HttpMethod::Delete).status, 200);
         assert_eq!(empty(&stale).status, 409);
         assert_eq!(move_clip(HttpMethod::Put).status, 200);
@@ -1693,7 +1730,7 @@ print(json.dumps({
         assert_eq!(empty(br#"{"items":[{"id":"sample-clip"}]}"#).status, 400);
         assert_eq!(empty(br#"{"items":[]}"#).status, 409);
         assert_eq!(empty(&stale).status, 409);
-        let current = confirmation();
+        let current = sample_trash_confirmation(&ctx);
         let result = empty(&current);
         assert_eq!(result.status, 200);
         assert_eq!(result.body, br#"{"deleted":["sample-clip"]}"#);

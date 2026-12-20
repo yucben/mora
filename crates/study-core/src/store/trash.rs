@@ -9,6 +9,7 @@ use std::path::Path;
 #[derive(serde::Serialize)]
 pub struct TrashedClip {
     pub id: ClipId,
+    pub library_key: String,
     pub token: String,
     pub title: String,
     pub bytes: u64,
@@ -71,7 +72,15 @@ fn marker_token(marker: &Path) -> Result<String, CoreError> {
     Ok(name)
 }
 
-fn remove_marker(marker: &Path, token: &str) -> Result<(), CoreError> {
+fn trash_token(marker: &Path, library_key: &str) -> Result<Option<String>, CoreError> {
+    if !directory(marker)? {
+        return Ok(None);
+    }
+    Ok(Some(format!("{library_key}:{}", marker_token(marker)?)))
+}
+
+fn remove_marker(marker: &Path) -> Result<(), CoreError> {
+    let token = marker_token(marker)?;
     if token.starts_with("token-") {
         fs::remove_file(marker.join(token))?;
     }
@@ -128,7 +137,7 @@ impl ClipStore {
             if notes.try_exists()? {
                 fs::read_to_string(notes)?;
             }
-            remove_marker(&marker, &marker_token(&marker)?)?;
+            remove_marker(&marker)?;
         }
         Ok(())
     }
@@ -143,6 +152,7 @@ impl ClipStore {
     }
 
     fn scan_trash(&self, deleting: bool) -> Result<Vec<TrashedClip>, CoreError> {
+        let library_key = self.library_key();
         let mut items = Vec::new();
         for entry in fs::read_dir(self.clips_root())? {
             let entry = entry?;
@@ -152,10 +162,16 @@ impl ClipStore {
             let dir = entry.path();
             let meta = dir.symlink_metadata()?;
             let marker = dir.join(TRASH_MARKER);
-            if !ordinary(&meta) || !meta.is_dir() || !directory(&marker)? {
+            if !ordinary(&meta) || !meta.is_dir() {
                 continue;
             }
-            let token = marker_token(&marker)?;
+            let token = match trash_token(&marker, &library_key) {
+                Ok(Some(token)) => token,
+                Ok(None) => continue,
+                // Keep other clips restorable, but never clear a partial listing.
+                Err(_) if !deleting => continue,
+                Err(error) => return Err(error),
+            };
             let mut bytes = 0;
             let mut title = id.to_string();
             for file in fs::read_dir(&dir)? {
@@ -186,7 +202,7 @@ impl ClipStore {
                     return Err(unexpected());
                 }
             }
-            items.push(TrashedClip { id, token, title, bytes });
+            items.push(TrashedClip { id, library_key: library_key.clone(), token, title, bytes });
         }
         items.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(items)
@@ -220,7 +236,7 @@ impl ClipStore {
         let dir = self.clip_dir(&item.id);
         let marker = dir.join(TRASH_MARKER);
         // Other programs may have replaced a later item during this batch.
-        if !directory(&dir)? || !directory(&marker)? || marker_token(&marker)? != item.token {
+        if !directory(&dir)? || trash_token(&marker, &item.library_key)?.as_ref() != Some(&item.token) {
             return Err(CoreError::AlreadyExists("trash changed".into()));
         }
         let history = dir.join("blindspots.md");
@@ -248,11 +264,12 @@ impl ClipStore {
         if let Some(target) = target {
             fs::rename(history, target)?;
         }
-        remove_marker(&marker, &item.token)?;
-        if let Err(e) = fs::remove_dir(&dir) {
-            let _ = fs::create_dir(marker);
-            return Err(e.into());
-        }
+        // Release the ID atomically. Interrupted cleanup can now leave only a
+        // hidden marker, never an empty clip directory that blocks reimport.
+        let retired = self.clips_root().join(format!(".mora-deleted-{}", nonce()));
+        fs::rename(&dir, &retired)?;
+        let _ = remove_marker(&retired.join(TRASH_MARKER));
+        let _ = fs::remove_dir(retired);
         Ok(())
     }
 }

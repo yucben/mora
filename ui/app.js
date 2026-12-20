@@ -497,7 +497,13 @@ const api = {
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/cues`),
   getSegmentCoach: (clipId, segId) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/coach`),
-  listTrash: () => apiJson('/api/trash'),
+  async listTrash() {
+    const items = await apiJson('/api/trash');
+    if (items.some(item => !item.library_key || item.library_key !== state.libraryKey)) {
+      throw new Error('Trash belongs to a different library');
+    }
+    return items;
+  },
   async emptyTrash(items) {
     // Even a failed batch can report clips already deleted.
     const response = await fetch('/api/trash', {
@@ -1369,6 +1375,7 @@ async function init() {
 
 function useStudyLibrary(key) {
   if (!key || state.libraryKey === key) return;
+  state.trash = null;
   state.libraryKey = key;
   state.session = studySession(key, () => {
     setStatus(t('status.sessionOnly'), 'error', 6000);
@@ -2388,6 +2395,31 @@ function trashActionDisabled() {
   return state.trashBusy || isYtImportRunning() || state.ytImport.submitting;
 }
 
+async function removeFromLibrary(ids) {
+  state.clips = state.clips.filter(c => !ids.has(c.id));
+  state.clipLoadState = state.clips.length ? 'ready' : 'empty';
+  if (ids.has(state.selection?.clipId)) state.selection = null;
+  if (ids.has(state.activeClipId)) {
+    stopChorusing();
+    audio.stopAll(true);
+    resetRecordingForSegment();
+    releasePeek(true);
+    state.activeClipId = null;
+    state.clip = null;
+    state.clipWaveformPeaks = [];
+    state.segmentWaveform = null;
+    state.blindspots = [];
+    state.blindspotsMarkdown = '';
+    state.showRawMarkdown = false;
+    state.lastGrade = null;
+    state.clozeHint = null;
+    state.coach = { key: null, data: null, loading: false, error: null };
+    state.cues = { key: null, data: null, loading: false, error: null };
+    state.stage = 1;
+    if (state.clips.length) await selectClip(state.clips[0].id);
+  }
+}
+
 async function changeTrash(id, trashed) {
   if (trashActionDisabled()) return;
   state.trashBusy = true;
@@ -2397,28 +2429,7 @@ async function changeTrash(id, trashed) {
     if (result?.trashed !== trashed) throw new Error('Unexpected trash response');
     committed = true;
     if (trashed) {
-      state.clips = state.clips.filter(c => c.id !== id);
-      state.clipLoadState = state.clips.length ? 'ready' : 'empty';
-      if (state.selection?.clipId === id) state.selection = null;
-      if (state.activeClipId === id) {
-        stopChorusing();
-        audio.stopAll(true);
-        resetRecordingForSegment();
-        releasePeek(true);
-        state.activeClipId = null;
-        state.clip = null;
-        state.clipWaveformPeaks = [];
-        state.segmentWaveform = null;
-        state.blindspots = [];
-        state.blindspotsMarkdown = '';
-        state.showRawMarkdown = false;
-        state.lastGrade = null;
-        state.clozeHint = null;
-        state.coach = { key: null, data: null, loading: false, error: null };
-        state.cues = { key: null, data: null, loading: false, error: null };
-        state.stage = 1;
-        if (state.clips.length) await selectClip(state.clips[0].id);
-      }
+      await removeFromLibrary(new Set([id]));
     } else {
       state.trash = state.trash.filter(c => c.id !== id);
       const list = await api.listClips();
@@ -2456,6 +2467,7 @@ function trashAction(clip, trashed) {
 
 async function emptyTrash(snapshot) {
   if (trashActionDisabled() || state.trash !== snapshot) return;
+  const session = state.session;
   state.trashBusy = true;
   renderStageContent();
   try {
@@ -2469,23 +2481,31 @@ async function emptyTrash(snapshot) {
     if (ids.size !== deleted.length || (ok && ids.size !== expected.size)) {
       throw new Error('Unexpected trash response');
     }
-    state.session.forgetClips(ids);
+    session.forgetClips(ids);
+    if (session !== state.session) return;
     // Re-importing the same clip ID must not reuse old segment data.
     for (const cache of [state.passedSegments, state.hintCache, audio.cache]) {
       for (const key of cache.keys()) {
         if (ids.has(key.split(':', 1)[0])) cache.delete(key);
       }
     }
+    // Another window may have moved the current clip to Trash. On a partial
+    // failure the remaining items still belong in Trash, not the library.
+    await removeFromLibrary(expected);
     if (!ok) throw new Error('Incomplete trash deletion');
     state.trash = [];
     setStatus(t('stage1.trashEmpty'), 'ok');
   } catch {
     // Another window may have changed the list. Require a fresh confirmation.
     state.trash = await api.listTrash().catch(() => null);
-    setStatus(t('stage1.trashFailed'), 'error', 6000);
+    setStatus(t(state.trash ? 'stage1.trashFailed' : 'stage1.trashRefreshFailed'), 'error', 6000);
   } finally {
+    if (session !== state.session) {
+      state.trash = null;
+      setStatus(t('stage1.trashRefreshFailed'), 'error', 6000);
+    }
     state.trashBusy = false;
-    if (state.stage === 1) renderStageContent();
+    if (state.stage === 1) renderAll();
   }
 }
 

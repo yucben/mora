@@ -41,7 +41,11 @@ If the input meter stays flat while you speak, stop recording and select your mi
 
 In Deep Understanding (`Ctrl+3`), select an expression in the active segment and press `Ctrl+S`. With no selection, the same shortcut saves the sentence. The note includes the source, playback position, sentence audio and any available translation.
 
-Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Each saved note has its own audio copy in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio. Existing `blindspots.md` entries stay with their clips.
+Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Each saved note has its own audio copy in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio.
+
+**Empty Trash**
+
+`clips/<id>/blindspots.md` → `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`
 
 ## Keyboard shortcuts
 
