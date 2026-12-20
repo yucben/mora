@@ -518,6 +518,47 @@ def clear_study_session(page) -> None:
     }""")
 
 
+def verify_library_switch(browser, base_url):
+    # The same host address can serve a different directory after a restart.
+    page = browser.new_page()
+    try:
+        first, second = (clip["id"] for clip in CLIP_FIXTURES)
+        index = base_url + "/api/clips"
+        previous = page.request.get(index).json()
+        previous["library_key"] = "old-library"
+        previous["clips"][1]["title"] = "Old library only"
+        detail = page.request.get(index + "/" + first).json()
+        detail["library_key"] = previous["library_key"]
+        page.route(index, lambda route: route.fulfill(json=previous), times=1)
+        page.route(index + "/" + first, lambda route: route.fulfill(json=detail), times=1)
+        page.goto(base_url, wait_until="networkidle")
+        neighbor = page.get_by_test_id("clip-item-" + second)
+        expect(neighbor).to_contain_text("Old library only")
+        page.get_by_test_id("favorite-" + second).click()
+        pending = []
+        page.route(index, pending.append, times=1)
+        with page.expect_request(index):
+            neighbor.click()
+        expect(page.get_by_test_id("favorite-" + second)).to_have_count(0)
+        expect(page.get_by_test_id("start-blind-btn")).to_have_count(0)
+        pending[0].continue_()
+        expect(neighbor).to_contain_text(CLIP_FIXTURES[1]["title"])
+        expect(page.locator("#topbar-clip-title")).to_have_text(CLIP_FIXTURES[0]["title"])
+        expect(page.get_by_test_id("favorite-" + second)).to_have_attribute("aria-pressed", "false")
+        old_star = "mora.study.v1.old-library.favorite." + second
+        assert page.evaluate("key => localStorage.getItem(key)", old_star) == "true"
+
+        # If the next restart interrupts the refresh, leave the old rows inaccessible.
+        page.route(index + "/" + first, lambda route: route.fulfill(json=detail), times=1)
+        page.route(index, lambda route: route.fulfill(status=503, json={}), times=1)
+        page.get_by_test_id("clip-item-" + first).click()
+        expect(page.locator("#topbar-clip-title")).to_have_text("本地服务未连接")
+        expect(neighbor).to_have_count(0)
+        expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
+    finally:
+        page.close()
+
+
 def verify_library(page, tmp_clips):
     first, second = (clip["id"] for clip in CLIP_FIXTURES)
     file = tmp_clips / first / "segments.json"
@@ -1312,6 +1353,7 @@ def main() -> None:
             expect(page.get_by_test_id("unreadable-clips")).to_have_count(0)
             expect(page.get_by_test_id("clip-item-" + CLIP_FIXTURES[1]["id"])).to_be_visible()
 
+            verify_library_switch(browser, base_url)
             verify_library(page, tmp_clips)
             verify_draft_after_list_failure(browser, base_url)
             verify_slice_during_import(page, base_url)

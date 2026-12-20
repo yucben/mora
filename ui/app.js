@@ -479,8 +479,8 @@ async function apiBuffer(url) {
 const api = {
   async listClips() {
     const data = await apiJson('/api/clips');
-    state.unreadableClips = Array.isArray(data.unreadable) ? data.unreadable : [];
     useStudyLibrary(data.library_key);
+    state.unreadableClips = Array.isArray(data.unreadable) ? data.unreadable : [];
     return data;
   },
   getClip: (id) => apiJson(`/api/clips/${enc(id)}`),
@@ -1377,6 +1377,14 @@ async function init() {
 
 function useStudyLibrary(key) {
   if (!key || state.libraryKey === key) return;
+  if (state.libraryKey) {
+    // A restarted host may reuse IDs. Keep this page, its callbacks and caches
+    // bound to the original library until startup reads the new index.
+    state.selection = null;
+    document.body.inert = true;
+    window.location.reload();
+    throw new Error('Library changed');
+  }
   state.trash = null;
   state.libraryKey = key;
   state.librarySearch = '';
