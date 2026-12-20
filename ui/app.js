@@ -560,7 +560,7 @@ class AudioEngine {
     this.startedAtCtxTime = 0;
     this.startOffsetSec = 0;
     this.pausedOffsetSec = 0;
-    this.loadSeq = 0;
+    this.playSeq = 0;
     this.onNaturalEnded = null;
   }
 
@@ -589,16 +589,14 @@ class AudioEngine {
     if (this.activeKey === key && this.activeBuffer) {
       return this.activeBuffer;
     }
-    const seq = ++this.loadSeq;
+    const seq = this.playSeq;
     const ctx = this.ensureContext();
     let buffer = this.cache.get(key);
     if (!buffer) {
       const raw = await api.getSegmentAudio(clipId, segId, speed);
       buffer = await ctx.decodeAudioData(raw.slice(0));
+      if (seq !== this.playSeq) return null;
       this.cachePut(key, buffer);
-    }
-    if (seq !== this.loadSeq) {
-      return null;
     }
     this.activeKey = key;
     this.activeBuffer = buffer;
@@ -606,6 +604,8 @@ class AudioEngine {
   }
 
   stopNative(resetOffset = false) {
+    // A play request may still be resuming the context, fetching or decoding.
+    this.playSeq++;
     if (this.source) {
       const s = this.source;
       this.source = null;
@@ -681,18 +681,21 @@ class AudioEngine {
     if (!state.activeClipId || !seg) return;
     this.stopSelf();
     this.stopNative(false);
+    const seq = this.playSeq;
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
+    if (seq !== this.playSeq) return;
     let buffer;
     try {
       buffer = await this.ensureSegmentLoaded(state.activeClipId, seg.id, state.speed);
     } catch (err) {
+      if (seq !== this.playSeq) return;
       setStatus(t('status.audioError', { error: err.message }), 'error');
       return;
     }
-    if (!buffer || dom.notesDialog.open) return;
+    if (seq !== this.playSeq || !buffer || dom.notesDialog.open) return;
 
     const clamped = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.02), offsetSec));
     const src = ctx.createBufferSource();
@@ -719,6 +722,7 @@ class AudioEngine {
 
     src.start(0, clamped);
     syncTransportUi();
+    return true;
   }
 
   pause() {
@@ -763,10 +767,12 @@ class AudioEngine {
     cancelChorusingTimer();
     this.stopNative(false);
     this.stopSelf();
+    const seq = this.playSeq;
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
+    if (seq !== this.playSeq || state.stage !== 4 || buffer !== state.recording.buffer) return;
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(ctx.destination);
@@ -1359,6 +1365,8 @@ async function selectClip(clipId, opts = {}) {
       throw new Error(t('status.invalidClip'));
     }
     if (opts.fromImport) state.stage1RevealText = false;
+    // Playback of the previous clip can start while its replacement loads.
+    audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
@@ -1503,7 +1511,7 @@ async function onActiveSegmentChanged(opts = {}) {
 
   await loadStageResources();
 
-  if (opts.autoPlay) {
+  if (opts.autoPlay && seg === currentSegment()) {
     await audio.replay();
   }
 }
@@ -1603,7 +1611,7 @@ async function setSpeed(nextSpeed) {
   setStatus(t('status.speedSet', { speed: state.speed.toFixed(1) }), 'info', 1400);
 
   if (wasPlaying) {
-    await audio.playFrom(0);
+    if (!await audio.playFrom(0)) return;
     const newDur = audio.getDuration();
     if (ratio > 0.02 && ratio < 0.96 && newDur > 0) {
       await audio.playFrom(ratio * newDur);
@@ -2645,9 +2653,10 @@ function renderStage1() {
 }
 
 async function startBlindOnActiveClip() {
-  if (!state.clip) return;
+  const seg = currentSegment();
+  if (!seg) return;
   await setStage(2);
-  audio.replay();
+  if (state.stage === 2 && seg === currentSegment()) audio.replay();
 }
 
 async function handleCreateSlice() {

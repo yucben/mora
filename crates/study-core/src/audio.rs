@@ -23,6 +23,7 @@ struct PcmReader<R> {
     channels: u16,
     offset: u64,
     frames: u64,
+    truncated: bool,
 }
 
 impl<R: Read + Seek> PcmReader<R> {
@@ -38,6 +39,9 @@ impl<R: Read + Seek> PcmReader<R> {
             return Err(CoreError::Parse("not a RIFF/WAVE file".into()));
         }
 
+        // Streamed WAVs may use u32::MAX for unknown RIFF and data lengths.
+        let declared = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let mut truncated = declared != u32::MAX && u64::from(declared) + 8 > length;
         let mut pos = 12;
         let mut fmt = None;
         let mut data = None;
@@ -54,7 +58,10 @@ impl<R: Read + Seek> PcmReader<R> {
                     stream.read_exact(&mut bytes)?;
                     fmt = Some(bytes);
                 }
-                b"data" => data = Some((start, available)),
+                b"data" => {
+                    truncated |= size != u64::from(u32::MAX) && size > available;
+                    data = Some((start, available));
+                }
                 _ => {}
             }
             pos = start + size + (size & 1);
@@ -73,7 +80,8 @@ impl<R: Read + Seek> PcmReader<R> {
             return Err(CoreError::Parse("invalid WAV fmt chunk (zero channels or sample rate)".into()));
         }
         let (offset, size) = data.ok_or_else(|| CoreError::Parse("missing WAV data chunk".into()))?;
-        Ok(Self { stream, sample_rate, channels, offset, frames: size / (channels as u64 * 2) })
+        let frames = size / (channels as u64 * 2);
+        Ok(Self { stream, sample_rate, channels, offset, frames, truncated })
     }
 
     fn visit(&mut self, start: u64, end: u64, mut sample: impl FnMut(f32)) -> Result<(), CoreError> {
@@ -110,6 +118,16 @@ impl<R: Read + Seek> PcmReader<R> {
 }
 
 impl WavAudio {
+    /// Restoration requires a complete, playable file. Normal reads can still
+    /// use the available frames of a partial recording.
+    pub(crate) fn validate_file(path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let reader = PcmReader::open(File::open(path)?)?;
+        if reader.truncated || reader.frames == 0 {
+            return Err(CoreError::Parse("invalid or incomplete WAV".into()));
+        }
+        Ok(())
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let mut reader = PcmReader::open(File::open(path)?)?;
         reader.read(0, reader.frames)

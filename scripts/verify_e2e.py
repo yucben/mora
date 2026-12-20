@@ -983,6 +983,39 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         ctx.close()
 
 
+def verify_trash_during_playback(page, clip_id):
+    # Hold a real, playable response until the clip has left the library.
+    page.evaluate("""() => {
+        window.audioStarts = 0;
+        const decode = AudioContext.prototype.decodeAudioData;
+        AudioContext.prototype.decodeAudioData = async function (...args) {
+            const buffer = await decode.apply(this, args);
+            window.audioDecoded = true;
+            return buffer;
+        };
+        const start = AudioBufferSourceNode.prototype.start;
+        AudioBufferSourceNode.prototype.start = function (...args) {
+            window.audioStarts++;
+            return start.apply(this, args);
+        };
+    }""")
+    pending = []
+    url = f"**/api/clips/{clip_id}/segments/1/audio.wav*"
+    page.route(url, pending.append, times=1)
+    with page.expect_request(url):
+        page.get_by_test_id("play-toggle-btn").click()
+    response = pending[0].fetch()
+    assert response.ok
+    page.get_by_test_id("trash-" + clip_id).press("Enter")
+    expect(page.get_by_test_id("clip-item-" + clip_id)).to_have_count(0)
+    with page.expect_response(url):
+        pending[0].fulfill(response=response)
+    page.wait_for_function("window.audioDecoded")
+    assert page.evaluate("window.audioStarts") == 0, "Trashed clip started playing"
+    page.get_by_test_id("play-toggle-btn").click()
+    page.wait_for_function("window.audioStarts === 1")
+
+
 def main() -> None:
     if not HOST_BIN.exists():
         raise FileNotFoundError(f"Release binary missing: {HOST_BIN}. Run `cargo build --workspace --release` first.")
@@ -1377,8 +1410,7 @@ def main() -> None:
             files = [tmp_clips / imported / name for name in ("audio.wav", "segments.json", "blindspots.md")]
             before = [file.read_bytes() for file in files]
             page.keyboard.press("Control+1")
-            page.get_by_test_id("trash-" + imported).press("Enter")
-            expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
+            verify_trash_during_playback(page, imported)
             page.reload(wait_until="networkidle")
             expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
             page.get_by_test_id("toggle-trash").press("Enter")

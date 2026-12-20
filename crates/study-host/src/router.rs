@@ -1195,6 +1195,20 @@ print(json.dumps({
         fs::write(&audio, &before[0][..100]).unwrap();
         assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
         assert!(clip.join(".mora-trashed-v1").is_dir());
+        // Valid RIFF envelope, but the detail and audio readers require PCM.
+        let mut invalid = before[0].clone();
+        invalid[20..22].copy_from_slice(&0u16.to_le_bytes());
+        fs::write(&audio, invalid).unwrap();
+        assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        assert!(clip.join(".mora-trashed-v1").is_dir());
+        assert_eq!(get("/api/clips/sample-clip").status, 404);
+        for data_size in [0, before[0].len() as u32] {
+            let mut invalid = before[0].clone();
+            invalid[40..44].copy_from_slice(&data_size.to_le_bytes());
+            fs::write(&audio, invalid).unwrap();
+            assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+            assert!(clip.join(".mora-trashed-v1").is_dir());
+        }
         fs::write(audio, &before[0]).unwrap();
         for _ in 0..2 {
             assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
