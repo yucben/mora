@@ -276,6 +276,12 @@ const CHUNK_LEXICON: &[(&str, BlindSpotKind, &str, &str)] = &[
         "Standard interview courtesy opener meaning 'thank you for inviting me on the show'.",
     ),
     (
+        "running late",
+        BlindSpotKind::Vocabulary,
+        "chunk_running_late",
+        "To be running late means to be behind schedule.",
+    ),
+    (
         "keep it together",
         BlindSpotKind::Vocabulary,
         "chunk_keep_it_together",

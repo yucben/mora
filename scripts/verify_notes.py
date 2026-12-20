@@ -51,6 +51,29 @@ def session(driver, clips):
         proc.wait(timeout=6)
 
 
+def select_text(sentence, phrase):
+    sentence.evaluate("""(el, phrase) => {
+        // Weak-form highlights can split a phrase across DOM text nodes.
+        const offset = el.textContent.indexOf(phrase);
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const range = document.createRange();
+        let pos = 0;
+        while (walker.nextNode()) {
+            const node = walker.currentNode;
+            const end = pos + node.length;
+            if (pos <= offset && offset < end) range.setStart(node, offset - pos);
+            if (offset + phrase.length <= end) {
+                range.setEnd(node, offset + phrase.length - pos);
+                break;
+            }
+            pos = end;
+        }
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    }""", phrase)
+
+
 def main():
     fixture = CLIP_FIXTURES[0]
     phrase = "keep it together"
@@ -79,26 +102,7 @@ def main():
             sentence = by_id("deep-segment-text")
             expect(sentence).to_have_text(SEG2_TEXT)
             expect(sentence.locator(".weak-inline", has_text="it").first).to_be_visible()
-            sentence.evaluate("""(el, phrase) => {
-                // Weak-form highlights can split a phrase across DOM text nodes.
-                const offset = el.textContent.indexOf(phrase);
-                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-                const range = document.createRange();
-                let pos = 0;
-                while (walker.nextNode()) {
-                    const node = walker.currentNode;
-                    const end = pos + node.length;
-                    if (pos <= offset && offset < end) range.setStart(node, offset - pos);
-                    if (offset + phrase.length <= end) {
-                        range.setEnd(node, offset + phrase.length - pos);
-                        break;
-                    }
-                    pos = end;
-                }
-                const selection = window.getSelection();
-                selection.removeAllRanges();
-                selection.addRange(range);
-            }""", phrase)
+            select_text(sentence, phrase)
             expect(by_id("save-note-btn")).to_contain_text("保存选文")
             page.screenshot(path=SHOT_DIR / "select-expression.png")
             by_id("save-note-btn").click()

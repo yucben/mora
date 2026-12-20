@@ -1,8 +1,9 @@
 //! A note owns its transcript snapshot and an independent sentence WAV.
 //! The hidden directory cannot be a ClipId, so it survives clip removal.
 
-use crate::audio::{encode_wav_16bit, slice_raw_ms, WavAudio};
-use crate::model::{ClipId, CoreError, Segment};
+use crate::audio::{encode_wav_16bit, WavAudio};
+use crate::context::SentenceContext;
+use crate::model::{ClipDetail, ClipId, CoreError, LoopWindow, Segment};
 use crate::store::ClipStore;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -19,6 +20,31 @@ pub enum ReviewStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAnswer {
+    pub question: String,
+    pub answer: String,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct NoteDraft {
+    pub selected_text: String,
+    pub sentence: Option<String>,
+    #[serde(default)]
+    pub whole_sentence: bool,
+    #[serde(default)]
+    pub example: bool,
+    pub translation: Option<String>,
+    #[serde(default)]
+    pub omit_translation: bool,
+    #[serde(default)]
+    pub explanations: Vec<String>,
+    #[serde(default)]
+    pub answers: Vec<NoteAnswer>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudyNote {
     pub id: String,
     pub clip_id: ClipId,
@@ -32,63 +58,12 @@ pub struct StudyNote {
     pub translation: Option<String>,
     pub comment: String,
     pub status: ReviewStatus,
-}
-
-// Mirror ingest_worker.py's sentence boundaries. Long sentences can be split
-// across timed breath groups. Bound expansion on unpunctuated transcripts.
-fn continues(left: &Segment, right: &Segment) -> bool {
-    let last = left
-        .text
-        .split_whitespace()
-        .next_back()
-        .unwrap_or("")
-        .trim_end_matches(['"', '\'', '”', '’', ')', ']']);
-    let abbreviation = matches!(
-        last.to_ascii_lowercase().as_str(),
-        "u.s."
-            | "u.s.a."
-            | "d.c."
-            | "mr."
-            | "mrs."
-            | "ms."
-            | "dr."
-            | "st."
-            | "jr."
-            | "sr."
-            | "npr."
-            | "a.m."
-            | "p.m."
-            | "e.g."
-            | "i.e."
-            | "vs."
-    );
-    (abbreviation || !last.ends_with(['.', '?', '!']))
-        && right.original_start_ms.saturating_sub(left.original_end_ms) < 850
-}
-
-fn sentence_segments(segments: &[Segment], index: usize) -> &[Segment] {
-    const MAX_SPAN_MS: u32 = 30_000;
-    let mut first = index;
-    let mut last = index;
-    let within_limit = |a: usize, b: usize| {
-        segments[b]
-            .original_end_ms
-            .saturating_sub(segments[a].original_start_ms)
-            <= MAX_SPAN_MS
-    };
-    while first > 0
-        && within_limit(first - 1, last)
-        && continues(&segments[first - 1], &segments[first])
-    {
-        first -= 1;
-    }
-    while last + 1 < segments.len()
-        && within_limit(first, last + 1)
-        && continues(&segments[last], &segments[last + 1])
-    {
-        last += 1;
-    }
-    &segments[first..=last]
+    #[serde(default)]
+    pub example: bool,
+    #[serde(default)]
+    pub explanations: Vec<String>,
+    #[serde(default)]
+    pub answers: Vec<NoteAnswer>,
 }
 
 // Older clips omit translation. Read only this optional field without changing
@@ -230,12 +205,22 @@ impl ClipStore {
 
     fn sentence_wav(&self, id: &ClipId, start_ms: u32, end_ms: u32) -> Result<Vec<u8>, CoreError> {
         require_path(&self.clip_dir(id).join("audio.wav"), fs::Metadata::is_file)?;
-        let audio = self.load_audio(id)?;
-        let samples = slice_raw_ms(&audio.samples, audio.sample_rate, start_ms, end_ms);
-        if samples.is_empty() || end_ms > audio.duration_ms() {
+        let audio = self.load_window(id, LoopWindow { start_ms, end_ms })?;
+        let frame = |ms| u64::from(ms) * u64::from(audio.sample_rate) / 1000;
+        if audio.samples.is_empty() || audio.samples.len() as u64 != frame(end_ms) - frame(start_ms) {
             return Err(CoreError::Parse("audio does not cover the sentence".into()));
         }
-        Ok(encode_wav_16bit(samples, audio.sample_rate))
+        Ok(encode_wav_16bit(&audio.samples, audio.sample_rate))
+    }
+
+    pub fn context_translation(
+        &self,
+        clip: &ClipDetail,
+        segment_id: u32,
+        context: &SentenceContext,
+    ) -> Option<String> {
+        let path = self.clip_dir(&clip.id).join("segments.json");
+        saved_translation(&path, segment_id, clip.segments.get(context.span.clone())?)
     }
 
     pub fn create_note(
@@ -245,32 +230,56 @@ impl ClipStore {
         selected_text: Option<&str>,
         translation: Option<&str>,
     ) -> Result<StudyNote, CoreError> {
+        self.save_note(id, segment_id, NoteDraft {
+            selected_text: selected_text.unwrap_or_default().into(),
+            whole_sentence: selected_text.is_none(),
+            translation: translation.map(str::to_owned),
+            ..NoteDraft::default()
+        })
+    }
+
+    pub fn save_note(
+        &self,
+        id: &ClipId,
+        segment_id: u32,
+        draft: NoteDraft,
+    ) -> Result<StudyNote, CoreError> {
         let clip_dir = self.clip_dir(id);
         require_path(&clip_dir, fs::Metadata::is_dir)?;
         let json = clip_dir.join("segments.json");
         require_path(&json, fs::Metadata::is_file)?;
         let clip = self.load_clip(id)?;
-        let index = clip.segment_index(segment_id)?;
-        let parts = sentence_segments(&clip.segments, index);
-        let sentence = parts
-            .iter()
-            .map(|s| s.text.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let selected_text = selected_text.unwrap_or(&sentence).trim();
+        let context = clip.sentence_context(segment_id)?;
+        let sentence = if draft.example {
+            draft.sentence.unwrap_or_default()
+        } else {
+            // A neighboring batch may have completed since this lesson opened.
+            if draft.sentence.is_some_and(|s| s != context.sentence) {
+                return Err(CoreError::InvalidParameter("sentence changed".into()));
+            }
+            context.sentence.clone()
+        };
+        let selected_text = if draft.whole_sentence { &sentence } else { &draft.selected_text }.trim();
         if clip.id != *id || selected_text.is_empty() || !sentence.contains(selected_text) {
-            return Err(CoreError::InvalidParameter(
-                "selection must belong to the original sentence".into(),
-            ));
+            return Err(CoreError::InvalidParameter("selection outside the sentence".into()));
         }
-        let start_ms = parts[0].original_start_ms;
-        let end_ms = parts[parts.len() - 1].original_end_ms;
-        let translation = translation
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .or_else(|| saved_translation(&json, segment_id, parts));
-        let wav = self.sentence_wav(id, start_ms, end_ms)?;
+        let start_ms = context.start_ms;
+        let end_ms = context.end_ms;
+        let translation = if draft.omit_translation {
+            None
+        } else {
+            draft.translation
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim().to_owned())
+                .or_else(|| {
+                    if draft.example { None } else { self.context_translation(&clip, segment_id, &context) }
+                })
+        };
+        let wav = if draft.example {
+            None
+        } else {
+            Some(self.sentence_wav(id, start_ms, end_ms)?)
+        };
 
         let (root, _lock) = self.lock_notes()?;
         let mut stamp = timestamp();
@@ -292,14 +301,19 @@ impl ClipStore {
             selected_text: selected_text.to_owned(),
             sentence,
             translation,
-            comment: String::new(),
+            example: draft.example,
+            explanations: draft.explanations,
+            answers: draft.answers,
+            comment: draft.comment,
             status: ReviewStatus::Pending,
         };
 
         let stage = root.join(format!(".{}.tmp", note.id));
         fs::create_dir(&stage)?;
         let result = (|| -> Result<(), CoreError> {
-            write_new(&stage.join("audio.wav"), &wav)?;
+            if let Some(bytes) = wav {
+                write_new(&stage.join("audio.wav"), &bytes)?;
+            }
             write_new(&stage.join("note.json"), &metadata_bytes(&note)?)?;
             fs::rename(&stage, root.join(&note.id))?;
             Ok(())
@@ -382,6 +396,9 @@ impl ClipStore {
     pub fn note_audio(&self, note_id: &str) -> Result<Vec<u8>, CoreError> {
         let root = self.notes_root();
         let note = read_note(&root, note_id)?;
+        if note.example {
+            return Err(CoreError::NotFound("example has no recording".into()));
+        }
         let wav = root.join(note_id).join("audio.wav");
         require_path(&wav, fs::Metadata::is_file)?;
         let bytes = fs::read(wav)?;
@@ -399,6 +416,7 @@ impl ClipStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::sentence_range;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
@@ -447,6 +465,28 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(self.store.clips_root()).unwrap();
         }
+    }
+
+    #[test]
+    fn coach_and_notes_share_context_without_crossing_a_transcript_gap() {
+        let lib = Library::staged();
+        let mut clip = lib.store.load_clip(&lib.id).unwrap();
+        clip.segments[1].id = 900;
+        let first = clip.sentence_context(900).unwrap();
+        assert_eq!(first.sentence, "I was running late for another meeting.");
+        assert_eq!((first.start_ms, first.end_ms), (1000, 3000));
+        assert_eq!(first.previous.as_deref(), Some("Hello."));
+        assert_eq!(first.next.as_deref(), Some("Bye!"));
+        assert_eq!(first, clip.sentence_context(3).unwrap());
+
+        clip.transcript_complete = false;
+        clip.segments[2].original_start_ms = 180_000;
+        clip.segments[2].original_end_ms = 181_000;
+        clip.segments.truncate(3);
+        let incomplete = clip.sentence_context(900).unwrap();
+        assert_eq!(incomplete.next, None);
+        assert_eq!(incomplete.sentence, "I was running");
+        assert_eq!(clip.sentence_context(3).unwrap().previous, None);
     }
 
     #[test]
@@ -538,6 +578,36 @@ mod tests {
         fs::write(&path, clip.to_string()).unwrap();
         let repeated = store.create_note(&lib.id, 2, None, None).unwrap();
         assert_eq!(repeated.translation.as_deref(), Some("开会要迟到了。"));
+    }
+
+    #[test]
+    fn chosen_answers_and_examples_survive_without_a_source_or_coach() {
+        let lib = Library::staged();
+        let store = &lib.store;
+        let draft = NoteDraft {
+            selected_text: "running late".into(),
+            omit_translation: true,
+            explanations: vec!["快迟到了".into()],
+            answers: vec![NoteAnswer { question: "跑步？".into(), answer: "表示迟到。".into() }],
+            comment: "记住搭配".into(),
+            ..NoteDraft::default()
+        };
+        let saved = store.save_note(&lib.id, 2, draft.clone()).unwrap();
+        assert_eq!(saved.translation, None);
+        assert_eq!(saved.explanations, draft.explanations);
+        assert_eq!(saved.answers, draft.answers);
+        assert_eq!(saved.comment, draft.comment);
+        let mut another = NoteDraft { sentence: Some("We are running late.".into()), ..draft };
+        assert!(store.save_note(&lib.id, 2, another.clone()).is_err());
+        another.example = true;
+        let example = store.save_note(&lib.id, 2, another).unwrap();
+        assert!(!store.notes_root().join(&example.id).join("audio.wav").exists());
+        fs::remove_dir_all(store.clip_dir(&lib.id)).unwrap();
+        let reopened = ClipStore::new(store.clips_root());
+        assert_eq!(reopened.list_notes().unwrap(), [example.clone(), saved.clone()]);
+        assert!(reopened.note_audio(&saved.id).is_ok());
+        assert!(reopened.note_audio(&example.id).is_err());
+        reopened.delete_note(&example.id).unwrap();
     }
 
     #[test]
@@ -639,9 +709,9 @@ mod tests {
                 padded_end_ms: 0,
             })
             .collect();
-        assert_eq!(sentence_segments(&segments, 0).len(), 30);
+        assert_eq!(sentence_range(&segments, 0).len(), 30);
         segments[1].original_end_ms = 1150;
-        assert_eq!(sentence_segments(&segments, 0).len(), 2);
+        assert_eq!(sentence_range(&segments, 0).len(), 2);
     }
 
     #[cfg(unix)]

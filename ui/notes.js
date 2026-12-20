@@ -84,7 +84,7 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
     const cancel = button('cancel', 'note-cancel-delete-btn', () => confirmDelete(false));
     const confirm = button('deleteNow', 'note-confirm-delete-btn', () => persist(true), 'btn-danger-active');
     const prompt = el('div', { className: 'section-head', hidden: true }, [
-      t('notes.confirm'), el('div', { className: 'section-head-actions' }, [cancel, confirm]),
+      t(note.example ? 'notes.confirmExample' : 'notes.confirm'), el('div', { className: 'section-head-actions' }, [cancel, confirm]),
     ]);
     const actions = el('div', { className: 'section-head-actions' }, [remove, update]);
 
@@ -168,7 +168,8 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
     else heading.textContent = note.selected_text;
     card.append(el('div', {
       className: 'muted-note', dataset: { testid: 'note-source' },
-      text: `${note.title} · ${note.source} · ${formatMs(note.start_ms)} – ${formatMs(note.end_ms)}`,
+      text: note.example ? `${note.title} · ${t('notes.example')}` :
+        `${note.title} · ${note.source} · ${formatMs(note.start_ms)} – ${formatMs(note.end_ms)}`,
     }), heading);
     if (!wholeSentence) card.append(sentence);
     if (note.translation) {
@@ -176,8 +177,16 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
         className: 'note-translation', dataset: { testid: 'note-translation' }, text: note.translation,
       }));
     }
+    for (const text of note.explanations || []) {
+      card.append(el('div', { dataset: { testid: 'note-explanation' }, text }));
+    }
+    for (const { question, answer } of note.answers || []) {
+      card.append(el('div', { dataset: { testid: 'note-answer' } }, [
+        el('strong', { text: question }), ' ', answer,
+      ]));
+    }
     card.append(
-      el('div', { className: 'section-head' }, [play, player, status]),
+      el('div', { className: 'section-head' }, note.example ? [status] : [play, player, status]),
       comment,
       el('div', { className: 'section-head' }, [feedback, actions]),
       prompt

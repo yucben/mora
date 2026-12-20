@@ -2,6 +2,7 @@ import { showStorage } from './storage.js';
 // Mora — Minimalist Geek Single-Window UI
 // Vanilla ES2022, zero external dependencies, 100% offline local.
 
+import { lessonSelection, selectionWindow } from './context.js';
 import { showStudyNotes } from './notes.js';
 import {
   getLocale,
@@ -384,6 +385,8 @@ const api = {
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/waveform?bars=${bars}`),
   getSegmentAudio: (clipId, segId, speed) =>
     apiBuffer(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/audio.wav?speed=${speed.toFixed(1)}`),
+  getPassageAudio: (clipId, segId, speed, { start_ms, end_ms }) =>
+    apiBuffer(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/passage.wav?start_ms=${start_ms}&end_ms=${end_ms}&speed=${speed.toFixed(1)}`),
   getSegmentHint: (clipId, segId, level) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/hint?level=${level}`),
   gradeSegment: (clipId, segId, hypothesis) =>
@@ -473,6 +476,7 @@ class AudioEngine {
   constructor() {
     this.ctx = null;
     this.cache = new Map();
+    this.passage = null;
     this.activeBuffer = null;
     this.activeKey = null;
     this.source = null;
@@ -506,21 +510,30 @@ class AudioEngine {
   }
 
   async ensureSegmentLoaded(clipId, segId, speed) {
-    const key = `${clipId}:${segId}:${speed.toFixed(1)}`;
+    const seq = this.playSeq;
+    if (state.stage === 3 && state.coach.loading) {
+      await state.coach.ready;
+      if (seq !== this.playSeq) return null;
+    }
+    const passage = state.stage === 3 ? this.passage || currentLesson()?.context : null;
+    const key = `${clipId}:${segId}:${speed.toFixed(1)}` +
+      (passage ? `:${passage.start_ms}-${passage.end_ms}` : '');
     if (this.activeKey === key && this.activeBuffer) {
       return this.activeBuffer;
     }
-    const seq = this.playSeq;
     const ctx = this.ensureContext();
     let buffer = this.cache.get(key);
     if (!buffer) {
-      const raw = await api.getSegmentAudio(clipId, segId, speed);
+      const raw = passage
+        ? await api.getPassageAudio(clipId, segId, speed, passage)
+        : await api.getSegmentAudio(clipId, segId, speed);
       buffer = await ctx.decodeAudioData(raw.slice(0));
       if (seq !== this.playSeq) return null;
       this.cachePut(key, buffer);
     }
     this.activeKey = key;
     this.activeBuffer = buffer;
+    this.passagePeaks = passage ? computeRmsPeaks(buffer.getChannelData(0)) : null;
     return buffer;
   }
 
@@ -547,6 +560,8 @@ class AudioEngine {
     }
     this.isPlaying = false;
     if (resetOffset) {
+      this.passage = null;
+      this.passagePeaks = null;
       this.activeKey = null;
       this.activeBuffer = null;
       this.pausedOffsetSec = 0;
@@ -582,6 +597,8 @@ class AudioEngine {
 
   getDuration() {
     if (this.activeBuffer) return this.activeBuffer.duration;
+    const passage = state.stage === 3 && (this.passage || currentLesson()?.context);
+    if (passage) return (passage.end_ms - passage.start_ms) / 1000 / state.speed;
     const seg = currentSegment();
     if (!seg) return 0;
     const baseMs =
@@ -664,8 +681,9 @@ class AudioEngine {
     await this.playFrom(resumeAt, state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null);
   }
 
-  async replay() {
+  async replay(passage = null) {
     cancelChorusingTimer();
+    this.passage = passage;
     const onEnd = state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null;
     if (state.stage === 4 && state.chorusing.enabled) {
       state.chorusing.phase = 'playing';
@@ -1136,6 +1154,7 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
 }
 
 function getMainWaveformPeaks() {
+  if (state.stage === 3 && audio.passagePeaks) return audio.passagePeaks;
   if (state.stage === 1) {
     return state.clipWaveformPeaks;
   }
@@ -1583,6 +1602,7 @@ async function setStage(nextStage) {
     state.spoiler = { mode: 'hidden' };
   }
 
+  if (state.stage === 3 || s === 3) audio.stopNative(true);
   state.stage = s;
   rememberPosition();
   renderAll();
@@ -1681,23 +1701,26 @@ async function loadStageResources() {
 
   if (state.stage === 3) {
     if (state.coach.key !== key) {
-      state.coach = { key, data: null, loading: true, error: null };
+      const pending = { key, data: null, loading: true, error: null };
+      state.coach = pending;
       renderStage3Coach();
-      api
-        .getSegmentCoach(clipId, seg.id)
+      pending.ready = api.getSegmentCoach(clipId, seg.id)
         .then((data) => {
-          if (state.coach.key === key) {
+          if (state.coach === pending) {
             state.coach = { key, data, loading: false, error: null };
             if (state.stage === 3) {
-              refreshStage3Highlights();
+              renderStage3Context();
               renderStage3Coach();
             }
           }
         })
         .catch((err) => {
-          if (state.coach.key === key) {
+          if (state.coach === pending) {
             state.coach = { key, data: null, loading: false, error: err.message };
-            if (state.stage === 3) renderStage3Coach();
+            if (state.stage === 3) {
+              renderStage3Context();
+              renderStage3Coach();
+            }
           }
         });
     }
@@ -4166,39 +4189,42 @@ function buildHighlightedTextNodes(text, weakPhrases) {
   return nodes;
 }
 
-// A range may span several weak-form highlights. Keep the original whitespace
-// and reject partial overlaps with adjacent sentences instead of saving more text.
-function noteSelection() {
-  const sentence = document.querySelector('[data-testid="deep-segment-text"]');
-  const selection = window.getSelection();
-  if (!sentence || !selection?.rangeCount || selection.isCollapsed) return '';
-  const range = selection.getRangeAt(0);
-  if (!range.intersectsNode(sentence)) return '';
-  return sentence.contains(range.commonAncestorContainer) ? range.toString().trim() : null;
+function currentLesson() {
+  return state.coach.key === segKey() ? state.coach.data : null;
 }
 
-// Keep the sentence element stable as the coach loads. Defer replacing the
-// individual text nodes while a learner has part of this sentence selected.
-function refreshStage3Highlights() {
-  const sentence = document.querySelector('[data-testid="deep-segment-text"]');
-  if (!sentence) return;
-  if (noteSelection() !== '') {
-    sentence.dataset.pendingHighlights = 'true';
-    return;
-  }
-  delete sentence.dataset.pendingHighlights;
-  const data = state.coach.key === segKey() ? state.coach.data : null;
-  const phrases = [...(data?.weak_forms || []), ...(data?.contractions || [])];
-  sentence.replaceChildren(...buildHighlightedTextNodes(sentence.textContent, phrases));
+function onTranscriptContextChanged() {
+  state.coach = { key: null, data: null, loading: false, error: null };
+  if (state.stage !== 3) return;
+  audio.stopNative(true);
+  renderStage3Context();
+  void loadStageResources();
+}
+
+// A textarea takes over the browser selection. Keep the selected occurrence
+// visible in the options until the learner clears it or selects another span.
+function noteSelection() {
+  const options = document.getElementById('note-options');
+  const selection = lessonSelection();
+  if (!options) return selection;
+  if (selection !== '') options.savedRange = null;
+  return selection === '' && options.savedRange ? options.savedRange : selection;
 }
 
 function updateSaveNoteButton() {
   const button = document.getElementById('save-note');
   if (!button) return;
   const selection = noteSelection();
-  if (selection === '' && document.querySelector('.deep-active-text[data-pending-highlights]')) {
-    refreshStage3Highlights();
-  }
+  const play = document.getElementById('play-selection');
+  const timing = selectionWindow(currentLesson()?.context, state.clip?.words, selection);
+  play.hidden = !timing;
+  if (timing) play.title = `${formatMs(timing.start_ms)} – ${formatMs(timing.end_ms)}`;
+  const options = document.getElementById('note-options');
+  const pinned = options.querySelector('.pinned-selection');
+  pinned.hidden = !options.savedRange;
+  if (!pinned.hidden) pinned.textContent = t('notes.clearSelection', { text: selection.text });
+  const translated = options.querySelector('[name=translation]');
+  if (translated) translated.parentElement.hidden = Boolean(selection?.example);
   button.textContent = t(selection ? 'notes.saveSelection' : 'notes.saveSentence');
   button.title = t(selection === null ? 'notes.selectWithin' : 'notes.saveHelp');
   button.disabled = selection === null || button.hasAttribute('aria-busy');
@@ -4213,23 +4239,72 @@ async function saveStudyNote() {
     setStatus(t('notes.selectWithin'), 'error');
     return;
   }
-  const coach = state.coach.key === segKey() ? state.coach.data : null;
-  const translation = [coach?.translation, seg.translation].find((v) => typeof v === 'string' && v.trim());
+  const coach = currentLesson();
+  const options = document.getElementById('note-options');
+  const chosen = name => Array.from(options.querySelectorAll(`[name="${name}"]:checked`));
+  const comment = options.querySelector('textarea');
+  const translation = coach?.translation || seg.translation;
+  const card = document.getElementById('deep-context-card');
+  card.saving = true;
   button.setAttribute('aria-busy', 'true');
   button.disabled = true;
+  options.inert = true;
   try {
     await api.saveNote(state.activeClipId, seg.id, {
-      selected_text: selection || seg.text,
-      ...(selection ? {} : { whole_sentence: true }),
-      translation: translation?.trim() || null,
+      selected_text: selection?.text || seg.text,
+      whole_sentence: !selection,
+      sentence: selection?.example ? selection.sentence : coach?.context?.sentence,
+      example: Boolean(selection?.example),
+      translation: selection?.example ? null : translation?.trim() || null,
+      omit_translation: Boolean(translation && !chosen('translation').length),
+      explanations: chosen('explanation').map(input => input.value),
+      answers: chosen('answer').map(input => coach.answers[input.value]),
+      comment: comment.value,
     });
+    const saved = card.querySelector('#note-options') ?? card.draft ?? options;
+    saved.querySelector('textarea').value = '';
+    saved.savedRange = null;
+    saved.open = false;
+    for (const input of saved.querySelectorAll('input')) input.checked = input.defaultChecked;
     setStatus(t('notes.saved'), 'ok');
   } catch (err) {
     setStatus(t('status.saveFailed', { error: err.message }), 'error');
   } finally {
-    button.removeAttribute('aria-busy');
+    card.saving = false;
+    const current = card.querySelector('#note-options');
+    if (current) current.inert = false;
+    card.querySelector('#save-note')?.removeAttribute('aria-busy');
     updateSaveNoteButton();
   }
+}
+
+function renderNoteOptions(translation) {
+  const options = el('details', {
+    id: 'note-options', className: 'note-options',
+    onPointerdown: () => {
+      const selection = lessonSelection();
+      if (selection) options.savedRange = selection;
+    },
+  }, [
+    el('summary', { dataset: { testid: 'note-options' }, text: t('notes.options') }),
+    el('button', {
+      type: 'button', className: 'btn pinned-selection', hidden: true,
+      onClick: () => { options.savedRange = null; updateSaveNoteButton(); },
+    }),
+    translation ? includeOption('translation', translation, t('notes.translation'), true) : null,
+    el('div', { className: 'note-extras' }),
+    el('textarea', {
+      className: 'field-input', rows: 2, dataset: { testid: 'new-note-comment' },
+      placeholder: t('notes.comment'), 'aria-label': t('notes.comment'),
+    }),
+  ]);
+  return options;
+}
+
+function includeOption(name, value, text, checked = false) {
+  return el('label', {}, [
+    el('input', { type: 'checkbox', dataset: { testid: 'include-' + name }, name, value, checked }), text,
+  ]);
 }
 
 function openStudyNotes() {
@@ -4246,77 +4321,95 @@ function openStudyNotes() {
 function renderStage3Context() {
   const card = document.getElementById('deep-context-card');
   if (!card) return;
+  // A transcript update may render a loading state between two lessons.
+  // Keep the draft on this card only. Navigation mounts a fresh card.
+  const previous = card.querySelector('#note-options');
+  if (previous) {
+    previous.savedRange = noteSelection() || null;
+    card.draft = previous;
+  }
   card.replaceChildren();
 
-  const segs = state.clip?.segments || [];
   const seg = currentSegment();
   if (!seg) {
     card.appendChild(el('div', { className: 'muted-note', text: t('stage3.selectClipFirst') }));
     return;
   }
-
-  const prevSeg = state.segmentIdx > 0 ? segs[state.segmentIdx - 1] : null;
-  const nextSeg = state.segmentIdx + 1 < segs.length ? segs[state.segmentIdx + 1] : null;
+  const coach = currentLesson();
+  if (!coach && (state.coach.key !== segKey() || state.coach.loading)) {
+    card.append(el('div', { className: 'muted-note', text: t('stage3.analyzing') }));
+    return;
+  }
+  const context = coach?.context;
+  const sentence = context?.sentence || seg.text;
+  const translation = coach?.translation || seg.translation;
+  const phrases = [...(coach?.weak_forms || []), ...(coach?.contractions || [])];
+  const neighbor = (side, text, boundary) => el('div', {
+    className: 'context-neighbor', lang: text ? 'en' : null,
+    dataset: { testid: 'deep-context-' + side },
+    text: text || (boundary && state.clip.transcript_complete !== false
+      ? t(side === 'prev' ? 'stage3.clipStart' : 'stage3.clipEnd') : ''),
+  });
+  const keepSelection = event => event.preventDefault();
   card.append(
     el('div', { className: 'section-head' }, [
       el('h2', {
         className: 'section-title',
         text: t('stage3.segHeading', {
-          id: String(seg.id).padStart(2, '0'),
-          start: formatMs(seg.original_start_ms),
-          end: formatMs(seg.original_end_ms),
+          id: String(state.segmentIdx + 1).padStart(2, '0'),
+          start: formatMs(context?.start_ms ?? seg.original_start_ms),
+          end: formatMs(context?.end_ms ?? seg.original_end_ms),
         }),
       }),
       el('div', { className: 'section-head-actions' }, [
         el('button', {
-          type: 'button',
-          className: 'btn',
-          onClick: () => audio.replay(),
-          text: t('stage3.replayBtn'),
+          type: 'button', className: 'btn', dataset: { testid: 'play-sentence' },
+          onMousedown: keepSelection, onClick: () => audio.replay(), text: t('stage3.replayBtn'),
         }),
         el('button', {
-          type: 'button',
-          id: 'save-note',
-          className: 'btn btn-primary',
-          dataset: { testid: 'save-note-btn' },
-          'aria-keyshortcuts': 'Control+S Meta+S',
-          onMousedown: (event) => event.preventDefault(),
-          onClick: saveStudyNote,
+          type: 'button', id: 'play-selection', className: 'btn', hidden: true,
+          dataset: { testid: 'play-selection' }, text: t('stage3.playSelection'),
+          onMousedown: keepSelection,
+          onClick: () => {
+            const passage = selectionWindow(context, state.clip?.words, noteSelection());
+            if (passage) audio.replay(passage);
+          },
+        }),
+        el('button', {
+          type: 'button', id: 'save-note', className: 'btn btn-primary',
+          dataset: { testid: 'save-note-btn' }, 'aria-keyshortcuts': 'Control+S Meta+S',
+          onMousedown: keepSelection, onClick: saveStudyNote,
         }),
       ]),
     ]),
-    prevSeg
-      ? el('div', {
-          className: 'context-neighbor',
-          lang: 'en',
-          dataset: { testid: 'deep-context-prev' },
-          text: prevSeg.text,
-        })
-      : el('div', {
-          className: 'context-neighbor mono',
-          dataset: { testid: 'deep-context-prev' },
-          text: t('stage3.clipStart'),
-        }),
+    neighbor('prev', context?.previous, state.segmentIdx === 0),
     el('div', {
-      className: 'deep-active-text',
-      lang: 'en',
-      dataset: { testid: 'deep-segment-text' },
-      text: seg.text,
-    }),
-    nextSeg
-      ? el('div', {
-          className: 'context-neighbor',
-          lang: 'en',
-          dataset: { testid: 'deep-context-next' },
-          text: nextSeg.text,
-        })
-      : el('div', {
-          className: 'context-neighbor mono',
-          dataset: { testid: 'deep-context-next' },
-          text: t('stage3.clipEnd'),
-        })
+      className: 'deep-active-text', lang: 'en', dataset: { testid: 'deep-segment-text' },
+    }, buildHighlightedTextNodes(sentence, phrases)),
+    neighbor('next', context?.next, state.segmentIdx === state.clip.segments.length - 1),
   );
-  if (state.coach.key === segKey() && state.coach.data) refreshStage3Highlights();
+  if (translation) card.append(el('div', { className: 'note-translation', text: translation }));
+  const options = renderNoteOptions(translation);
+  options.segmentKey = segKey();
+  options.sentence = sentence;
+  const draft = card.draft;
+  card.draft = null;
+  if (draft?.segmentKey === options.segmentKey) {
+    options.querySelector('textarea').value = draft.querySelector('textarea').value;
+    options.open = draft.open;
+    if (draft.sentence === sentence) {
+      const range = draft.savedRange;
+      if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
+      const translated = options.querySelector('[name=translation]');
+      if (translated) translated.checked = draft.querySelector('[name=translation]')?.checked ?? true;
+      if (coach) options.querySelector('.note-extras').replaceWith(draft.querySelector('.note-extras'));
+    }
+  }
+  card.append(options);
+  if (card.saving) {
+    options.inert = true;
+    card.querySelector('#save-note').setAttribute('aria-busy', 'true');
+  }
   updateSaveNoteButton();
 }
 
@@ -4327,6 +4420,8 @@ function renderStage3Coach() {
 
   const coachState = state.coach;
   const data = coachState.key === segKey() ? coachState.data : null;
+  const weakExplanations = [];
+  const explanations = [];
   const modeLabel = translateCoachProvider(data?.mode || data?.provider || '');
   const wpmLabel = data?.estimated_wpm ? `${data.estimated_wpm} WPM` : '';
 
@@ -4389,6 +4484,7 @@ function renderStage3Coach() {
 
     if (rendered.length > 0) {
       for (const r of rendered) {
+        if (r.detail) weakExplanations.push(`${r.phrase} · ${r.detail}`);
         wfList.appendChild(
           el('div', { className: 'weak-form-item' }, [
             el('div', { className: 'weak-form-head' }, [
@@ -4419,9 +4515,10 @@ function renderStage3Coach() {
 
   if (data) {
     if (data.summary) {
+      explanations.push(data.summary);
       notesBody.appendChild(el('div', { className: 'coach-summary', text: data.summary }));
     }
-    const items = [];
+    const items = [...(data.explanations || [])];
     for (const c of data.collocations || []) {
       items.push(
         typeof c === 'string'
@@ -4450,6 +4547,7 @@ function renderStage3Coach() {
       }
     }
     if (items.length > 0) {
+      explanations.push(...items);
       notesBody.appendChild(
         el(
           'ul',
@@ -4465,6 +4563,36 @@ function renderStage3Coach() {
   }
   notesPanel.appendChild(notesBody);
 
+  const extras = document.querySelector('#note-options .note-extras');
+  if (data && extras) {
+    // A locale switch changes labels but preserves the order of this report.
+    // A new report can change the order, so match only unchanged content.
+    const choice = (input, i, report) => {
+      if (input.name === 'answer') {
+        const { question, answer } = report.answers[input.value];
+        return JSON.stringify([question, answer]);
+      }
+      return extras.report === data ? i : 'explanation:' + input.value;
+    };
+    const checked = new Set();
+    extras.querySelectorAll('input').forEach((input, i) => {
+      if (input.checked) checked.add(choice(input, i, extras.report));
+    });
+    extras.replaceChildren(
+      ...[...explanations, ...weakExplanations].map(text => includeOption('explanation', text, text)),
+      ...(data.answers || []).map(({ question }, i) => includeOption('answer', i, question)),
+    );
+    extras.querySelectorAll('input').forEach((input, i) => {
+      input.checked = checked.has(choice(input, i, data));
+    });
+    extras.report = data;
+    for (const example of data.examples || []) {
+      notesBody.append(el('p', { lang: 'en', dataset: { studyExample: true }, text: example }));
+    }
+    for (const { question, answer } of data.answers || []) {
+      notesBody.append(el('p', {}, [el('strong', { text: question }), ' ', answer]));
+    }
+  }
   grid.append(wfPanel, notesPanel);
 }
 
