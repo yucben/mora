@@ -4309,9 +4309,13 @@ function openStudyNotes() {
 function renderStage3Context() {
   const card = document.getElementById('deep-context-card');
   if (!card) return;
-  // Preserve a draft through locale switches and arriving transcript batches.
-  const draft = card.querySelector('#note-options textarea');
-  if (draft) card.commentDraft = draft.value;
+  // A transcript update may render a loading state between two lessons.
+  // Keep the draft on this card only. Navigation mounts a fresh card.
+  const previous = card.querySelector('#note-options');
+  if (previous) {
+    previous.savedRange = noteSelection() || null;
+    card.draft = previous;
+  }
   card.replaceChildren();
 
   const seg = currentSegment();
@@ -4374,9 +4378,20 @@ function renderStage3Context() {
   );
   if (translation) card.append(el('div', { className: 'note-translation', text: translation }));
   const options = renderNoteOptions(translation);
-  if (card.commentDraft) {
-    options.querySelector('textarea').value = card.commentDraft;
-    options.open = true;
+  options.segmentKey = segKey();
+  options.sentence = sentence;
+  const draft = card.draft;
+  card.draft = null;
+  if (draft?.segmentKey === options.segmentKey) {
+    options.querySelector('textarea').value = draft.querySelector('textarea').value;
+    options.open = draft.open;
+    if (draft.sentence === sentence) {
+      const range = draft.savedRange;
+      if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
+      const translated = options.querySelector('[name=translation]');
+      if (translated) translated.checked = draft.querySelector('[name=translation]')?.checked ?? true;
+      if (coach) options.querySelector('.note-extras').replaceWith(draft.querySelector('.note-extras'));
+    }
   }
   card.append(options);
   updateSaveNoteButton();
@@ -4534,10 +4549,27 @@ function renderStage3Coach() {
 
   const extras = document.querySelector('#note-options .note-extras');
   if (data && extras) {
+    // A locale switch changes labels but preserves the order of this report.
+    // A new report can change the order, so match only unchanged content.
+    const choice = (input, i, report) => {
+      if (input.name === 'answer') {
+        const { question, answer } = report.answers[input.value];
+        return JSON.stringify([question, answer]);
+      }
+      return extras.report === data ? i : 'explanation:' + input.value;
+    };
+    const checked = new Set();
+    extras.querySelectorAll('input').forEach((input, i) => {
+      if (input.checked) checked.add(choice(input, i, extras.report));
+    });
     extras.replaceChildren(
       ...[...explanations, ...weakExplanations].map(text => includeOption('explanation', text, text)),
       ...(data.answers || []).map(({ question }, i) => includeOption('answer', i, question)),
     );
+    extras.querySelectorAll('input').forEach((input, i) => {
+      input.checked = checked.has(choice(input, i, data));
+    });
+    extras.report = data;
     for (const example of data.examples || []) {
       notesBody.append(el('p', { lang: 'en', dataset: { studyExample: true }, text: example }));
     }
