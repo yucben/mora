@@ -244,14 +244,18 @@ def main():
         subprocess.run([worker, "--help"], check=True, timeout=30)
         subprocess.run([worker.parent / "_internal/ffmpeg.exe", "-version"], check=True, timeout=15)
         subprocess.run([worker.parent / "_internal/deno.exe", "--version"], check=True, timeout=15)
-        print("Installed bytes", sum(p.stat().st_size for p in dest.rglob("*") if p.is_file()))
+        installed = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
+        print("Installed bytes", installed)
+        print("Worker bytes", sum(p.stat().st_size for p in worker.parent.rglob("*") if p.is_file()))
         create_fictional_clip(data / "clips", CLIP_FIXTURES[0])
         with sync_playwright() as playwright:
             for restart in (False, True):
                 exercise(playwright, dest / "mora.exe", Path(tmp) / "profile", restart)
         assert not (data / "clips" / CLIP_FIXTURES[0]["id"]).exists()
         from benchmark_worker import benchmark
-        benchmark(worker)
+        model = benchmark(worker)
+        print("Installer plus cached model bytes excluding media and WebView2", installer.stat().st_size + model)
+        print("Installed bytes including model", installed + model)
         print("PASS installed app, synthetic microphone, playback and restart")
 
 
