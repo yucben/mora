@@ -553,6 +553,7 @@ def verify_slice_during_import(page, base_url: str) -> None:
     # Each edit must cancel auto-selection on its own. Use real, loadable clip
     # details so a mistaken switch cannot be masked by a failed clip request.
     for edit in ("start", "end", "title", "late-title", "empty", "stale-list", "bad-detail"):
+        clear_study_session(page)
         clips = [] if edit == "empty" else [original]
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         page.goto(base_url)

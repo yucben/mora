@@ -71,18 +71,41 @@ async fn serve(addr: &str, ctx: Arc<AppContext>) -> std::io::Result<()> {
 async fn accept(listener: tokio::net::TcpListener, ctx: Arc<AppContext>) -> std::io::Result<()> {
     let slots = Arc::new(Semaphore::new(WORKER_THREADS));
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                // A transient failure (including resource exhaustion) must
+                // not take down a running worker or spin the accept loop.
+                eprintln!("accept failed: {err}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
         let app = Arc::clone(&ctx);
         let slots = Arc::clone(&slots);
         tokio::spawn(async move {
+            let mut socket = tokio_io_timeout::TimeoutStream::new(socket);
+            socket.set_write_timeout(Some(Duration::from_secs(30)));
             let service = service_fn(move |req| handle(app.clone(), slots.clone(), req));
             let _ = http1::Builder::new()
+                .half_close(true)
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(30))
-                .serve_connection(TokioIo::new(socket), service)
+                .serve_connection(TokioIo::new(Box::pin(socket)), service)
                 .await;
         });
     }
+}
+
+// Keep the request slot until Hyper finishes sending the bytes, even
+// when a client reads more slowly than we can generate WAV responses.
+struct ResponseBytes {
+    data: Vec<u8>,
+    _slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for ResponseBytes {
+    fn as_ref(&self) -> &[u8] { &self.data }
 }
 
 async fn handle(
@@ -90,7 +113,8 @@ async fn handle(
     slots: Arc<Semaphore>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let permit = slots.acquire_owned().await.expect("open request semaphore");
+    let permit = Arc::new(slots.acquire_owned().await.expect("open request semaphore"));
+    let running = permit.clone();
     let (parts, body) = req.into_parts();
     let body = Limited::new(body, MAX_BODY_BYTES);
     let resp = match tokio::time::timeout(Duration::from_secs(30), body.collect()).await {
@@ -99,7 +123,7 @@ async fn handle(
             HttpResponse::error(413, "request body exceeds 16 MiB limit"),
         Ok(Err(_)) => HttpResponse::error(400, "failed to read request body"),
         Ok(Ok(body)) => tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permit = running;
             let method = HttpMethod::parse(parts.method.as_str());
             let url = parts.uri.path_and_query().map_or("/", |value| value.as_str());
             let rate = parts.headers.get("x-sample-rate").and_then(|v| v.to_str().ok());
@@ -110,7 +134,7 @@ async fn handle(
         .status(resp.status)
         .header("Content-Type", resp.content_type)
         .header("Cache-Control", "no-store")
-        .body(Full::new(Bytes::from(resp.body)))
+        .body(Full::new(Bytes::from_owner(ResponseBytes { data: resp.body, _slot: permit })))
         .expect("valid local response"))
 }
 
@@ -138,6 +162,7 @@ mod tests {
                     let mut tcp = TcpStream::connect(addr).unwrap();
                     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                     tcp.write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+                    tcp.shutdown(std::net::Shutdown::Write).unwrap();
                     pending.push(tcp);
                 }
                 for mut tcp in pending {
