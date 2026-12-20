@@ -30,7 +30,12 @@ def distance(reference, actual):
     return row[-1]
 
 
-def measure(command, env):
+def measure(command, env, snapshot=None):
+    # The one-batch resume replaces its empty checkpoint atomically. Poll
+    # metadata only so a reader never blocks the rename on Windows.
+    if snapshot:
+        empty_size = snapshot.stat().st_size
+    published = None
     start = time.perf_counter()
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         with subprocess.Popen(command, env=env, stdout=out, stderr=err) as child:
@@ -42,6 +47,8 @@ def measure(command, env):
                         peak = max(peak, process.memory_info().rss)
                     except psutil.NoSuchProcess:
                         break
+                    if snapshot and published is None and snapshot.stat().st_size != empty_size:
+                        published = round(time.perf_counter() - start, 3)
                     if time.perf_counter() - start > 1800:
                         raise TimeoutError(command)
                     time.sleep(0.02)
@@ -54,17 +61,43 @@ def measure(command, env):
         err.seek(0)
         if code:
             raise RuntimeError(err.read().decode("utf-8", errors="replace")[-1000:])
-        return out.read(), dict(seconds=seconds, peak_rss_bytes=peak)
+        stats = dict(seconds=seconds, peak_rss_bytes=peak)
+        if snapshot:
+            stats["first_sentence_seconds"] = published if published is not None else seconds
+        return out.read(), stats
+
+
+def measure_resume(exe, env, clip, duration_ms):
+    snapshot = clip / "segments.json"
+    snapshot.write_text(json.dumps({
+        "id": clip.name, "title": "JFK", "source": "Sample", "kind": "podcast",
+        "youtube": {"channel": "Sample"}, "duration_ms": duration_ms,
+        "words": [], "segments": [], "proper_nouns": [],
+        "transcription": {"batch_ms": duration_ms, "completed": []},
+    }), encoding="utf-8")
+    _, stats = measure([exe, "resume", "--clips-dir", clip.parent, "--clip-id", clip.name],
+                       env, snapshot)
+    segments = json.loads(snapshot.read_text(encoding="utf-8"))["segments"]
+    if not segments or not segments[0]["text"].strip():
+        raise ValueError("No first sentence published")
+    first = segments[0]
+    if not 0 <= first["padded_start_ms"] < first["padded_end_ms"] <= duration_ms:
+        raise ValueError("First sentence audio outside sample")
+    print("Local WAV resume with cached model", json.dumps(stats))
 
 
 def benchmark(exe):
     with tempfile.TemporaryDirectory(prefix="Mora 测试 ") as tmp:
         root = Path(tmp)
-        sample = root / "jfk.wav"
+        clip = root / "jfk"
+        clip.mkdir()
+        sample = clip / "audio.wav"
         with urllib.request.urlopen(URL, timeout=30) as response:
             sample.write_bytes(response.read(400000))
         if hashlib.sha256(sample.read_bytes()).hexdigest() != SHA256:
             raise ValueError("Unexpected sample digest")
+        media_bytes = sample.stat().st_size
+        print("Sample media bytes", media_bytes)
         cache = root / "models"
         env = dict(os.environ, MORA_MODEL_CACHE=str(cache))
         env.pop("WHISPER_MODEL_DIR", None)
@@ -76,6 +109,7 @@ def benchmark(exe):
             output, stats = measure([exe, "self-test", "--wav", sample], env)
             result = json.loads(output)
             tokens = re.findall("[a-z']+", result["text"].lower())
+            stats["model_prepare_ms"] = result["model_prepare_ms"]
             stats["transcribe_ms"] = result["transcribe_ms"]
             stats["word_errors"] = distance(REFERENCE, tokens)
             stats["reference_words"] = len(REFERENCE)
@@ -83,7 +117,8 @@ def benchmark(exe):
             print(mode, json.dumps(stats), result["text"])
             if not stats["cache_bytes"] or stats["word_errors"] > 3:
                 raise ValueError("Check the model cache and transcript")
-        return stats["cache_bytes"]
+        measure_resume(exe, env, clip, result["wav_duration_ms"])
+        return stats["cache_bytes"], media_bytes
 
 
 if __name__ == "__main__":
