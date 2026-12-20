@@ -11,7 +11,7 @@ Use the bilingual interface in the Windows desktop app or in a browser with the 
 ## Windows 10/11 x64 preview
 
 1. Sign in to GitHub to download a test build. Open [Windows desktop builds](https://github.com/yucben/mora/actions/workflows/windows.yml), choose a successful run from the project branch and download **Mora-windows-x64** under **Artifacts**. Extract the ZIP.
-2. Double-click the unsigned `Mora_*_x64-setup.exe` installer. Check the build source and the included SHA-256 before running it. Setup installs WebView2 if needed. For new imports, extract `mora-worker.tar.xz` from **Mora-import-tools-windows-x64** in the same run into your Downloads folder. Leave that archive intact. Mora verifies it and prepares the tools on first use.
+2. Double-click the unsigned `Mora_*_x64-setup.exe` installer. Check the build source and the included SHA-256 before running it. Setup installs WebView2 if needed. The installer includes Python, FFmpeg and the transcription runtime.
 3. Open **Mora** from Start. No Mora account is required. Choose **+ Import YouTube**, paste a link you have permission to use and select **Probe**. The first import downloads the English speech model from Hugging Face (about 141 MiB). If it fails, reconnect and select **Retry Import**.
 4. Open saved clips offline. Grant microphone access when you want to record. Back up `%LOCALAPPDATA%\com.yucben.mora\clips` before uninstalling. The separate `models` folder holds the model cache.
 

@@ -132,6 +132,21 @@ impl ClipStore {
         self.read_clip(id)
     }
 
+    /// A resume request will replace the checkpoint, even without a priority jump.
+    pub fn load_transcription_source(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
+        let dir = self.clip_dir(id);
+        if !trash::directory(self.clips_root())? || !trash::directory(&dir)? {
+            return Err(CoreError::NotFound(format!("clip '{id}'")));
+        }
+        for name in ["segments.json", "audio.wav"] {
+            let meta = dir.join(name).symlink_metadata()?;
+            if !trash::ordinary(&meta) || !meta.is_file() {
+                return Err(CoreError::InvalidParameter("invalid transcription source".into()));
+            }
+        }
+        self.load_clip(id)
+    }
+
     fn read_clip(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
         let seg_path = self.clip_dir(id).join("segments.json");
         if !seg_path.is_file() {
@@ -339,11 +354,30 @@ impl ClipStore {
             });
         }
 
+        // Published segments can be separated by hours of pending audio.
+        // The end of the selected speech is exclusive.
+        let covered = |start: u32, end: u32| {
+            parent.transcript_complete || parent.transcription.as_ref().is_some_and(|plan| {
+                let step = plan.batch_ms;
+                step > 0 && start < end
+                    && (start / step..=(end - 1) / step).all(|i| plan.completed.contains(&i))
+            })
+        };
+        let start = parent.segments[start_idx].original_start_ms;
+        let end = parent.segments[end_idx].original_end_ms;
+        if !covered(start, end) {
+            return Err(CoreError::InvalidParameter("slice includes pending transcription".into()));
+        }
+
         let (window, mut audio) = WavAudio::from_selection(self.audio_path(parent_id)?, |duration| {
             let parent_dur = duration.max(parent.duration_ms);
             let first = compute_loop_window(&parent.segments, start_idx, parent_dur, 100, 180).unwrap();
             let last = compute_loop_window(&parent.segments, end_idx, parent_dur, 100, 180).unwrap();
-            LoopWindow { start_ms: first.start_ms, end_ms: last.end_ms.min(parent_dur) }
+            // Padding is optional when the next batch is still pending.
+            LoopWindow {
+                start_ms: if covered(first.start_ms, start) { first.start_ms } else { start },
+                end_ms: if covered(end, last.end_ms) { last.end_ms } else { end }.min(parent_dur),
+            }
         })?;
         let base_start_ms = window.start_ms;
         apply_cosine_fade(&mut audio.samples, audio.sample_rate, 15);
@@ -378,7 +412,7 @@ impl ClipStore {
         let new_detail = ClipDetail {
             transcription: None,
             origin: Some(origin),
-            transcript_complete: parent.transcript_complete,
+            transcript_complete: true,
             youtube: None,
             words: parent.words.iter()
                 .filter(|word| word.start_ms >= base_start_ms && word.end_ms <= window.end_ms)
@@ -1314,6 +1348,29 @@ mod tests {
         assert!(store.set_complete(&id, &key, ExtremeRecitation, false).is_err());
         assert!(store.list_clips().unwrap().clips[0].progress.is_none());
         assert_eq!(fs::read(dir.join(".mora-progress-v1.json")).unwrap(), b"{");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_source_only_slices_completed_batches() {
+        let (dir, store) = make_temp_store("partial-slice");
+        seed_test_clip(&dir, "source");
+        let source = ClipId::parse("source").unwrap();
+        let slice = ClipId::parse("slice").unwrap();
+        let mut clip = store.load_clip(&source).unwrap();
+        clip.transcript_complete = false;
+        clip.transcription = Some(crate::model::Transcription { batch_ms: 2000, completed: vec![0, 2] });
+        clip.segments.remove(1);
+        clip.segments[0].original_end_ms = 2000;
+        fs::write(dir.join("source/segments.json"), serde_json::to_vec(&clip).unwrap()).unwrap();
+
+        assert!(store.slice_subclip(&source, &slice, "Gap", 1, 3).is_err());
+        assert!(!store.clip_dir(&slice).exists());
+        store.slice_subclip(&source, &slice, "Ready", 1, 1).unwrap();
+        let child = store.load_clip(&slice).unwrap();
+        assert!(child.transcript_complete && child.transcription.is_none());
+        assert_eq!(child.duration_ms, 2000);
+        assert_eq!(store.progress(&child).unwrap().summary.total, Some(1));
         fs::remove_dir_all(dir).unwrap();
     }
 

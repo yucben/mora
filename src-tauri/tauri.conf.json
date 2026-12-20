@@ -9,7 +9,7 @@
     "active": true,
     "targets": ["nsis"],
     "icon": ["icons/icon.ico"],
-    "resources": { "../ui/fonts/OFL.txt": "Geist-OFL.txt", "../LICENSE": "LICENSE.txt" },
+    "resources": { "worker/": "worker/", "../ui/fonts/OFL.txt": "Geist-OFL.txt", "../LICENSE": "LICENSE.txt" },
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
       "nsis": {
