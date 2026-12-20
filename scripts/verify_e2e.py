@@ -1409,7 +1409,7 @@ def main() -> None:
             descriptor = tmp_clips / CLIP_FIXTURES[1]["id"] / "segments.json"
             saved = descriptor.read_bytes()
             descriptor.write_bytes(b'{"segments":[')
-            page.goto(base_url, wait_until="networkidle")
+            page.goto(base_url, wait_until="domcontentloaded")
             expect(page.get_by_test_id("unreadable-clips")).to_contain_text(CLIP_FIXTURES[1]["id"])
             expect(page.get_by_test_id(f"clip-item-{interview_id}")).to_have_attribute("aria-current", "true")
             page.screenshot(path=str(SHOT_DIR / "library-recovery.png"))
