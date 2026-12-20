@@ -1,4 +1,4 @@
-// Keep only a position and user-authored drafts in the current web profile.
+// Keep positions, drafts and display preferences in the current web profile.
 // A library can be switched without changing the desktop WebView origin.
 export function studySession(libraryKey, onWriteFailure) {
   const prefix = libraryKey ? 'mora.study.v1.' + libraryKey + '.' : null;
@@ -42,6 +42,14 @@ export function studySession(libraryKey, onWriteFailure) {
     return JSON.stringify(parts);
   }
 
+  // Browsing the library changes the startup screen, not the last practice.
+  function lastStudy(id) {
+    const saved = read('position.' + id);
+    const study = saved?.stage === 1 ? saved.lastStudy : saved;
+    if (!study || ![2, 3, 4].includes(study.stage) || typeof study.anchor !== 'string') return null;
+    return study;
+  }
+
   function snapshotClips(ids) {
     // A failed write can leave an in-memory edit shadowing a different saved value.
     const clips = new Map();
@@ -52,7 +60,7 @@ export function studySession(libraryKey, onWriteFailure) {
       let id;
       try {
         if (name === 'active') id = JSON.parse(raw);
-        else if (name.startsWith('position.')) id = name.slice('position.'.length);
+        else if (/^(position|title|favorite)\./.test(name)) id = name.slice(name.indexOf('.') + 1);
         else if (name.startsWith('draft.')) {
           const anchor = JSON.parse(name.slice('draft.'.length));
           if (Array.isArray(anchor)) id = anchor[0];
@@ -93,15 +101,35 @@ export function studySession(libraryKey, onWriteFailure) {
       const id = read('active');
       return clips.find(c => c.id === id);
     },
-    position(clip) {
-      const saved = read('position.' + clip.id);
+    title(clip) {
+      const value = read('title.' + clip.id);
+      return (typeof value === 'string' && value.trim()) || clip.title || clip.id;
+    },
+    rename(clip, title) {
+      write('title.' + clip.id, title === clip.title ? null : title.trim() || null);
+    },
+    isFavorite(id) {
+      return read('favorite.' + id) === true;
+    },
+    setFavorite(id, favorite) {
+      write('favorite.' + id, favorite || null);
+    },
+    lastStudy,
+    position(clip, practice = false) {
+      const saved = practice ? lastStudy(clip.id) : read('position.' + clip.id);
       if (!saved || ![1, 2, 3, 4].includes(saved.stage)) return null;
       const index = clip.segments.findIndex(s => anchor(clip, s) === saved.anchor);
       return index < 0 ? null : { index, stage: saved.stage };
     },
     remember(clip, seg, stage) {
       if (!clip || !seg) return;
-      write('position.' + clip.id, { anchor: anchor(clip, seg), stage });
+      const position = { anchor: anchor(clip, seg), stage };
+      if (stage === 1) position.lastStudy = lastStudy(clip.id);
+      else {
+        position.at = Date.now();
+        position.startMs = seg.original_start_ms;
+      }
+      write('position.' + clip.id, position);
       write('active', clip.id);
     },
     snapshotClips,
