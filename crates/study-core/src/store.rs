@@ -32,8 +32,10 @@ impl ClipStore {
 
     /// Stable local namespace for browser drafts. Keep the directory path off the wire.
     pub fn library_key(&self) -> String {
-        let path = self.clips_root.canonicalize().unwrap_or_else(|_| self.clips_root.clone());
-        format!("{:016x}", crate::model::fnv1a64(path.as_os_str().as_encoded_bytes()))
+        // The first import can create a previously missing directory.
+        let path = std::path::absolute(&self.clips_root).unwrap_or_else(|_| self.clips_root.clone());
+        let key = crate::model::fnv1a64(path.as_os_str().as_encoded_bytes());
+        format!("{key:016x}")
     }
 
     pub fn clip_dir(&self, id: &ClipId) -> PathBuf {
@@ -560,6 +562,18 @@ mod tests {
             "# Blind Spots — Test Clip Title\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn draft_namespace_survives_first_import() {
+        let (base, _) = make_temp_store("first-import");
+        let dir = base.join("parent").join("..").join("clips");
+        let store = ClipStore::new(&dir);
+        let key = store.library_key();
+        fs::create_dir_all(base.join("parent")).unwrap();
+        fs::create_dir_all(base.join("clips")).unwrap();
+        assert_eq!(key, ClipStore::new(dir).library_key());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

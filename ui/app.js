@@ -84,6 +84,7 @@ const state = {
   dictationMode: 'full', // 'full' | 'cloze'
   clozeHint: null, // { key, text }
   session: studySession(null),
+  libraryKey: null,
   lastGrade: null, // { key, hypothesis, report }
   passedSegments: new Set(),
   hintCache: new Map(), // `${clipId}:${segId}:${level}` -> { level, hint_text, word_count }
@@ -467,7 +468,17 @@ async function apiBuffer(url) {
 }
 
 const api = {
-  listClips: () => apiJson('/api/clips'),
+  async listClips() {
+    const data = await apiJson('/api/clips');
+    // A refresh after importing may be the first successful library request.
+    if (data.library_key && state.libraryKey !== data.library_key) {
+      state.libraryKey = data.library_key;
+      state.session = studySession(state.libraryKey, () => {
+        setStatus(t('status.sessionOnly'), 'error', 6000);
+      });
+    }
+    return data;
+  },
   getClip: (id) => apiJson(`/api/clips/${enc(id)}`),
   getSegmentWaveform: (clipId, segId, bars = 120) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/waveform?bars=${bars}`),
@@ -1307,9 +1318,6 @@ async function init() {
 
   try {
     const data = await api.listClips();
-    state.session = studySession(data.library_key, () => {
-      setStatus(t('status.sessionOnly'), 'error', 6000);
-    });
     state.clips = Array.isArray(data.clips) ? data.clips : [];
     if (state.clips.length > 0) {
       state.clipLoadState = 'ready';
@@ -1371,6 +1379,7 @@ async function selectClip(clipId, opts = {}) {
     rememberPosition();
 
     renderAll();
+    if (state.stage === 4) void refreshMicInputs();
     await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
     if (state.stage === 2) focusDictationInput();
   } catch (err) {

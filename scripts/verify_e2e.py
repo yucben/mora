@@ -869,7 +869,8 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
 
         sel.select_option("physical")
         page.reload(wait_until="networkidle")
-        page.keyboard.press("Control+4")
+        expect(page.get_by_test_id("cue-tab-3")).to_have_attribute("aria-pressed", "true")
+        expect(sel.locator('option[value="cable"]')).to_have_count(1)
         expect(sel).to_have_value("physical")
         assert page.evaluate("window.__mic.opens.length") == 0
 
