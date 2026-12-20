@@ -99,6 +99,44 @@ test('a delayed deletion does not erase another window’s new drafts or resume 
   }
 });
 
+test('an unsaved draft cannot hide a newer persisted draft during cleanup', () => {
+  resetStorage();
+  let warnings = 0;
+  const sender = studySession('library', () => warnings++);
+  sender.remember(clip, target, 2);
+  sender.saveDraft(clip, target, 'old');
+  const save = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (value.length > 10) throw Error('quota');
+    save(key, value);
+  };
+  sender.saveDraft(clip, target, 'too long for storage');
+  assert.equal(warnings, 1);
+  const removed = new Set([clip.id]);
+  const before = sender.snapshotClips(removed);
+  studySession('library').saveDraft(clip, target, 'new');
+  sender.forgetClips(removed, before);
+
+  for (const session of [studySession('library'), sender]) {
+    assert.equal(session.draft(clip, target), 'new');
+    assert.equal(session.lastClip([clip]), clip);
+    assert.deepEqual(session.position(clip), { index: 0, stage: 2 });
+  }
+});
+
+test('an incomplete snapshot cannot authorize removing persistent drafts', () => {
+  resetStorage();
+  const session = studySession('library');
+  session.saveDraft(clip, target, 'keep');
+  const read = localStorage.getItem;
+  localStorage.getItem = () => { throw Error('unavailable'); };
+  const removed = new Set([clip.id]);
+  const before = session.snapshotClips(removed);
+  localStorage.getItem = read;
+  session.forgetClips(removed, before);
+  assert.equal(studySession('library').draft(clip, target), 'keep');
+});
+
 test('blocked storage keeps drafts usable in memory and warns once', () => {
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw Error('blocked'); } });
   let warnings = 0;

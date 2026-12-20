@@ -40,35 +40,49 @@ export function studySession(libraryKey, onWriteFailure) {
   }
 
   function snapshotClips(ids) {
+    // A failed write can leave an in-memory edit shadowing a different saved value.
     const clips = new Map();
-    const active = read('active');
-    for (const id of ids) {
-      const position = read('position.' + id);
-      clips.set(id, { active: active === id, position: position && JSON.stringify(position), drafts: new Map() });
+    for (const id of ids) clips.set(id, { pending: new Map(), stored: new Map() });
+
+    function add(source, name, raw) {
+      if (raw == null) return;
+      let id;
+      try {
+        if (name === 'active') id = JSON.parse(raw);
+        else if (name.startsWith('position.')) id = name.slice('position.'.length);
+        else if (name.startsWith('draft.')) {
+          const anchor = JSON.parse(name.slice('draft.'.length));
+          if (Array.isArray(anchor)) id = anchor[0];
+        }
+      } catch {
+        return;
+      }
+      clips.get(id)?.[source].set(name, raw);
     }
 
-    // Include drafts from earlier transcript revisions, even if never opened here.
-    const names = new Set(memory.keys());
+    for (const [name, value] of memory) add('pending', name, JSON.stringify(value));
     if (prefix) {
       try {
         for (let i = 0; i < localStorage.length; i++) {
           const key = localStorage.key(i);
-          if (key?.startsWith(prefix + 'draft.')) names.add(key.slice(prefix.length));
+          if (key?.startsWith(prefix)) add('stored', key.slice(prefix.length), localStorage.getItem(key));
         }
       } catch {
+        // Without a complete snapshot, keep persistent records intact.
+        for (const clip of clips.values()) clip.stored = null;
         warnOnce();
       }
     }
-    for (const name of names) {
-      if (!name.startsWith('draft.')) continue;
-      try {
-        const anchor = JSON.parse(name.slice('draft.'.length));
-        if (Array.isArray(anchor)) clips.get(anchor[0])?.drafts.set(name, read(name));
-      } catch {
-        // Ignore malformed draft keys.
-      }
-    }
     return clips;
+  }
+
+  function forgetUnchanged(before, current, remove) {
+    const changed = [...current].some(([name, raw]) => before.get(name) !== raw);
+    for (const [name, raw] of current) {
+      if (before.get(name) !== raw) continue;
+      if (changed && !name.startsWith('draft.')) continue;
+      remove(name, raw);
+    }
   }
 
   return {
@@ -93,15 +107,16 @@ export function studySession(libraryKey, onWriteFailure) {
       for (const [id, current] of snapshotClips(removed)) {
         const old = before.get(id);
         if (!old) continue;
-        let changed = old.position !== current.position || (current.active && !old.active);
-        for (const [name, text] of current.drafts) {
-          if (old.drafts.get(name) === text) write(name, null);
-          else changed = true;
-        }
-        if (!changed) {
-          if (current.position) write('position.' + id, null);
-          if (current.active) write('active', null);
-        }
+        forgetUnchanged(old.pending, current.pending, name => memory.delete(name));
+        if (!old.stored || !current.stored) continue;
+        forgetUnchanged(old.stored, current.stored, (name, raw) => {
+          try {
+            const key = prefix + name;
+            if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+          } catch {
+            warnOnce();
+          }
+        });
       }
     },
     draft(clip, seg) {
