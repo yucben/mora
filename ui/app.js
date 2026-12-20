@@ -1331,6 +1331,9 @@ async function selectClip(clipId, opts = {}) {
   try {
     const data = await api.getClip(clipId);
     if (opts.fromImport && !state.ytImport.autoSelect) return;
+    if (data?.clip?.id !== clipId || !Array.isArray(data.clip.segments)) {
+      throw new Error(t('status.invalidClip'));
+    }
     if (opts.fromImport) state.stage1RevealText = false;
     state.activeClipId = clipId;
     state.clip = data.clip;
@@ -1359,6 +1362,7 @@ async function selectClip(clipId, opts = {}) {
     await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
   } catch (err) {
     setStatus(t('status.clipLoadFailed', { error: err.message }), 'error');
+    return false;
   }
 }
 
@@ -3071,27 +3075,41 @@ async function finalizeYoutubeImportDone(job) {
   yt.job = null;
   yt.open = false;
 
-  try {
-    const listData = await api.listClips();
-    state.clips = Array.isArray(listData.clips) ? listData.clips : state.clips;
-    state.clipLoadState = state.clips.length > 0 ? 'ready' : 'empty';
-  } catch {
-    // Keep current list if refresh transiently fails
-  }
-
   const targetClipId = job?.clip?.id || job?.clip_id || yt.clipId;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
-
-  if (state.stage === 1 && targetClipId && yt.autoSelect) {
-    await selectClip(targetClipId, { fromImport: true });
+  let refreshFailed = false;
+  try {
+    const listData = await api.listClips();
+    if (!Array.isArray(listData.clips) || !listData.clips.some(c => c.id === targetClipId)) {
+      refreshFailed = true;
+    } else {
+      state.clips = listData.clips;
+    }
+  } catch {
+    refreshFailed = true;
   }
-  // Editing the slice can cancel auto-selection while the clip details are loading.
-  if (state.stage === 1 && (!targetClipId || !yt.autoSelect)) {
+
+  // The worker has committed the clip. Keep its row accessible even if the
+  // index is stale, without discarding other rows or resubmitting the import.
+  if (refreshFailed && job?.clip?.id && !state.clips.some(c => c.id === targetClipId)) {
+    state.clips = [...state.clips, job.clip];
+  }
+  state.clipLoadState = state.clips.length > 0 ? 'ready' : 'empty';
+
+  let openFailed = false;
+  if (state.stage === 1 && targetClipId && yt.autoSelect) {
+    const opened = await selectClip(targetClipId, { fromImport: true });
+    openFailed = opened === false && yt.autoSelect;
+  }
+  // Editing a slice can cancel auto-selection while details are loading.
+  if (state.stage === 1 && (openFailed || !targetClipId || !yt.autoSelect)) {
     const saved = captureEditableFocus();
     renderStageContent();
     restoreEditableFocus(saved);
   }
-  setStatus(t('status.ytImportDone', { title: targetTitle }), 'ok', 4200);
+  const message = openFailed ? 'status.ytOpenFailed'
+    : refreshFailed ? 'status.ytRefreshFailed' : 'status.ytImportDone';
+  setStatus(t(message, { title: targetTitle }), openFailed || refreshFailed ? 'info' : 'ok', 6000);
 }
 
 function finalizeYoutubeImportError(job, fallbackErr = null) {
