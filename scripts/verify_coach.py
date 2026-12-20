@@ -1,0 +1,199 @@
+"""Exercise the real host, a loopback-only Chat Completions stub and desktop CSP."""
+import json
+import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from time import sleep
+
+from playwright.sync_api import expect, sync_playwright
+
+from verify_e2e import CLIP_FIXTURES, ROOT, SHOT_DIR, create_fictional_clip
+from verify_notes import session
+
+TOKEN = "synthetic-only-credential"
+LESSON = {
+    "translation": "我快迟到了。",
+    "meaning": "running late 表示快迟到了。",
+    "culture": "见面迟到时常提前告知。",
+    "structure": "I 是主语。",
+    "examples": ["I was running early."],
+    "variation": "early 表示时间提前。",
+    "pronunciation": "可留意 was 的弱读和 late 的重音。",
+}
+
+
+class Gateway(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        assert self.path == "/v1/chat/completions"
+        assert self.headers.get("Authorization") == "Bearer " + TOKEN
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body["model"] == "fiction"
+        assert set(body) == {"model", "messages", "stream"}
+        assert "PRIVATE" not in json.dumps(body) and TOKEN not in json.dumps(body)
+        message = json.loads(body["messages"][1]["content"])
+        self.server.calls.append(message)
+        sleep(.18)
+        content = "这里的 early 表示时间提前。" if "question" in message else json.dumps(LESSON)
+        if self.server.echo:
+            content = TOKEN
+        response = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+
+def wait_calls(page, calls, n):
+    for _ in range(100):
+        if len(calls) >= n:
+            break
+        page.wait_for_timeout(50)
+    page.wait_for_timeout(300)
+    assert len(calls) == n, calls
+
+
+def verify(driver, clips, gateway):
+    calls = gateway.calls
+    fixture = CLIP_FIXTURES[0]
+    texts = ["I was running.", "We called.", "You left.", "They came.", "She stayed."]
+    source = {
+        **fixture, "title": "PRIVATE_TITLE", "segments": [
+            {"id": 90 - i, "text": text, "original_start_ms": i * 2100,
+             "original_end_ms": i * 2100 + 1900}
+            for i, text in enumerate(texts)
+        ],
+    }
+    create_fictional_clip(clips, source)
+    root = clips / source["id"]
+    base = "api/clips/" + source["id"] + "/segments/90/"
+    endpoint = "http://127.0.0.1:%d/v1" % gateway.server_port
+    with session(driver, clips) as page:
+        desktop = (ROOT / "src-tauri/src/main.rs").read_text()
+        csp = desktop.split('const CSP: &str = "', 1)[1].split('"', 1)[0]
+
+        def desktop_headers(route):
+            response = route.fetch()
+            route.fulfill(response=response, headers={**response.headers, "content-security-policy": csp})
+
+        page.route(page.url, desktop_headers)
+        page.reload(wait_until="networkidle")
+        by_id = page.get_by_test_id
+        api = page.url + "api/coach"
+        coach = page.url + base + "coach"
+        ask = page.url + base + "ask"
+        request = page.request
+        assert request.post(coach, data={}).status == 409
+        assert request.put(api, headers={"Origin": "https://example.invalid"}, data={}).status == 403
+        assert request.put(api, data={"enabled": True, "model": "x", "language": "zh",
+                                      "endpoint": "http://example.invalid"}).status == 400
+        page.keyboard.press("Control+2")
+        by_id("dictation-input").fill("PRIVATE_DRAFT")
+        page.keyboard.press("Control+3")
+        by_id("note-options").click()
+        by_id("new-note-comment").fill("PRIVATE_NOTE")
+        by_id("save-note-btn").click()
+        by_id("coach-settings").click()
+        by_id("coach-endpoint").fill(endpoint)
+        by_id("coach-model").fill("fiction")
+        page.screenshot(path=SHOT_DIR / "coach-settings.png")
+        by_id("coach-key").fill(TOKEN)
+        assert not calls
+        by_id("coach-enabled").check()
+        by_id("coach-save").click()
+        expect(page.locator(".note-translation")).to_have_text(LESSON["translation"])
+        wait_calls(page, calls, 3)
+        assert [c["sentence"] for c in calls] == texts[:3]
+        assert all(set(c) == {"language", "sentence", "previous", "next"} for c in calls)
+        assert all(c["previous"] == (texts[i-1] if i else None) and c["next"] == texts[i+1]
+                   for i, c in enumerate(calls))
+        assert TOKEN not in request.get(api).text()
+        expect(by_id("coach-key")).to_have_value("")
+        assert TOKEN not in page.evaluate("JSON.stringify(localStorage)")
+        assert all(TOKEN.encode() not in file.read_bytes() for file in clips.rglob("*.json"))
+        by_id("coach-section-3").locator("summary").click()
+        expect(page.locator("[data-study-example]").first).to_be_visible()
+        page.screenshot(path=SHOT_DIR / "coach-lesson.png")
+        page.keyboard.press("Alt+ArrowRight")
+        expect(by_id("deep-segment-text")).to_have_text(texts[1])
+        page.keyboard.press("Alt+ArrowLeft")
+        expect(by_id("deep-segment-text")).to_have_text(texts[0])
+        wait_calls(page, calls, 4)
+        assert [c["sentence"] for c in calls] == texts[:4]
+        expect(page.locator("[data-study-example]").first).to_be_visible()
+        by_id("note-options").click()
+        by_id("include-explanation").first.check()
+        with page.expect_response("**/segments/90/notes") as saved:
+            by_id("save-note-btn").click()
+        assert saved.value.json()["explanations"] == [LESSON["meaning"]]
+        by_id("coach-whole").click()
+        wait_calls(page, calls, 5)
+        assert [c["sentence"] for c in calls] == texts
+        question = {
+            "lesson_key": request.get(coach).json()["lesson_key"],
+            "question": "Explain the example.",
+            "selection": {"sentence": LESSON["examples"][0], "text": "early", "start": 14,
+                          "end": 19, "example": True},
+            "history": [{"question": "Why?", "answer": "Earlier."}],
+        }
+        answer = request.post(ask, data=question)
+        assert answer.ok and answer.json()["answer"] == "这里的 early 表示时间提前。", answer.text()
+        assert calls[-1]["history"] == question["history"] and calls[-1]["selection"] == question["selection"]
+        gateway.echo = True
+        bad = request.post(ask, data=question)
+        assert bad.status == 502 and TOKEN not in bad.text()
+        gateway.echo = False
+        # Same segment, new neighbor changes its sense. Simultaneous lookups
+        # for both halves must share the same newly generated explanation.
+        source["segments"][0]["text"] = "I was running"
+        source["segments"][1]["text"] = "late for another meeting."
+        (root / "segments.json").write_text(json.dumps({k:v for k,v in source.items() if k != "pitch_hz"}))
+        assert request.post(ask, data=question).status == 409
+        before = len(calls)
+        results = page.evaluate("""url => Promise.all([90,89,90].map(async id =>
+          (await fetch(url.replace('/90/', '/' + id + '/'), {method:'POST'})).json()))""", coach)
+        assert all(r["ai_ready"] for r in results)
+        assert len(calls) == before + 1 and calls[-1]["sentence"] == "I was running late for another meeting."
+        source["segments"][1]["text"] = "to catch a train."
+        (root / "segments.json").write_text(json.dumps({k:v for k,v in source.items() if k != "pitch_hz"}))
+        assert request.post(coach).ok and calls[-1]["sentence"] == "I was running to catch a train."
+        config = request.get(api).json()
+        assert request.put(api, data={**config, "language":"en"}).ok
+        assert request.post(coach).ok and calls[-1]["language"] == "English"
+        assert request.put(api, data=config).ok
+        gateway.shutdown()
+        gateway.server_close()
+        page.keyboard.press("Control+1")
+        page.keyboard.press("Control+3")
+        expect(page.locator(".note-translation")).to_have_text(LESSON["translation"])
+        expect(by_id("coach-retry")).to_be_visible()
+        expect(by_id("coach-weak-forms")).to_be_visible()
+
+    with session(driver, clips) as page:
+        assert not page.request.get(page.url + "api/coach").json()["enabled"]
+        page.keyboard.press("Control+3")
+        expect(page.locator(".note-translation")).to_have_text(LESSON["translation"])
+        expect(page.get_by_test_id("coach-section-0")).to_contain_text(LESSON["meaning"])
+        expect(page.get_by_test_id("coach-whole")).to_have_count(0)
+        print("PASS opt-in, local gateway, desktop CSP, 1→2→1, manual full clip, notes, privacy, "
+              "follow-up, split context, deduplication, language, disconnection and offline restart")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as driver, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
+        server.calls = []
+        server.echo = False
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            verify(driver, Path(tmp) / "clips", server)
+        finally:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -6,13 +6,14 @@ function size(bytes) {
   return (bytes / 1048576).toFixed(2) + ' MiB';
 }
 
-export function showStorage(dialog, { el, apiJson, openTrash }) {
+export function showStorage(dialog, { el, apiJson, openTrash, openCoachSettings }) {
   const button = (key, onClick) => el('button', { type: 'button', className: 'btn', text: t(key), onClick });
   const list = el('div', { className: 'notes-list storage-list' });
   const message = el('p', { role: 'status', className: 'muted-note' });
   const close = button('notes.close', () => dialog.close());
   dialog.replaceChildren(el('div', { className: 'section-head' }, [
-    el('h2', { id: 'storage-title', className: 'section-title', text: t('storage.title') }), close,
+    el('h2', { id: 'storage-title', className: 'section-title', text: t('storage.title') }),
+    el('div', { className: 'section-head-actions' }, [button('storage.coach', openCoachSettings), close]),
   ]), list);
   dialog.showModal();
   refresh();

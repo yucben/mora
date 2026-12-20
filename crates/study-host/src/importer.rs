@@ -48,13 +48,13 @@ const ALLOWED_KINDS: &[&str] = &[
     "dialogue",
 ];
 
-struct WorkerProcess {
-    child: Child,
+pub(crate) struct WorkerProcess {
+    pub(crate) child: Child,
     tree: ProcessTree,
 }
 
 impl WorkerProcess {
-    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
         let (child, tree) = ProcessTree::spawn(cmd)?;
         Ok(Self { child, tree })
     }

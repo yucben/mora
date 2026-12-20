@@ -1,3 +1,4 @@
+import { createCoach, showCoachSettings } from './coach.js';
 import { showStorage } from './storage.js';
 // Mora — Minimalist Geek Single-Window UI
 // Vanilla ES2022, zero external dependencies, 100% offline local.
@@ -1599,6 +1600,7 @@ async function setStage(nextStage) {
   }
 
   if (state.stage === 3 || s === 3) audio.stopNative(true);
+  if (s === 3) state.coach = { key: null };
   state.stage = s;
   rememberPosition();
   renderAll();
@@ -1707,6 +1709,7 @@ async function loadStageResources() {
             if (state.stage === 3) {
               renderStage3Context();
               renderStage3Coach();
+              onlineCoach.prepare();
             }
           }
         })
@@ -2549,10 +2552,21 @@ function isYtImportRunning() {
   return state.ytImport.job?.status === 'running';
 }
 
+function openCoachSettings() {
+  audio.stopAll();
+  showCoachSettings(dom.settings, {
+    el, apiJson,
+    onSave: () => {
+      onlineCoach.reset();
+      onTranscriptContextChanged();
+    },
+  });
+}
+
 function openSettings() {
   audio.stopAll();
   showStorage(dom.settings, {
-    el, apiJson,
+    el, apiJson, openCoachSettings,
     openTrash: () => {
       state.trash = null;
       toggleTrash();
@@ -4182,6 +4196,28 @@ function buildHighlightedTextNodes(text, weakPhrases) {
   return nodes;
 }
 
+const onlineCoach = createCoach({
+  state, el, apiJson, currentLesson, openSettings: openCoachSettings,
+  update(data) {
+    // Keep the learner's selection, comment and checkboxes during generation.
+    const options = document.getElementById('note-options');
+    if (!options) return;
+    let translation = document.querySelector('#deep-context-card .note-translation');
+    if (!translation) {
+      translation = el('div', { className: 'note-translation', dataset: { studyText: true } });
+      options.before(translation);
+    }
+    translation.textContent = data.translation;
+    const input = options.querySelector('input[name=translation]');
+    if (input) input.value = data.translation;
+    else options.querySelector('.note-extras').before(
+      includeOption('translation', data.translation, t('notes.translation'), true)
+    );
+    renderStage3Coach();
+    updateSaveNoteButton();
+  },
+});
+
 function currentLesson() {
   return state.coach.key === segKey() ? state.coach.data : null;
 }
@@ -4487,7 +4523,8 @@ function renderStage3Coach() {
       explanations.push(data.summary);
       notesBody.appendChild(el('div', { className: 'coach-summary', text: data.summary }));
     }
-    const items = [...(data.explanations || [])];
+    const items = data.ai_ready ? [] : [...(data.explanations || [])];
+    if (data.ai_ready) explanations.push(...data.explanations.filter(Boolean), ...data.examples);
     for (const c of data.collocations || []) {
       items.push(
         typeof c === 'string'
@@ -4534,11 +4571,15 @@ function renderStage3Coach() {
 
   const extras = document.querySelector('#note-options .note-extras');
   if (data && extras) {
+    const checked = new Set(Array.from(extras.querySelectorAll('input:checked'), i => i.name + ':' + i.value));
     extras.replaceChildren(
       ...[...explanations, ...weakExplanations].map(text => includeOption('explanation', text, text)),
       ...(data.answers || []).map(({ question }, i) => includeOption('answer', i, question)),
     );
-    for (const example of data.examples || []) {
+    for (const input of extras.querySelectorAll('input')) {
+      input.checked = checked.has(input.name + ':' + input.value);
+    }
+    for (const example of data.ai_ready ? [] : data.examples || []) {
       notesBody.append(el('p', { lang: 'en', dataset: { studyExample: true }, text: example }));
     }
     for (const { question, answer } of data.answers || []) {
@@ -4546,6 +4587,7 @@ function renderStage3Coach() {
     }
   }
   grid.append(wfPanel, notesPanel);
+  onlineCoach.render();
 }
 
 function renderStage3Blindspots() {

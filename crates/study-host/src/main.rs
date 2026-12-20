@@ -4,7 +4,7 @@ mod config;
 
 use crate::config::{parse_cli_args, CliOutcome};
 use study_host::importer::ImportConfig;
-use study_host::router::{dispatch, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
+use study_host::router::{dispatch, parse_route, Route, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{body::{Bytes, Incoming}, server::conn::http1, service::service_fn, Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -69,9 +69,10 @@ async fn serve(addr: &str, ctx: Arc<AppContext>) -> std::io::Result<()> {
 }
 
 async fn accept(listener: tokio::net::TcpListener, ctx: Arc<AppContext>) -> std::io::Result<()> {
+    let bind = listener.local_addr()?;
     let slots = Arc::new(Semaphore::new(WORKER_THREADS));
     loop {
-        let (socket, _) = match listener.accept().await {
+        let (socket, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) => {
                 // A transient failure (including resource exhaustion) must
@@ -86,7 +87,7 @@ async fn accept(listener: tokio::net::TcpListener, ctx: Arc<AppContext>) -> std:
         tokio::spawn(async move {
             let mut socket = tokio_io_timeout::TimeoutStream::new(socket);
             socket.set_write_timeout(Some(Duration::from_secs(30)));
-            let service = service_fn(move |req| handle(app.clone(), slots.clone(), req));
+            let service = service_fn(move |req| handle(app.clone(), slots.clone(), req, bind, peer));
             let _ = http1::Builder::new()
                 .half_close(true)
                 .timer(TokioTimer::new())
@@ -112,6 +113,8 @@ async fn handle(
     ctx: Arc<AppContext>,
     slots: Arc<Semaphore>,
     req: Request<Incoming>,
+    bind: std::net::SocketAddr,
+    peer: std::net::SocketAddr,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let permit = Arc::new(slots.acquire_owned().await.expect("open request semaphore"));
     let running = permit.clone();
@@ -127,6 +130,15 @@ async fn handle(
             let method = HttpMethod::parse(parts.method.as_str());
             let url = parts.uri.path_and_query().map_or("/", |value| value.as_str());
             let rate = parts.headers.get("x-sample-rate").and_then(|v| v.to_str().ok());
+            if !trusted_coach_client(bind, peer, &parts.headers) {
+                match parse_route(&method, url) {
+                    Ok(Route::CoachSettings | Route::Ask { .. }) =>
+                        return HttpResponse::error(403, "Coach requires a local connection"),
+                    Ok(Route::SegmentCoach { .. }) if method != HttpMethod::Get =>
+                        return HttpResponse::error(403, "Coach requires a local connection"),
+                    _ => {}
+                }
+            }
             dispatch(&ctx, &method, url, &body.to_bytes(), rate)
         }).await.unwrap_or_else(|_| HttpResponse::error(500, "request failed")),
     };
@@ -138,11 +150,42 @@ async fn handle(
         .expect("valid local response"))
 }
 
+// Do not accept cross-site form posts, DNS rebinding hosts or a public bind.
+// The desktop scheme checks its own private virtual origin in src-tauri.
+fn trusted_coach_client(
+    bind: std::net::SocketAddr,
+    peer: std::net::SocketAddr,
+    headers: &hyper::HeaderMap,
+) -> bool {
+    let Some(host) = headers.get("host").and_then(|h| h.to_str().ok()) else { return false };
+    bind.ip().is_loopback() && peer.ip().is_loopback()
+        && (host == bind.to_string() || host == format!("localhost:{}", bind.port()))
+        && headers.get("origin").is_none_or(|v| v == format!("http://{host}").as_str())
+        && headers.get("sec-fetch-site").is_none_or(|v| v == "same-origin" || v == "none")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn coach_only_accepts_local_same_origin_clients() {
+        let local = "127.0.0.1:4173".parse().unwrap();
+        let public = "0.0.0.0:4173".parse().unwrap();
+        let remote = "192.0.2.4:5381".parse().unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("host", "127.0.0.1:4173".parse().unwrap());
+        assert!(trusted_coach_client(local, local, &headers));
+        assert!(!trusted_coach_client(public, local, &headers));
+        assert!(!trusted_coach_client(local, remote, &headers));
+        headers.insert("origin", "http://127.0.0.1:1234".parse().unwrap());
+        assert!(!trusted_coach_client(local, local, &headers));
+        headers.remove("origin");
+        headers.insert("host", "example.org:4173".parse().unwrap());
+        assert!(!trusted_coach_client(local, local, &headers));
+    }
 
     #[test]
     fn parallel_requests_finish_while_other_connections_stay_idle() {
