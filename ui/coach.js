@@ -1,6 +1,6 @@
 // The webview only talks to the local host. It never receives stored credentials.
 import { getLocale, t } from './i18n.js';
-import { rangeBounds } from './resume.js';
+import { rangeBounds, transcriptionGap } from './resume.js';
 
 const label = (zh, en) => getLocale() === 'zh' ? zh : en;
 const title = () => label('AI 精解设置', 'AI coach settings');
@@ -104,9 +104,18 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     const { last } = rangeBounds(segments, state.practiceRange);
     const index = state.segmentIdx;
     const upcoming = segments.slice(index + Number(data.ai_ready), Math.min(last + 1, index + 3));
-    const priority = upcoming.map(s => s.id);
+    const priority = [];
+    for (const segment of upcoming) {
+      if (segment !== segments[index] && transcriptionGap(state.clip,
+        segments[index].original_end_ms, segment.original_start_ms) !== null) break;
+      priority.push(segment.id);
+    }
     if (whole) batch = true;
-    pending = [...new Set([...priority, ...pending, ...(whole ? segments.map(s => s.id) : [])])];
+    // Navigation replaces automatic lookahead. Only a requested full lesson
+    // may continue to process segments outside the new window.
+    pending = batch
+      ? [...new Set([...priority, ...(whole ? segments.map(s => s.id) : pending)])]
+      : priority;
     failed = false;
     render();
     void pump();
@@ -115,7 +124,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
   async function pump() {
     if (busy) return;
     busy = true;
-    while (pending.length && state.activeClipId === clipId && (batch || state.stage === 3)) {
+    while (pending.length && state.activeClipId === clipId && (batch || (state.stage === 3 && currentLesson()?.coach_enabled))) {
       const id = pending.shift();
       const started = revision;
       try {
@@ -126,11 +135,13 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
         if (data?.lesson_key === lesson.lesson_key && !data.ai_ready) {
           // A split sentence can have different segment IDs. Keep the local
           // report and any conversation for the segment that's still open.
-          Object.assign(data, {
-            translation: lesson.translation, explanations: lesson.explanations,
+          // A new report may insert explanations before checked offline
+          // items. Keep the original object for content-based reconciliation.
+          state.coach.data = {
+            ...data, translation: lesson.translation, explanations: lesson.explanations,
             examples: lesson.examples, ai_ready: true,
-          });
-          if (state.stage === 3) update(data);
+          };
+          if (state.stage === 3) update(state.coach.data);
         }
       } catch {
         if (started === revision) {
