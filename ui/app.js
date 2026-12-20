@@ -44,7 +44,7 @@ const state = {
   activeClipId: null,
   trash: null,
   trashBusy: false,
-  selection: 0,
+  selection: null,
   clip: null,
   clipWaveformPeaks: [],
   segmentIdx: 0,
@@ -1329,7 +1329,8 @@ async function init() {
 }
 
 async function selectClip(clipId, opts = {}) {
-  const selection = ++state.selection;
+  const selection = { clipId };
+  state.selection = selection;
   if (!opts.fromImport) state.ytImport.autoSelect = false;
   cancelRecording();
   stopChorusing();
@@ -2312,8 +2313,8 @@ async function changeTrash(id, trashed) {
     if (trashed) {
       state.clips = state.clips.filter(c => c.id !== id);
       state.clipLoadState = state.clips.length ? 'ready' : 'empty';
+      if (state.selection?.clipId === id) state.selection = null;
       if (state.activeClipId === id) {
-        ++state.selection;
         stopChorusing();
         audio.stopAll(true);
         resetRecordingForSegment();
@@ -2323,6 +2324,12 @@ async function changeTrash(id, trashed) {
         state.clipWaveformPeaks = [];
         state.segmentWaveform = null;
         state.blindspots = [];
+        state.blindspotsMarkdown = '';
+        state.showRawMarkdown = false;
+        state.lastGrade = null;
+        state.clozeHint = null;
+        state.coach = { key: null, data: null, loading: false, error: null };
+        state.cues = { key: null, data: null, loading: false, error: null };
         state.stage = 1;
         if (state.clips.length) await selectClip(state.clips[0].id);
       }
@@ -2338,7 +2345,8 @@ async function changeTrash(id, trashed) {
     setStatus(t(trashed ? 'stage1.moved' : 'stage1.restored'), 'ok');
   } catch {
     if (committed) state.trash = null;
-    setStatus(t(committed ? 'stage1.trashRefreshFailed' : 'stage1.trashFailed'), 'error', 6000);
+    const message = committed ? 'stage1.trashRefreshFailed' : trashed ? 'stage1.trashFailed' : 'stage1.restoreFailed';
+    setStatus(t(message), 'error', 6000);
   } finally {
     state.trashBusy = false;
     if (state.stage === 1) renderAll();
@@ -2361,7 +2369,7 @@ function renderTrash() {
   const bytes = state.trash.reduce((sum, c) => sum + c.bytes, 0);
   panel.appendChild(el('div', {
     className: 'trash-summary muted-note',
-    text: bytes ? t('stage1.trashSize', { mb: (bytes / 1048576).toFixed(2) }) : t('stage1.trashEmpty'),
+    text: state.trash.length ? t('stage1.trashSize', { mb: (bytes / 1048576).toFixed(2) }) : t('stage1.trashEmpty'),
   }));
   for (const clip of state.trash) {
     panel.appendChild(el('div', { className: 'trash-item' }, [
@@ -4192,12 +4200,14 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
   }
 
   try {
-    const res = await api.addBlindspot(state.activeClipId, {
+    const clipId = state.activeClipId;
+    const res = await api.addBlindspot(clipId, {
       segment_id: seg.id,
       kind: kindSelect.value,
       phrase,
       note,
     });
+    if (state.activeClipId !== clipId) return;
     if (Array.isArray(res.blindspots)) {
       state.blindspots = res.blindspots;
       updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
@@ -4219,7 +4229,9 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
 async function handleDeleteBlindspot(bsId) {
   if (!state.activeClipId || !bsId) return;
   try {
-    const res = await api.deleteBlindspot(state.activeClipId, bsId);
+    const clipId = state.activeClipId;
+    const res = await api.deleteBlindspot(clipId, bsId);
+    if (state.activeClipId !== clipId) return;
     if (Array.isArray(res.blindspots)) {
       state.blindspots = res.blindspots;
       updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
@@ -5260,6 +5272,7 @@ function bindGlobalKeyboard() {
       ) {
         return;
       }
+      if (e.key === 'Enter' && e.target?.closest?.('button')) return;
       if (e.key === 'Enter' && state.clip) {
         e.preventDefault();
         startBlindOnActiveClip();

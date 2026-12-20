@@ -14,11 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone)]
-pub struct ClipStore {
-    clips_root: PathBuf,
-}
-
 // An empty directory is the only object changed by trash / restore. Keeping
 // the original directory reserves the clip ID for drafts and prevents reimport
 // or slicing from overwriting the original study material.
@@ -29,6 +24,11 @@ pub struct TrashedClip {
     pub id: ClipId,
     pub title: String,
     pub bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipStore {
+    clips_root: PathBuf,
 }
 
 impl ClipStore {
@@ -89,12 +89,20 @@ impl ClipStore {
         if present == trashed {
             return Ok(());
         }
+        if self.read_clip(id)?.id != *id {
+            return Err(CoreError::InvalidParameter("clip ID mismatch".into()));
+        }
         if trashed {
-            if self.load_clip(id)?.id != *id {
-                return Err(CoreError::InvalidParameter("clip ID mismatch".into()));
-            }
             fs::create_dir(marker)?;
         } else {
+            // Keep the marker if the clip would break the active library.
+            if !dir.join("audio.wav").is_file() {
+                return Err(CoreError::NotFound(format!("audio.wav for clip '{id}'")));
+            }
+            let notes = dir.join("blindspots.md");
+            if notes.try_exists()? {
+                fs::read_to_string(notes)?;
+            }
             // Never remove files, even if a marker contains unexpected data.
             fs::remove_dir(marker)?;
         }
@@ -115,7 +123,7 @@ impl ClipStore {
             if !entry.file_type()?.is_dir() || !dir.join(TRASH_MARKER).is_dir() {
                 continue;
             }
-            // Even damaged metadata must leave a way to restore the directory.
+            // Show the ID if the metadata needs repair before restoration.
             let title = self.read_clip(&id).map(|c| c.title).unwrap_or_else(|_| id.to_string());
             let mut bytes = 0;
             for file in fs::read_dir(dir)? {

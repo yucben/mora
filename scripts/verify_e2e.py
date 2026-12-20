@@ -1349,17 +1349,33 @@ def main() -> None:
             files = [tmp_clips / imported / name for name in ("audio.wav", "segments.json", "blindspots.md")]
             before = [file.read_bytes() for file in files]
             page.keyboard.press("Control+1")
-            page.get_by_test_id("trash-" + imported).click()
+            page.get_by_test_id("trash-" + imported).press("Enter")
             expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
             page.reload(wait_until="networkidle")
             expect(page.get_by_test_id("clip-item-" + imported)).to_have_count(0)
-            page.get_by_test_id("toggle-trash").click()
+            page.get_by_test_id("toggle-trash").press("Enter")
             expect(page.get_by_test_id("trash-list")).to_contain_text("MiB")
             page.screenshot(path=str(SHOT_DIR / "trash.png"))
-            page.get_by_test_id("restore-" + imported).click()
+            page.get_by_test_id("restore-" + imported).press("Enter")
             expect(page.get_by_test_id("clip-item-" + imported)).to_have_attribute("aria-current", "true")
             expect(page.get_by_test_id("restore-" + imported)).to_have_count(0)
             assert [file.read_bytes() for file in files] == before
+
+            # A delayed detail response must not reactivate a trashed clip.
+            pending = []
+            detail = f"{base_url}/api/clips/{interview_id}"
+            saved_detail = page.request.get(detail).json()
+            page.route(detail, pending.append, times=1)
+            with page.expect_request(detail):
+                page.get_by_test_id("clip-item-" + interview_id).click()
+            page.get_by_test_id("trash-" + interview_id).click()
+            expect(page.get_by_test_id("restore-" + interview_id)).to_be_visible()
+            with page.expect_response(detail):
+                pending[0].fulfill(json=saved_detail)
+            page.wait_for_load_state("networkidle")
+            expect(page.get_by_test_id("clip-item-" + imported)).to_have_attribute("aria-current", "true")
+            page.get_by_test_id("restore-" + interview_id).click()
+            expect(page.get_by_test_id("clip-item-" + interview_id)).to_have_attribute("aria-current", "true")
 
             browser.close()
 

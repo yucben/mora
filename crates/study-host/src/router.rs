@@ -1131,6 +1131,13 @@ print(json.dumps({
         assert_eq!(trash[0]["id"], "sample-clip");
         assert_eq!(trash[0]["bytes"], before.iter().map(Vec::len).sum::<usize>());
         assert_eq!(snapshot(), before);
+        let descriptor = clip.join("segments.json");
+        fs::write(&descriptor, b"{").unwrap();
+        assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        assert_eq!(list()["clips"], serde_json::json!([]));
+        assert_eq!(get("/api/trash").status, 200);
+        assert!(clip.join(".mora-trashed-v1").is_dir());
+        fs::write(descriptor, &before[1]).unwrap();
         for _ in 0..2 {
             assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
         }
