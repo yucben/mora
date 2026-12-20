@@ -64,6 +64,7 @@ const state = {
   speed: 1.0,
 
   // Stage 1: Clip slicing & preview
+  previewSlice: false,
   sliceStartId: null,
   sliceEndId: null,
   sliceTitle: '',
@@ -1178,7 +1179,7 @@ function getMainWaveformPeaks() {
 
 function computeStage1SliceBand() {
   if (state.stage !== 1 || !state.clip || !state.clip.duration_ms) return null;
-  if (state.practiceRange) {
+  if (state.practiceRange && !state.previewSlice) {
     const { startMs, endMs } = state.practiceRange;
     return { start: startMs / state.clip.duration_ms, end: endMs / state.clip.duration_ms };
   }
@@ -1365,6 +1366,7 @@ function practiceRange(range, jumpMs = null) {
   if (index < 0) return setStatus(t('range.empty'), 'info');
 
   state.practiceRange = range;
+  state.previewSlice = false;
   state.rangeEdit = null;
   state.stage = saved?.stage ?? 2;
   if (state.stage === 4) {
@@ -1384,6 +1386,7 @@ function seekPreview(targetMs) {
   if (index < 0) return setStatus(t('range.empty'), 'info');
   const { first, last } = rangeBounds(clip.segments, state.practiceRange);
   if (index < first || index > last) state.practiceRange = null;
+  state.previewSlice = false;
   state.rangeEdit = null;
   goToSegment(index, { force: true, autoPlay: true });
 }
@@ -1506,6 +1509,7 @@ async function selectClip(clipId, opts = {}) {
     }
     pendingJump = null;
     state.practiceRange = saved?.range ?? null;
+    state.previewSlice = false;
     state.rangeEdit = null;
     state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
@@ -2997,7 +3001,7 @@ function renderStage1() {
     const sliceEnd = segs.findIndex(s => s.id === state.sliceEndId);
     const { first, last } = rangeBounds(segs, state.practiceRange);
     segs.forEach((s, idx) => {
-      const inSlice = state.practiceRange ? idx >= first && idx <= last : idx >= sliceStart && idx <= sliceEnd;
+      const inSlice = state.practiceRange && !state.previewSlice ? idx >= first && idx <= last : idx >= sliceStart && idx <= sliceEnd;
       const durSec = Math.max(0, (s.original_end_ms - s.original_start_ms) / 1000).toFixed(1);
       segList.appendChild(
         el(
@@ -3008,6 +3012,7 @@ function renderStage1() {
             'aria-current': String(idx === state.segmentIdx),
             onClick: () => {
               if (idx < first || idx > last) state.practiceRange = null;
+              state.previewSlice = false;
               state.rangeEdit = null;
               goToSegment(idx, { force: true });
             },
@@ -3039,6 +3044,7 @@ function renderStage1() {
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceStartId = Number(e.target.value);
           if (sliceEnd < e.target.selectedIndex) state.sliceEndId = state.sliceStartId;
           renderStageContent();
@@ -3060,6 +3066,7 @@ function renderStage1() {
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceEndId = Number(e.target.value);
           if (sliceStart > e.target.selectedIndex) state.sliceStartId = state.sliceEndId;
           renderStageContent();
@@ -4313,9 +4320,13 @@ function openStudyNotes() {
 function renderStage3Context() {
   const card = document.getElementById('deep-context-card');
   if (!card) return;
-  // Preserve a draft through locale switches and arriving transcript batches.
-  const draft = card.querySelector('#note-options textarea');
-  if (draft) card.commentDraft = draft.value;
+  // A transcript update may render a loading state between two lessons.
+  // Keep the draft on this card only. Navigation mounts a fresh card.
+  const previous = card.querySelector('#note-options');
+  if (previous) {
+    previous.savedRange = noteSelection() || null;
+    card.draft = previous;
+  }
   card.replaceChildren();
 
   const seg = currentSegment();
@@ -4378,9 +4389,20 @@ function renderStage3Context() {
   );
   if (translation) card.append(el('div', { className: 'note-translation', text: translation }));
   const options = renderNoteOptions(translation);
-  if (card.commentDraft) {
-    options.querySelector('textarea').value = card.commentDraft;
-    options.open = true;
+  options.segmentKey = segKey();
+  options.sentence = sentence;
+  const draft = card.draft;
+  card.draft = null;
+  if (draft?.segmentKey === options.segmentKey) {
+    options.querySelector('textarea').value = draft.querySelector('textarea').value;
+    options.open = draft.open;
+    if (draft.sentence === sentence) {
+      const range = draft.savedRange;
+      if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
+      const translated = options.querySelector('[name=translation]');
+      if (translated) translated.checked = draft.querySelector('[name=translation]')?.checked ?? true;
+      if (coach) options.querySelector('.note-extras').replaceWith(draft.querySelector('.note-extras'));
+    }
   }
   card.append(options);
   updateSaveNoteButton();
@@ -4538,10 +4560,27 @@ function renderStage3Coach() {
 
   const extras = document.querySelector('#note-options .note-extras');
   if (data && extras) {
+    // A locale switch changes labels but preserves the order of this report.
+    // A new report can change the order, so match only unchanged content.
+    const choice = (input, i, report) => {
+      if (input.name === 'answer') {
+        const { question, answer } = report.answers[input.value];
+        return JSON.stringify([question, answer]);
+      }
+      return extras.report === data ? i : 'explanation:' + input.value;
+    };
+    const checked = new Set();
+    extras.querySelectorAll('input').forEach((input, i) => {
+      if (input.checked) checked.add(choice(input, i, extras.report));
+    });
     extras.replaceChildren(
       ...[...explanations, ...weakExplanations].map(text => includeOption('explanation', text, text)),
       ...(data.answers || []).map(({ question }, i) => includeOption('answer', i, question)),
     );
+    extras.querySelectorAll('input').forEach((input, i) => {
+      input.checked = checked.has(choice(input, i, data));
+    });
+    extras.report = data;
     for (const example of data.examples || []) {
       notesBody.append(el('p', { lang: 'en', dataset: { studyExample: true }, text: example }));
     }
