@@ -7,12 +7,23 @@ use std::{
 const OWNER: &[u8] = b"com.yucben.mora worker scratch v1\n";
 const DIRECTORY: &str = ".mora-worker-v1";
 
+pub(crate) fn ordinary(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    !m.is_symlink()
+}
+
 fn owned(root: &Path) -> bool {
     let marker = root.join(".owner");
-    root.symlink_metadata().is_ok_and(|m| m.is_dir())
+    root.symlink_metadata().is_ok_and(|m| ordinary(&m) && m.is_dir())
         && marker
             .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == OWNER.len() as u64)
+            .is_ok_and(|m| ordinary(&m) && m.is_file() && m.len() == OWNER.len() as u64)
         && fs::read(marker).is_ok_and(|contents| contents == OWNER)
 }
 
@@ -21,8 +32,7 @@ fn owned(root: &Path) -> bool {
 /// uses its normal temporary directory and stages clips beside the destination.
 pub fn prepare(library: &Path) -> Option<PathBuf> {
     let mut chosen = None;
-    for name in [DIRECTORY, ".mora-worker-v1-alt"] {
-        let root = library.join(name);
+    for root in roots(library) {
         if chosen.is_none()
             && fs::create_dir(&root).is_ok()
             && fs::write(root.join(".owner"), OWNER).is_err()
@@ -32,30 +42,45 @@ pub fn prepare(library: &Path) -> Option<PathBuf> {
         // Reclaim both locations, even if a previously unavailable primary
         // has recovered since the last launch.
         if owned(&root) {
-            reclaim(&root);
+            let _ = reclaim(&root);
             chosen.get_or_insert(root);
         }
     }
     chosen
 }
 
-fn reclaim(root: &Path) {
-    // A forced exit can interrupt Python before it removes a download or
-    // staging directory. Leave all unrelated entries and links alone.
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
+pub(crate) fn staging(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if !owned(root) {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && (name.starts_with("ingest-")
-                || (name.starts_with(".import-") && name.contains(".tmp.")))
+        if (name.starts_with("ingest-")
+            || (name.starts_with(".import-") && name.contains(".tmp.")))
+            && entry.path().symlink_metadata().is_ok_and(|m| ordinary(&m) && m.is_dir())
         {
-            // Windows can still be terminating a worker. Retry next launch.
-            let _ = fs::remove_dir_all(entry.path());
+            paths.push(entry.path());
         }
     }
+    Ok(paths)
+}
+
+pub(crate) fn roots(data: &Path) -> [PathBuf; 2] {
+    [DIRECTORY, ".mora-worker-v1-alt"].map(|name| data.join(name))
+}
+
+pub(crate) fn reclaim(root: &Path) -> std::io::Result<()> {
+    // Keep trying other entries if Windows is still terminating a worker.
+    let mut result = Ok(());
+    for dir in staging(root)? {
+        if let Err(e) = fs::remove_dir_all(dir) {
+            result = Err(e);
+        }
+    }
+    result
 }
 
 #[cfg(test)]

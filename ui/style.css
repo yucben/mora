@@ -1881,7 +1881,7 @@ button.pill:hover:not(:disabled) {
 }
 
 /* Study Notes */
-#notes-dialog {
+:is(#notes-dialog, #settings-dialog) {
   width: min(42rem, 100% - 1.5rem);
   max-height: min(48rem, 90dvh);
   padding: 0;
@@ -1892,12 +1892,20 @@ button.pill:hover:not(:disabled) {
   color: var(--ink);
 }
 
-#notes-dialog[open] { display: flex; flex-direction: column; }
-#notes-dialog::backdrop { background: rgba(24, 35, 30, .32); }
-#notes-dialog > .section-head {
+:is(#notes-dialog, #settings-dialog)[open] { display: flex; flex-direction: column; }
+:is(#notes-dialog, #settings-dialog)::backdrop { background: rgba(24, 35, 30, .32); }
+:is(#notes-dialog, #settings-dialog) > .section-head {
   padding: .75rem 1.25rem;
   border-bottom: 1px solid var(--line);
 }
+
+.storage-list { display: grid; gap: 1rem; }
+.storage-confirm .btn { flex: 1; }
+.storage-confirm p { margin: 0 0 .75rem; }
+.storage-list p:empty { display: none; }
+.storage-row { display: grid; gap: .5rem; }
+.storage-row + .storage-row { padding-top: 1rem; border-top: 1px solid var(--line); }
+.storage-row .section-head-actions { justify-content: flex-end; }
 
 .notes-list {
   overflow: auto;
