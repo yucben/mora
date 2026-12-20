@@ -127,8 +127,8 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     if (busy) return;
     busy = true;
     while (pending.length && state.activeClipId === clipId && (batch || (state.stage === 3 && currentLesson()?.coach_enabled))) {
-      const queue = pending;
-      const id = queue.shift();
+      const lessonKey = currentLesson()?.lesson_key;
+      const id = pending.shift();
       const started = revision;
       try {
         const path = '/api/clips/' + encodeURIComponent(clipId) + '/segments/' + id + '/coach';
@@ -147,7 +147,9 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
           if (state.stage === 3) update(state.coach.data);
         }
       } catch {
-        if (started === revision && queue === pending) {
+        // A transcript refresh can replace the queue for the same lesson.
+        // Never retry that failed call until the learner asks us to.
+        if (started === revision && (batch || lessonKey === currentLesson()?.lesson_key)) {
           pending = [];
           failed = true;
         }

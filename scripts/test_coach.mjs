@@ -56,11 +56,12 @@ test('a failed stale request leaves the new queue intact and newly available spe
       const id = Number(path.split('/').at(-2));
       ids.push(id);
       if (id === 0) throw new Error('stale');
-      return { lesson_key: id === 1 ? 'active' : 'other' };
+      return { lesson_key: id === 1 ? 'next' : 'other' };
     },
   });
   controller.prepare();
   state.segmentIdx = 1;
+  state.coach.data = { ...data, lesson_key: 'next' };
   controller.prepare();
   await new Promise(setImmediate);
   assert.deepEqual(ids, [0, 1]);
@@ -68,4 +69,27 @@ test('a failed stale request leaves the new queue intact and newly available spe
   controller.prepare(false, true);
   await new Promise(setImmediate);
   assert.deepEqual(ids, [0, 1, 2]);
+});
+
+test('a background refresh during an unsuccessful paid call never retries it', async () => {
+  globalThis.document = { getElementById: () => null };
+  const state = {
+    activeClipId: 'fixture', stage: 3, segmentIdx: 0,
+    clip: { segments: [{ id: 1, original_start_ms: 0, original_end_ms: 900 }] },
+  };
+  const data = { coach_enabled: true, lesson_key: 'same', ai_ready: false };
+  let calls = 0;
+  const controller = createCoach({
+    state, currentLesson: () => data,
+    async apiJson() { calls++; throw new Error('offline'); },
+  });
+  controller.prepare();
+  controller.prepare(false, true);
+  await new Promise(setImmediate);
+  controller.prepare(false, true);
+  await new Promise(setImmediate);
+  assert.equal(calls, 1);
+  controller.prepare();
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
 });
