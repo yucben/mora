@@ -191,12 +191,45 @@ fn remove_open(path: &Path, handle: fs::File) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+// Keep each existing parent open without FILE_SHARE_DELETE while cleaning.
+// A missing directory is skipped, never rediscovered through a changed path.
+#[cfg(windows)]
+fn pin(path: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let dir = fs::OpenOptions::new().read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    match dir {
+        Ok(handle) => {
+            let meta = handle.metadata()?;
+            if !ordinary(&meta) || !meta.is_dir() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some(handle))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn clean(data: &Path, target: Target) -> io::Result<()> {
+    #[cfg(windows)]
+    let Some(_data) = pin(data)? else { return Ok(()) };
+    if matches!(target, Target::Cache) {
+        for root in scratch::roots(data) {
+            #[cfg(windows)]
+            let Some(_scratch) = pin(&root)? else { continue };
+            scratch::reclaim(&root)?;
+        }
+    }
+    #[cfg(windows)]
+    let Some(_models) = pin(&data.join("models"))? else { return Ok(()) };
+    #[cfg(windows)]
+    let Some(_base) = pin(&data.join("models/base.en"))? else { return Ok(()) };
     match target {
         Target::Cache => {
-            for root in scratch::roots(data) {
-                scratch::reclaim(&root)?;
-            }
             for part in downloads(data)?.parts {
                 fs::remove_file(part)?;
             }

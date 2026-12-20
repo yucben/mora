@@ -62,12 +62,17 @@ export function showStorage(dialog, { el, apiJson, openTrash }) {
         refresh(key);
       } else {
         const cancel = button('notes.cancel', () => {
-          controls.replaceChildren(manage);
+          prompt.remove();
+          manage.disabled = false;
           manage.focus();
         });
         const confirm = button('storage.remove', () => refresh(key));
         confirm.classList.add('btn-danger-active');
-        controls.replaceChildren(t('storage.confirm'), confirm, cancel);
+        const prompt = el('div', { className: 'section-head-actions' }, [
+          t('storage.confirm'), confirm, cancel,
+        ]);
+        manage.disabled = true;
+        body.append(prompt);
         cancel.focus();
       }
     });

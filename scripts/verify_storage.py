@@ -47,18 +47,16 @@ def main():
             model = by_id("storage-model")
             expect(model).to_contain_text("MiB")
             page.screenshot(path=SHOT_DIR / "storage.png")
-            model.locator("button").dblclick()
-            assert not removed
-            if model.get_by_text("取消").count() == 0:
-                model.locator("button").click()
-            expect(model).to_contain_text("148 MB")
-            model.get_by_text("取消").click()
-            assert not removed
+            for offset in (10, 46):
+                model.locator("button").dblclick(position={"x": offset, "y": 16})
+                expect(model).to_contain_text("148 MB")
+                model.get_by_text("取消").click()
+                assert not removed
             by_id("storage-cache").locator("button").click()
             expect(by_id("storage-cache").locator("button")).to_be_disabled()
             assert removed == ["cache"]
             model.locator("button").click()
-            model.get_by_text("移除模型").click()
+            model.locator(".btn-danger-active").click()
             expect(model.locator("button")).to_be_disabled()
             assert removed == ["cache", "model"]
     print("PASS storage, trash navigation, model confirmation and cache isolation")
