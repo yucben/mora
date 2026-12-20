@@ -116,6 +116,11 @@ def exercise(playwright, exe, profile, restart):
                 field.fill(CLIP_FIXTURES[0]["segments"][0]["text"])
                 field.press("Enter")
                 expect(test("diff-verdict")).to_be_visible()
+                test("theme").select_option("dark")
+            expect(test("theme")).to_have_value("dark")
+            expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+            assert page.evaluate("getComputedStyle(document.documentElement).colorScheme === 'dark'")
+            print(f"{launch} dark theme verified")
             test("stage-tab-3").click()
             if not restart:
                 test("blindspot-phrase-input").fill("harbor studio")

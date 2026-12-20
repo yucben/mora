@@ -1,0 +1,236 @@
+"""Check theme changes against the local host, using only a synthetic clip."""
+
+import json
+import tempfile
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+from verify_e2e import CLIP_FIXTURES, SEG2_TEXT, SHOT_DIR, create_fictional_clip
+from verify_notes import session
+
+
+def expect_theme(page, mode, resolved):
+    expect(page.locator("html")).to_have_attribute("data-theme", resolved)
+    expect(page.locator("html")).to_have_css("color-scheme", resolved)
+    expect(page.locator("select#theme")).to_have_value(mode)
+
+
+def check_first_render(page, mode, resolved):
+    # Hold the app module so startup code can't mask an incorrect first paint.
+    pending = []
+    page.route("**/app.js", pending.append, times=1)
+    with page.expect_request("**/app.js"):
+        page.reload(wait_until="commit")
+    expect(page.locator("body")).to_be_visible()
+    root = page.locator("html")
+    expect(root).to_have_attribute("data-theme", resolved, timeout=1000)
+    expect(root).to_have_css("color-scheme", resolved)
+    background = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
+    pending[0].continue_()
+    page.wait_for_load_state("networkidle")
+    expect_theme(page, mode, resolved)
+    expect(page.locator("body")).to_have_css("background-color", background)
+    return background
+
+
+def check_preference(page):
+    theme = page.locator("#theme")
+    page.emulate_media(color_scheme="dark")
+    dark = check_first_render(page, "system", "dark")
+    page.emulate_media(color_scheme="light")
+    expect_theme(page, "system", "light")
+    theme.focus()
+    page.keyboard.press("ArrowDown")
+    expect_theme(page, "light", "light")
+    page.keyboard.press("ArrowDown")
+    expect_theme(page, "dark", "dark")
+    expect(theme).to_be_focused()
+    assert page.evaluate("localStorage.getItem('mora.theme')") == "dark"
+    assert check_first_render(page, "dark", "dark") == dark
+    theme.select_option("light")
+    page.emulate_media(color_scheme="dark")
+    expect_theme(page, "light", "light")
+    assert check_first_render(page, "light", "light") != dark
+    theme.select_option("system")
+    expect_theme(page, "system", "dark")
+    assert check_first_render(page, "system", "dark") == dark
+
+
+def check_storage_blocked(page):
+    page.add_init_script("""Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException("Blocked", "SecurityError"); }
+    })""")
+    page.emulate_media(color_scheme="light")
+    check_first_render(page, "system", "light")
+    page.locator("#theme").select_option("dark")
+    expect_theme(page, "dark", "dark")
+    expect(page.locator(".clip-row")).to_be_visible()
+
+
+# Composite the actual CSS paint stack in sRGB, including translucent token fills.
+# Sample the most common opaque waveform bar pixel just above the baseline.
+MEASURE = """(el, kind) => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    const paint = color => {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+    };
+    const pixel = () => [...ctx.getImageData(0, 0, 1, 1).data];
+    const css = getComputedStyle(el);
+    const outside = kind === 'outline' || kind === 'fill';
+    const stack = [];
+    for (let node = outside ? el.parentElement : el; node; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (style.opacity !== '1' || style.backgroundImage !== 'none')
+            throw Error('Unsupported layer on ' + node.tagName + '.' + node.className);
+        stack.unshift(style.backgroundColor);
+    }
+    stack.forEach(paint);
+    const bg = pixel();
+    if (bg[3] !== 255) throw Error('No opaque background');
+    let ink = css.color;
+    if (kind === 'placeholder') {
+        ink = getComputedStyle(el, '::placeholder').color;
+    } else if (kind === 'border') {
+        if (!parseFloat(css.borderTopWidth)) throw Error('Missing border');
+        ink = css.borderTopColor;
+    } else if (kind === 'outline') {
+        if (!parseFloat(css.outlineWidth)) throw Error('Missing outline');
+        ink = css.outlineColor;
+    } else if (kind === 'fill') {
+        ink = css.backgroundColor;
+    } else if (kind === 'wave') {
+        const pixels = el.getContext('2d').getImageData(0, el.height / 2 - 1, el.width, 1).data;
+        const counts = new Map();
+        for (let i = 0; i < pixels.length; i += 4) {
+            if (pixels[i+3] !== 255) continue;
+            const key = 'rgb(' + pixels.slice(i, i+3).join(',') + ')';
+            counts.set(key, (counts.get(key) || 0) + 1);
+        }
+        const [color, count] = [...counts].sort((a, b) => b[1] - a[1])[0] || [];
+        if (!(count > 10)) throw Error('Missing waveform bars');
+        ink = color;
+    }
+    paint(ink);
+    const large = parseFloat(css.fontSize) >= (Number(css.fontWeight) >= 700 ? 56/3 : 24);
+    const text = kind === 'text' || kind === 'placeholder';
+    return {fg: pixel().slice(0, 3), bg: bg.slice(0, 3), minimum: text && !large ? 4.5 : 3};
+}"""
+
+
+def luminance(rgb):
+    linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in (c / 255 for c in rgb)]
+    return sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+
+def capture(page, report, scene, *samples):
+    waves = {}
+    for theme in ("light", "dark"):
+        page.emulate_media(color_scheme=theme)
+        expect_theme(page, "system", theme)
+        page.screenshot(path=SHOT_DIR / f"theme-{scene}-{theme}.png", animations="disabled")
+        for sample in samples:
+            selector, kind = (sample, "text") if isinstance(sample, str) else sample
+            target = page.locator(selector).first
+            expect(target).to_be_visible()
+            colors = target.evaluate(MEASURE, kind)
+            low, high = sorted(map(luminance, (colors["fg"], colors["bg"])))
+            ratio = (high + 0.05) / (low + 0.05)
+            report[f"{scene} {theme} {selector} {kind}"] = dict(colors, ratio=ratio)
+            if kind == "wave":
+                assert waves.get(selector) != colors["fg"], f"Idle waveform did not repaint: {selector}"
+                waves[selector] = colors["fg"]
+
+
+def check_playback(page):
+    draft = SEG2_TEXT.replace("something ", "").replace("the ", "").replace("learns", "learn")
+    editor = page.locator("#dictation-input")
+    editor.fill(draft)
+    editor.evaluate("el => el.setSelectionRange(8, 13)")
+    play = page.locator("#play-toggle-btn")
+    timer = page.locator("#waveform-time")
+    play.click()
+    expect(play).to_have_accessible_name("暂停")
+    page.wait_for_function("document.querySelector('#waveform-time').textContent >= '00:00.3'")
+    before = timer.inner_text()
+    theme = page.locator("#theme")
+    theme.focus()
+    theme.select_option("light")
+    expect_theme(page, "light", "light")
+    expect(editor).to_be_focused()
+    expect(editor).to_have_value(draft)
+    assert editor.evaluate("el => [el.selectionStart, el.selectionEnd]") == [8, 13]
+    after = timer.inner_text()
+    assert after >= before, (before, after)
+    expect(timer).not_to_have_text(after, timeout=1500)
+    expect(play).to_have_accessible_name("暂停")
+    play.click()
+    page.mouse.move(0, 0)
+    theme.select_option("system")
+    expect_theme(page, "system", "dark")
+    editor.press("End")
+    editor.press("Enter")
+    expect(page.get_by_test_id("diff-verdict")).to_be_visible()
+
+
+def check_scenes(page, report):
+    page.locator("#reading-size").press("Shift+Tab")
+    expect(page.locator("#theme")).to_be_focused()
+    expect(page.locator("#theme")).to_have_accessible_name("主题")
+    capture(page, report, "library",
+            "#theme", ("#theme", "outline"), ("#theme", "border"),
+            ".clip-row-title", ".clip-row-source", ".stage-tab.is-active .stage-label",
+            "#waveform-time", ("#play-toggle-btn", "icon"), ("#play-toggle-btn", "fill"), "#speed-pill")
+
+    page.keyboard.press("Control+2")
+    page.keyboard.press("Alt+ArrowRight")
+    page.locator("#dictation-input").blur()
+    capture(page, report, "blind", ("#dictation-input", "border"), ("#dictation-input", "placeholder"))
+    check_playback(page)
+    capture(page, report, "diff",
+            "#dictation-input", ("#dictation-input", "outline"), "#grade-submit-btn",
+            ".diff-head .muted-note", ".diff-tok.tier-green span", ".diff-tok.tier-amber span",
+            ".diff-tok.tier-orange span", ".diff-tok.tier-red span")
+
+    page.keyboard.press("Control+3")
+    expect(page.locator(".weak-inline").first).to_be_visible()
+    capture(page, report, "deep", ".deep-active-text", ".weak-inline", ".weak-form-note")
+    page.get_by_test_id("save-note-btn").click()
+    expect(page.get_by_test_id("status-message")).to_contain_text("已保存到学习笔记")
+    page.get_by_test_id("open-notes-btn").click()
+    expect(page.get_by_test_id("note-sentence")).to_be_visible()
+    capture(page, report, "notes", "#notes-title", '[data-testid="note-source"]', '[data-testid="note-status"]')
+    page.keyboard.press("Escape")
+
+    page.keyboard.press("Control+4")
+    capture(page, report, "recite", ".cue-text", ("#waveform-canvas", "wave"),
+            ('[data-testid="envelope-native-canvas"]', "wave"))
+    page.set_viewport_size({"width": 1024, "height": 700})
+    page.locator("#locale-toggle").click()
+    expect(page.locator("#theme")).to_have_accessible_name("Theme")
+    page.keyboard.press("Control+k")
+    capture(page, report, "palette-en", ".palette-item.is-active .palette-item-label", ".palette-item-group")
+
+
+def main():
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    report = {}
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as driver:
+        clips = Path(tmp) / "clips"
+        create_fictional_clip(clips, CLIP_FIXTURES[0])
+        with session(driver, clips) as page:
+            check_preference(page)
+            check_scenes(page, report)
+            check_storage_blocked(page)
+    (SHOT_DIR / "theme-contrast.json").write_text(json.dumps(report, indent=2) + "\n")
+    for theme in ("light", "dark"):
+        feedback = {tuple(row["fg"]) for key, row in report.items() if key.startswith(f"diff {theme} .diff-tok")}
+        assert len(feedback) == 4, f"{theme} feedback colors collapsed: {feedback}"
+    failures = {key: row for key, row in report.items() if row["ratio"] < row["minimum"]}
+    assert not failures, failures
+    print(f"Theme checks passed, {len(report)} contrast samples in {SHOT_DIR}")
+
+
+if __name__ == "__main__":
+    main()

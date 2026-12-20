@@ -9,6 +9,7 @@
   <link rel="icon" type="image/png" sizes="48x48" href="/assets/favicon-48.png">
   <link rel="icon" type="image/svg+xml" href="/assets/app-icon-512.svg">
   <link rel="apple-touch-icon" href="/assets/app-icon-512.png">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -50,6 +51,11 @@
       </nav>
 
       <div class="topbar-right">
+        <select id="theme" aria-label="主题" data-testid="theme">
+          <option value="system">跟随系统</option>
+          <option value="light">浅色</option>
+          <option value="dark">深色</option>
+        </select>
         <label class="reading-control">
           <span aria-hidden="true">Aa</span>
           <select id="reading-size" aria-label="阅读字号">
