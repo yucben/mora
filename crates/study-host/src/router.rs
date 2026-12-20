@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use study_core::audio::{
-    analyze_fluency_with_rates, extract_waveform_peaks, render_segment_wav, slice_raw_ms,
+    analyze_fluency_with_rates, extract_waveform_peaks, render_loop_wav,
 };
 use study_core::cues::{build_recall_cues, count_words, hint_for_level, DeepCoach, OfflineHeuristicCoach};
 use study_core::diff::grade_dictation;
-use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport};
+use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport, LoopWindow};
 use study_core::store::ClipStore;
 use study_core::notes::{ReviewStatus, StudyNote};
 
@@ -712,7 +712,7 @@ pub fn dispatch(
                 Ok(c) => c,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let audio = match ctx.store.load_audio(&id) {
+            let waveform_peaks = match ctx.store.overview(&id, 240) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
@@ -720,7 +720,6 @@ pub fn dispatch(
                 Ok(b) => b,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let waveform_peaks = extract_waveform_peaks(&audio.samples, 240);
             HttpResponse::json(
                 200,
                 &ClipDetailResponse {
@@ -737,25 +736,14 @@ pub fn dispatch(
             pad_start_ms,
             pad_end_ms,
         } => {
-            let clip = match ctx.store.load_clip(&id) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let idx = match clip.segment_index(seg_id) {
-                Ok(i) => i,
-                Err(e) => return HttpResponse::from_core_error(e),
-            };
-            let audio = match ctx.store.load_audio(&id) {
+            let audio = match ctx.store.load_segment_audio(&id, seg_id, pad_start_ms, pad_end_ms) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            match render_segment_wav(&audio, &clip.segments, idx, speed, pad_start_ms, pad_end_ms) {
-                Some(wav) => HttpResponse {
-                    status: 200,
-                    content_type: "audio/wav",
-                    body: wav,
-                },
-                None => HttpResponse::error(404, format!("segment {seg_id} not found")),
+            HttpResponse {
+                status: 200,
+                content_type: "audio/wav",
+                body: render_loop_wav(&audio.samples, speed, audio.sample_rate),
             }
         }
         Route::SegmentWaveform {
@@ -773,12 +761,11 @@ pub fn dispatch(
                 Ok(w) => w,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let audio = match ctx.store.load_audio(&id) {
+            let audio = match ctx.store.load_window(&id, win) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let slice = slice_raw_ms(&audio.samples, audio.sample_rate, win.start_ms, win.end_ms);
-            let peaks = extract_waveform_peaks(slice, bars);
+            let peaks = extract_waveform_peaks(&audio.samples, bars);
             HttpResponse::json(
                 200,
                 &SegmentWaveformResponse {
@@ -934,17 +921,12 @@ pub fn dispatch(
                 Ok(s) => s,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let audio = match ctx.store.load_audio(&id) {
+            let win = LoopWindow { start_ms: seg.original_start_ms, end_ms: seg.original_end_ms };
+            let audio = match ctx.store.load_window(&id, win) {
                 Ok(a) => a,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let ref_pcm = slice_raw_ms(
-                &audio.samples,
-                audio.sample_rate,
-                seg.original_start_ms,
-                seg.original_end_ms,
-            );
-            let report = analyze_fluency_with_rates(ref_pcm, audio.sample_rate, &hyp_pcm, hyp_sr);
+            let report = analyze_fluency_with_rates(&audio.samples, audio.sample_rate, &hyp_pcm, hyp_sr);
             HttpResponse::json(200, &report)
         }
         Route::SliceClip { id } => {
