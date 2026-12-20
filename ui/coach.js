@@ -72,8 +72,8 @@ export async function showCoachSettings(dialog, { el, apiJson, onSave }) {
     group(label('API 密钥', 'API key'), key),
     el('label', {}, [enabled, label(' 本次启用 AI 精解', ' Enable AI coaching for this session')]),
     el('div', { className: 'muted-note', text: label(
-      '进入精解后，Mora 会把当前句段和后两个句段连同相邻文本发给网关。追问会附上选文、讲解和近期对话。网关可能收费。停用精解或退出应用后清除密钥，已生成的讲解可离线阅读。',
-      'Deep Understanding sends the current segment and the next two with nearby text to your gateway. Questions include the selection, lesson and recent conversation. Gateway fees may apply. Disabling coaching or quitting clears the key. Saved lessons work offline.',
+      '进入精解后，Mora 会把当前句段和后两个句段连同相邻文本发给网关。练习时点「显示译文」，若没有缓存，会请求本句精解。追问会附上选文、讲解和近期对话。网关可能收费。停用精解或退出应用后清除密钥，已生成的讲解可离线阅读。',
+      'Deep Understanding sends the current segment and the next two with nearby text to your gateway. Show translation requests a lesson for the current sentence if no translation is cached. Questions include the selection, lesson and recent conversation. Gateway fees may apply. Disabling coaching or quitting clears the key. Saved lessons work offline.',
     ) }),
     message, save,
   );

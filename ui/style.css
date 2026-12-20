@@ -2041,6 +2041,14 @@ button.pill:hover:not(:disabled) {
   .stage-tab.is-active, .cue-tab.is-active { outline: 2px solid var(--accent); }
 }
 
+.lesson-questions, .question-replies { display: grid; gap: .75rem; }
+.lesson-questions :empty:is(.question-replies, [role=status]) { display: none; }
+.question-replies { font-size: var(--reading); line-height: 1.6; white-space: pre-wrap; }
+.question-target { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.question-form { display: flex; gap: .5rem; }
+.question-form .field-input { min-width: 0; }
+.blind-header .blind-controls { flex-wrap: wrap; }
+.question-form .btn { flex: none; }
 #ai-coach:empty { display: none; }
 #ai-coach .section-head { flex-wrap: wrap; gap: .5rem; }
 .coach-section {

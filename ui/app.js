@@ -3,7 +3,8 @@ import { showStorage } from './storage.js';
 // Mora — Minimalist Geek Single-Window UI
 // Vanilla ES2022, zero external dependencies, 100% offline local.
 
-import { lessonSelection, selectionWindow } from './context.js';
+import { lessonSelection, selectionWindow, neighborSource, inSentence } from './context.js';
+import { questionPanel } from './questions.js';
 import { attachDictionary, stopWord } from './word-card.js';
 import { showStudyNotes } from './notes.js';
 import {
@@ -401,6 +402,10 @@ const api = {
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/cues`),
   getSegmentCoach: (clipId, segId) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/coach`),
+  ask: (clipId, segId, payload) =>
+    apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/ask`, {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
   async listTrash() {
     const items = await apiJson('/api/trash');
     if (items.some(item => !item.library_key || item.library_key !== state.libraryKey)) {
@@ -519,6 +524,7 @@ class AudioEngine {
       if (seq !== this.playSeq) return null;
     }
     const passage = state.stage === 3 ? this.passage || currentLesson()?.context : null;
+    segId = passage?.id ?? segId;
     const key = `${clipId}:${segId}:${speed.toFixed(1)}` +
       (passage ? `:${passage.start_ms}-${passage.end_ms}` : '');
     if (this.activeKey === key && this.activeBuffer) {
@@ -2361,6 +2367,7 @@ function handleLocaleToggle() {
   // Zero-loss hot-switch: NEVER stops Web Audio, NEVER wipes #dictation-input,
   // NEVER changes Spoiler Guard state, NEVER discards blindspot drafts or Stage 4 recordings.
   toggleLocale();
+  hideTranslation();
   applyStaticI18n();
   updateShellHeaderAndTelemetry();
 
@@ -2657,7 +2664,71 @@ function renderAll() {
   renderStageContent();
 }
 
+// Practice only shows a translation on request. A detached or hidden reveal
+// must not start generation after its cache lookup, or repaint a later one.
+function mountTranslation() {
+  const toolbar = document.querySelector('.blind-header .blind-controls, .recite-toolbar');
+  if (!toolbar || !currentSegment()) return;
+  const output = el('div', {
+    className: 'note-translation', dataset: { testid: 'practice-translation' },
+    hidden: true, role: 'status',
+  });
+  const toggle = el('button', {
+    type: 'button', className: 'pill', id: 'translation-toggle',
+    dataset: { testid: 'translation-toggle' }, onClick: reveal,
+    onMousedown: event => event.preventDefault(),
+    title: t('questions.show'), text: t('questions.show'), 'aria-expanded': 'false',
+  });
+  toolbar.append(toggle);
+  toolbar.closest('.blind-header, .recite-toolbar').after(output);
+
+  let active;
+  let timer;
+  toggle.hideTranslation = () => {
+    clearTimeout(timer);
+    active = null;
+    output.hidden = true;
+    output.textContent = '';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.textContent = toggle.title = t('questions.show');
+  };
+
+  async function reveal() {
+    if (active) return toggle.hideTranslation();
+    const request = {};
+    active = request;
+    const clipId = state.activeClipId;
+    const seg = currentSegment();
+    const current = () => toggle.isConnected && active === request && segKey(clipId, seg) === segKey();
+    toggle.setAttribute('aria-expanded', 'true');
+    toggle.textContent = toggle.title = t('questions.hide');
+    output.hidden = false;
+    output.textContent = t('questions.loading');
+    try {
+      const data = await api.getSegmentCoach(clipId, seg.id);
+      if (!current()) return;
+      let translation = data.translation || seg.translation;
+      if (!translation && data.coach_enabled && !data.ai_ready) {
+        const result = await apiJson(`/api/clips/${enc(clipId)}/segments/${enc(seg.id)}/coach`, {
+          method: 'POST', body: '{}',
+        });
+        translation = result.translation;
+      }
+      if (current()) output.textContent = translation || t(data.coach_enabled ? 'questions.retry' : 'questions.unavailable');
+    } catch {
+      if (current()) output.textContent = t('questions.retry');
+    } finally {
+      if (current()) timer = setTimeout(toggle.hideTranslation, 10000);
+    }
+  }
+}
+
+function hideTranslation() {
+  document.getElementById('translation-toggle')?.hideTranslation();
+}
+
 function renderStageContent() {
+  hideTranslation();
   stopWord();
   const prevChaptersScroll =
     state.stage === 1
@@ -2671,6 +2742,7 @@ function renderStageContent() {
   else if (state.stage === 2) renderStage2();
   else if (state.stage === 3) renderStage3();
   else if (state.stage === 4) renderStage4();
+  if (state.stage === 2 || state.stage === 4) mountTranslation();
 
   if (prevChaptersScroll !== null) {
     const nextChapters = document.querySelector('[data-testid="yt-chapters-list"]');
@@ -2695,6 +2767,7 @@ function openCoachSettings() {
 }
 
 function openSettings() {
+  hideTranslation();
   audio.stopAll();
   showStorage(dom.settings, {
     el, apiJson, openCoachSettings,
@@ -4092,6 +4165,7 @@ function focusDictationInput() {
 }
 
 function syncStage2OnSegmentChange() {
+  hideTranslation();
   const ta = document.getElementById('dictation-input');
   if (ta) {
     ta.value = state.session.draft(state.clip, currentSegment(), state.practiceRange);
@@ -4284,13 +4358,39 @@ function renderStage3() {
   // Blind Spots panel
   const bsPanel = el('div', { className: 'panel', id: 'deep-blindspot-panel' });
 
-  root.append(contextCard, coachGrid, bsPanel);
+  const questions = questionPanel({
+    el, includeOption, selection: noteSelection,
+    async ask(payload) {
+      const clipId = state.activeClipId;
+      const source = payload.selection?.source;
+      if (!source) return api.ask(clipId, currentSegment().id, payload);
+      const lesson = await api.getSegmentCoach(clipId, source.id);
+      if (!root.isConnected || currentLesson()?.lesson_key !== payload.lesson_key) throw new Error('HTTP 409');
+      return api.ask(clipId, source.id, {
+        ...payload, lesson_key: lesson.lesson_key,
+        selection: inSentence(payload.selection, lesson.context, state.clip.segments),
+      });
+    },
+    pin: span => {
+      const options = document.getElementById('note-options');
+      if (!options) return;
+      options.savedRange = span;
+      window.getSelection().removeAllRanges();
+      updateSaveNoteButton();
+    },
+  });
+  root.onQuestion = span => {
+    if (!root.isConnected) return;
+    if (!questions.hidden) questions.focusQuestion(span);
+    else if (typeof openCoachSettings === 'function') openCoachSettings();
+  };
+  root.append(contextCard, questions, coachGrid, bsPanel);
   dom.stageViewport.appendChild(root);
 
   renderStage3Context();
   renderStage3Coach();
   renderStage3Blindspots();
-  attachDictionary(root, { el, audio });
+  attachDictionary(root, { el, audio, onQuestion: root.onQuestion });
 }
 
 function extractWeakFormPhrase(item) {
@@ -4365,6 +4465,7 @@ function currentLesson() {
 }
 
 function onTranscriptContextChanged() {
+  hideTranslation();
   document.querySelector('.word-card:popover-open')?.hidePopover();
   state.coach = { key: null, data: null, loading: false, error: null };
   if (state.stage !== 3) return;
@@ -4387,13 +4488,15 @@ function updateSaveNoteButton() {
   const button = document.getElementById('save-note');
   if (!button) return;
   const selection = noteSelection();
+  const questions = document.querySelector('.lesson-questions');
+  questions?.setTarget(selection);
   const play = document.getElementById('play-selection');
   const timing = selectionWindow(currentLesson()?.context, state.clip?.words, selection);
   play.hidden = !timing;
   if (timing) play.title = `${formatMs(timing.start_ms)} – ${formatMs(timing.end_ms)}`;
   const options = document.getElementById('note-options');
   const pinned = options.querySelector('.pinned-selection');
-  pinned.hidden = !options.savedRange;
+  pinned.hidden = !options.savedRange || !questions?.hidden;
   if (!pinned.hidden) pinned.textContent = t('notes.clearSelection', { text: selection.text });
   const translated = options.querySelector('[name=translation]');
   if (translated) translated.parentElement.hidden = Boolean(selection?.example);
@@ -4411,28 +4514,35 @@ async function saveStudyNote() {
     setStatus(t('notes.selectWithin'), 'error');
     return;
   }
+  const source = selection?.source;
+  const clip = state.clip;
   const coach = currentLesson();
   const options = document.getElementById('note-options');
   const chosen = name => Array.from(options.querySelectorAll(`[name="${name}"]:checked`));
-  const comment = options.querySelector('textarea');
-  const translation = coach?.translation || seg.translation;
   const card = document.getElementById('deep-context-card');
   card.saving = true;
   button.setAttribute('aria-busy', 'true');
   button.disabled = true;
   options.inert = true;
   try {
-    await api.saveNote(state.activeClipId, seg.id, {
+    // Snapshot the marked items before looking up a neighboring sentence.
+    const draft = {
       selected_text: selection?.text || seg.text,
       whole_sentence: !selection,
       sentence: selection?.example ? selection.sentence : coach?.context?.sentence,
       example: Boolean(selection?.example),
-      translation: selection?.example ? null : translation?.trim() || null,
-      omit_translation: Boolean(translation && !chosen('translation').length),
+      translation: selection?.example ? null : (coach?.translation || seg.translation)?.trim() || null,
+      omit_translation: Boolean(options.querySelector('[name=translation]') && !chosen('translation').length),
       explanations: chosen('explanation').map(input => input.value),
-      answers: chosen('answer').map(input => coach.answers[input.value]),
-      comment: comment.value,
-    });
+      answers: chosen('answer').map(input => input.reply ?? coach.answers[input.value]),
+      comment: options.querySelector('textarea').value,
+    };
+    if (source) {
+      const lesson = await api.getSegmentCoach(clip.id, source.id);
+      draft.sentence = inSentence(selection, lesson.context, clip.segments).sentence;
+      draft.translation = lesson.translation || null;
+    }
+    await api.saveNote(clip.id, source?.id ?? seg.id, draft);
     const saved = card.querySelector('#note-options') ?? card.draft ?? options;
     saved.querySelector('textarea').value = '';
     saved.savedRange = null;
@@ -4480,6 +4590,7 @@ function includeOption(name, value, text, checked = false) {
 }
 
 function openStudyNotes() {
+  hideTranslation();
   if (['starting', 'recording'].includes(state.recording.status)) {
     setStatus(t('notes.finishRecording'), 'info');
     return;
@@ -4516,12 +4627,16 @@ function renderStage3Context() {
   const sentence = context?.sentence || seg.text;
   const translation = coach?.translation || seg.translation;
   const phrases = [...(coach?.weak_forms || []), ...(coach?.contractions || [])];
-  const neighbor = (side, text, boundary) => el('div', {
-    className: 'context-neighbor', lang: text ? 'en' : null,
-    dataset: { testid: 'deep-context-' + side },
-    text: text || (boundary && state.clip.transcript_complete !== false
-      ? t(side === 'prev' ? 'stage3.clipStart' : 'stage3.clipEnd') : ''),
-  });
+  const neighbor = (side, text, boundary) => {
+    const block = el('div', {
+      className: 'context-neighbor', lang: text ? 'en' : null,
+      dataset: { testid: 'deep-context-' + side, studyText: text ? true : null },
+      text: text || (boundary && state.clip.transcript_complete !== false
+        ? t(side === 'prev' ? 'stage3.clipStart' : 'stage3.clipEnd') : ''),
+    });
+    if (text) block.studySource = neighborSource(state.clip.segments, context, side);
+    return block;
+  };
   const keepSelection = event => event.preventDefault();
   card.append(
     el('div', { className: 'section-head' }, [
@@ -4560,9 +4675,10 @@ function renderStage3Context() {
     }, buildHighlightedTextNodes(sentence, phrases)),
     neighbor('next', context?.next, state.segmentIdx === state.clip.segments.length - 1),
   );
-  if (translation) card.append(el('div', { className: 'note-translation', text: translation }));
+  if (translation) card.append(el('div', { className: 'note-translation', dataset: { studyText: true }, text: translation }));
   const options = renderNoteOptions(translation);
   options.segmentKey = segKey();
+  options.lessonKey = coach?.lesson_key;
   options.sentence = sentence;
   const draft = card.draft;
   card.draft = null;
@@ -4571,7 +4687,17 @@ function renderStage3Context() {
     options.open = draft.open;
     if (draft.sentence === sentence) {
       const range = draft.savedRange;
-      if (!range?.example || coach?.examples?.includes(range.sentence)) options.savedRange = range;
+      if (range?.source) {
+        const blocks = card.querySelectorAll('.context-neighbor');
+        if ([...blocks].some(b => b.studySource?.id === range.source.id && b.textContent === range.sentence)) {
+          options.savedRange = range;
+        }
+      } else if (!range?.example || coach?.examples?.includes(range.sentence) ||
+                 (options.lessonKey && draft.lessonKey === options.lessonKey &&
+                  Array.from(document.querySelectorAll('.question-replies [data-study-text]'))
+                    .some(answer => answer.textContent === range.sentence))) {
+        options.savedRange = range;
+      }
       const translated = options.querySelector('[name=translation]');
       if (translated) translated.checked = draft.querySelector('[name=translation]')?.checked ?? true;
       if (coach) options.querySelector('.note-extras').replaceWith(draft.querySelector('.note-extras'));
@@ -4749,7 +4875,8 @@ function renderStage3Coach() {
     };
     const checked = new Set();
     extras.querySelectorAll('input').forEach((input, i) => {
-      if (input.checked) checked.add(choice(input, i, extras.report));
+      // The questions panel reattaches its own checked reply nodes after this refresh.
+      if (input.checked && !input.reply) checked.add(choice(input, i, extras.report));
     });
     extras.replaceChildren(
       ...[...explanations, ...weakExplanations].map(text => includeOption('explanation', text, text)),
@@ -4763,10 +4890,17 @@ function renderStage3Coach() {
       notesBody.append(el('p', { lang: 'en', dataset: { studyExample: true }, text: example }));
     }
     for (const { question, answer } of data.answers || []) {
-      notesBody.append(el('p', {}, [el('strong', { text: question }), ' ', answer]));
+      notesBody.append(el('p', {}, [
+        el('strong', { text: question }), ' ',
+        el('span', { dataset: { studyText: true }, text: answer }),
+      ]));
     }
   }
   grid.append(wfPanel, notesPanel);
+  for (const item of grid.querySelectorAll('.weak-form-phrase, .weak-form-note, .coach-summary, .coach-note-list li')) {
+    item.dataset.studyText = 'true';
+  }
+  document.querySelector('.lesson-questions').sync(data, extras);
   onlineCoach.render();
 }
 
@@ -5653,6 +5787,7 @@ function getFilteredCommands() {
 }
 
 function openPalette() {
+  hideTranslation();
   releasePeek(true);
   state.palette.open = true;
   state.palette.query = '';
@@ -5845,7 +5980,8 @@ function bindShellEvents() {
   });
 
   // Zero-leakage safety: always clear peek on window blur or tab hidden
-  window.addEventListener('blur', () => releasePeek());
+  window.addEventListener('blur', () => { releasePeek(); hideTranslation(); });
+  window.addEventListener('pagehide', hideTranslation);
   window.addEventListener('pagehide', cancelRecording);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
@@ -5853,6 +5989,7 @@ function bindShellEvents() {
       return;
     }
     releasePeek();
+    hideTranslation();
     const { status } = state.recording;
     if (status === 'starting' || status === 'recording') cancelRecording();
   });
@@ -5889,6 +6026,7 @@ function bindGlobalKeyboard() {
 
     // Escape: cancel peek, close raw markdown drawer, or close idle import panel
     if (e.key === 'Escape') {
+      hideTranslation();
       if (state.spoiler.mode === 'peeking') {
         e.preventDefault();
         releasePeek();
@@ -5946,7 +6084,7 @@ function bindGlobalKeyboard() {
       const target = e.target;
       const inDictation = target && target.id === 'dictation-input';
       const inAuxiliaryForm =
-        target && !inDictation && Boolean(target.closest('.deep-context-card, .word-card, .blindspot-form, .slice-form, .import-panel'));
+        target && !inDictation && Boolean(target.closest('.deep-context-card, .lesson-questions, .word-card, .blindspot-form, .slice-form, .import-panel'));
       if (inDictation || (state.stage >= 2 && !inAuxiliaryForm)) {
         e.preventDefault();
         audio.replay();

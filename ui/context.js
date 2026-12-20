@@ -4,7 +4,7 @@ export function lessonSelection() {
   const selection = window.getSelection();
   if (!selection?.rangeCount || selection.isCollapsed) return '';
   const range = selection.getRangeAt(0);
-  for (const node of document.querySelectorAll('[data-testid="deep-segment-text"], [data-study-example]')) {
+  for (const node of document.querySelectorAll('[data-testid="deep-segment-text"], [data-study-example], [data-study-text]')) {
     if (!range.intersectsNode(node)) continue;
     if (!node.contains(range.commonAncestorContainer)) return null;
     const prefix = range.cloneRange();
@@ -14,12 +14,44 @@ export function lessonSelection() {
     const text = raw.trim();
     if (!text) return null;
     const start = prefix.toString().length + raw.indexOf(text);
+    const source = node.studySource;
+    if (node.matches('.context-neighbor') && !source) return null;
     return {
       text, sentence: node.textContent, start, end: start + text.length,
-      example: node.hasAttribute('data-study-example'),
+      example: !source && !node.matches('[data-testid="deep-segment-text"]'),
+      source,
     };
   }
   return '';
+}
+
+// The visible neighbors flank the whole sentence, which can span several
+// segments. Segment IDs need not follow transcript order, and text may repeat.
+export function neighborSource(segments, context, side) {
+  if (!context) return null;
+  const prev = side === 'prev';
+  const edge = prev
+    ? segments.findIndex(s => s.original_start_ms === context.start_ms)
+    : segments.findIndex(s => s.original_end_ms === context.end_ms);
+  const seg = segments[edge + (prev ? -1 : 1)];
+  if (edge < 0 || !seg || seg.text !== (prev ? context.previous : context.next)) return null;
+  return { id: seg.id, sentence: seg.text, start_ms: seg.original_start_ms, end_ms: seg.original_end_ms };
+}
+
+// An adjacent fragment may itself be part of a longer thought. Rebase its
+// UTF-16 offsets in the full sentence before asking about this occurrence.
+export function inSentence(selection, context, segments) {
+  const { source, text } = selection;
+  const first = segments.findIndex(s => s.original_start_ms === context.start_ms);
+  const index = segments.findIndex(s => s.id === source.id);
+  if (first < 0 || index < first || source.end_ms > context.end_ms ||
+      segments[index].text !== source.sentence) throw new Error('HTTP 409');
+  const prefix = segments.slice(first, index).reduce((n, s) => n + s.text.trim().length + 1, 0);
+  const leading = source.sentence.length - source.sentence.trimStart().length;
+  const start = prefix + selection.start - leading;
+  const end = start + text.length;
+  if (context.sentence.slice(start, end) !== text) throw new Error('HTTP 409');
+  return { text, sentence: context.sentence, start, end, example: false };
 }
 
 // Missing timings can occur anywhere, even between two timed words.
@@ -29,6 +61,11 @@ function letters(text) {
 }
 
 export function selectionWindow(context, words, selection) {
+  if (selection?.source) {
+    context = selection.source;
+    const { id, start_ms, end_ms } = context;
+    if (selection.text === context.sentence.trim()) return { id, start_ms, end_ms };
+  }
   if (!context || !words?.length || !selection || selection.example ||
       selection.sentence !== context.sentence) return null;
   const { sentence, start, end } = selection;
@@ -62,5 +99,7 @@ export function selectionWindow(context, words, selection) {
     letters(sentence.slice(Math.max(start, token.start), Math.min(end, token.end)));
   const span = tokens.filter(selected);
   if (!span.length || span.some(token => !token.timing)) return null;
-  return { start_ms: span[0].timing.start_ms, end_ms: span.at(-1).timing.end_ms };
+  const timing = { start_ms: span[0].timing.start_ms, end_ms: span.at(-1).timing.end_ms };
+  if (selection.source) timing.id = selection.source.id;
+  return timing;
 }
