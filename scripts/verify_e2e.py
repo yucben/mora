@@ -611,6 +611,9 @@ def verify_slice_during_import(page, base_url: str) -> None:
             expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
             page.get_by_test_id("start-blind-btn").click()
             expect(page.get_by_test_id("dictation-input")).to_be_visible()
+            # Keep this exercise independent of the next case's restored stage.
+            page.keyboard.press("Control+1")
+            expect(page.get_by_test_id("toggle-import-btn")).to_be_visible()
         else:
             expect(page.locator("#topbar-clip-title")).to_have_text(original["title"])
             expect(start).to_have_value("2" if edit == "start" else "1")
