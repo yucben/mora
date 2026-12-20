@@ -72,6 +72,8 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
       rows: 2, className: 'field-input', dataset: { testid: 'note-comment' },
       value: note.comment, placeholder: t('notes.comment'), 'aria-label': t('notes.comment'),
     });
+    // The textarea normalizes CRLF to LF, including comments saved by other clients.
+    let savedComment = comment.value;
     const status = el('select', {
       className: 'field-select', dataset: { testid: 'note-status' }, 'aria-label': t('notes.status'),
     }, ['pending', 'reviewing', 'mastered'].map((value) =>
@@ -94,7 +96,7 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
 
     function trackChanges() {
       feedback.textContent = '';
-      update.disabled = comment.value === note.comment && status.value === note.status;
+      update.disabled = comment.value === savedComment && status.value === note.status;
       if (update.disabled) dirty.delete(card);
       else dirty.add(card);
     }
@@ -116,10 +118,11 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
           return;
         }
         const changes = {};
-        if (comment.value !== note.comment) changes.comment = comment.value;
+        if (comment.value !== savedComment) changes.comment = comment.value;
         if (status.value !== note.status) changes.status = status.value;
         note = await api.updateNote(note.id, changes);
         comment.value = note.comment;
+        savedComment = comment.value;
         status.value = note.status;
         trackChanges();
         feedback.textContent = t('notes.updated');

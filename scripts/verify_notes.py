@@ -109,11 +109,16 @@ def main():
             expect(by_id("note-selected-text")).to_have_text(phrase)
             expect(by_id("note-translation")).to_have_count(0)
             expect(by_id("note-status")).to_have_value("pending")
-            # Another window saves a comment after this one loaded the note.
-            # Changing only its status here must preserve that newer comment.
             note_id = by_id("note-item").get_attribute("data-note-id")
-            updated = page.request.post(f"{page.url}api/notes/{note_id}", data={"comment": comment})
-            assert updated.ok
+            note_url = f"{page.url}api/notes/{note_id}"
+            # A textarea normalizes CRLF to LF. Opening this note must not mark it
+            # dirty or submit that older text when another window edits it.
+            by_id("close-notes-btn").click()
+            assert page.request.post(note_url, data={"comment": "first\r\nsecond"}).ok
+            by_id("open-notes-btn").click()
+            expect(by_id("note-comment")).to_have_value("first\nsecond")
+            expect(by_id("note-update-btn")).to_be_disabled()
+            assert page.request.post(note_url, data={"comment": comment}).ok
             by_id("note-status").select_option("reviewing")
             by_id("note-update-btn").click()
             expect(by_id("note-feedback")).to_contain_text("已保存更改")
