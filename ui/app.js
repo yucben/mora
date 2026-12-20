@@ -477,7 +477,7 @@ const api = {
   gradeSegment: (clipId, segId, hypothesis) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/grade`, {
       method: 'POST',
-      body: JSON.stringify({ hypothesis, auto_record_blindspots: true }),
+      body: JSON.stringify({ hypothesis }),
     }),
   getSegmentCues: (clipId, segId) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/cues`),

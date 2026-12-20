@@ -1194,6 +1194,8 @@ def main() -> None:
             inp.click()
             words = seg2["text"].split()
             flawed_hyp = " ".join(w for idx, w in enumerate(words) if idx not in (1, len(words) // 2))
+            notes_file = tmp_clips / interview_id / "blindspots.md"
+            original_notes = notes_file.read_bytes()
             inp.fill(flawed_hyp)
             page.keyboard.press("Tab")
             page.wait_for_timeout(120)
@@ -1203,6 +1205,19 @@ def main() -> None:
             diff_text = page.locator('[data-testid="diff-output"]').inner_text()
             assert "+something" in diff_text and "+Nora's" in diff_text, f"Inline diff missed +something/+Nora's: {diff_text}"
             page.screenshot(path=str(SHOT_DIR / "03-zh-diff-1280.png"))
+
+            # Feedback is per attempt. Neither repeating an error nor fixing it saves a note.
+            assert notes_file.read_bytes() == original_notes
+            expect(page.get_by_test_id("status-message")).to_contain_text("本次听写")
+            expect(page.get_by_test_id("diff-output")).not_to_contain_text("盲点")
+            for attempt in (flawed_hyp, seg2["text"]):
+                inp.fill(attempt)
+                with page.expect_response(lambda r: r.url.endswith("/segments/2/grade")) as response:
+                    inp.press("Enter")
+                result = response.value.json()
+                assert result["report"]["passed"] == (attempt == seg2["text"])
+                assert notes_file.read_bytes() == original_notes
+            expect(page.get_by_test_id("status-message")).to_contain_text("听写通过")
 
             # Soft-gate unlock resets on Alt+ArrowRight
             page.keyboard.press("Alt+u")

@@ -331,7 +331,7 @@ const MESSAGES = {
     'status.hintUnavailable': '提示暂不可用：{error}',
     'status.typeFirst': '请先输入听到的内容，或按住 Alt 临时偷看',
     'status.gradePass': '听写通过 — 按 Enter 或 Ctrl+Enter 进入下一句段',
-    'status.gradeIssues': '发现 {count} 处听写盲点，已自动记入盲点表',
+    'status.gradeIssues': '本次听写有 {count} 处偏差，按 Tab 重听',
     'status.gradeFailed': '听写批改失败：{error}',
     'status.finalSegment': '已是最后一句 — 按 Ctrl+3 进入阶段 3 深度理解',
     'status.recTooShort': '录音过短 — 请多说一会儿再按 Alt+R 停止',
@@ -613,7 +613,7 @@ const MESSAGES = {
     'status.hintUnavailable': 'Hint unavailable: {error}',
     'status.typeFirst': 'Type what you hear first, or hold Alt to peek',
     'status.gradePass': 'PASS — Press Enter or Ctrl+Enter for next segment',
-    'status.gradeIssues': '{count} listening issue(s) found',
+    'status.gradeIssues': 'Differences in this attempt: {count}. Press Tab to replay.',
     'status.gradeFailed': 'Grading failed: {error}',
     'status.finalSegment': 'Final segment reached — switch to Stage 3 Deep (Ctrl+3)',
     'status.recTooShort': 'Recording too short — hold Alt+R longer while speaking',
@@ -714,7 +714,7 @@ export function translateDiffTier(rawTier) {
   }
   if (norm.includes('weak')) return { color: 'orange', label: isZh ? '弱读漏听' : 'WEAK FORM' };
   if (norm.includes('extra')) return { color: 'red', label: isZh ? '多写词' : 'EXTRA' };
-  return { color: 'red', label: isZh ? '盲点' : 'BLIND SPOT' };
+  return { color: 'red', label: isZh ? '用词偏差' : 'WORD MISMATCH' };
 }
 
 export function translateClipKind(rawKind) {
