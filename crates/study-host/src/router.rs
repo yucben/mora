@@ -2276,12 +2276,7 @@ if args.cmd == "import":
     }))
 "#;
 
-        let (base, ctx) = setup_import_fixture_with_timeouts(
-            "import-concurrency",
-            mock_worker,
-            std::time::Duration::from_millis(250),
-            std::time::Duration::from_secs(10),
-        );
+        let (base, ctx) = setup_import_fixture("import-concurrency", mock_worker);
 
         // Probe error -> 502 with sanitized stderr line; bad URL -> 400; slow probe -> 504
         let bad_url = dispatch(
@@ -2304,9 +2299,15 @@ if args.cmd == "import":
         let pev: serde_json::Value = serde_json::from_slice(&probe_err.body).unwrap();
         assert!(pev["error"].as_str().unwrap().contains("video unavailable"));
 
+        let (timeout_base, timeout_ctx) = setup_import_fixture_with_timeouts(
+            "import-hangprobe",
+            mock_worker,
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(10),
+        );
         let t0 = std::time::Instant::now();
         let probe_timeout = dispatch(
-            &ctx,
+            &timeout_ctx,
             &HttpMethod::Post,
             "/api/import/probe",
             br#"{"url":"https://www.youtube.com/watch?v=hangprobe"}"#,
@@ -2317,6 +2318,7 @@ if args.cmd == "import":
             t0.elapsed() < std::time::Duration::from_secs(2),
             "probe timeout should kill hung worker promptly"
         );
+        let _ = fs::remove_dir_all(&timeout_base);
 
         // Launch active import job gated by started.flag / release.flag
         let started_flag = base.join("data/started.flag");
