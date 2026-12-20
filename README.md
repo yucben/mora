@@ -31,6 +31,8 @@ cargo build --workspace --release --locked
 3. Select a chapter or set a window of 10 seconds to 6 minutes. Start the import. The first run downloads worker dependencies and the `base.en` model.
 4. Select the clip and press `Ctrl+2` to start dictation. Press `Tab` to replay a segment and `Enter` to check your answer. Use `Ctrl+3` for explanations and `Ctrl+4` for recitation. Allow microphone access when you record.
 
+Check **Segment complete** above the player when you finish a segment. Clear the check to undo it. Blind Dictation, Deep Understanding and Extreme Recitation each have their own marks. Overlapping clips cut from the same source share those marks. Each segment counts once per stage. Include `clips/.mora-progress-v1.json` in your backup.
+
 In **Select** (`Ctrl+1`), search the Study Library by title, channel or source. Star a clip to find it under **Favorites only**. Open **Details** to rename it, or choose **Resume** to return to its last practice stage and sentence.
 
 Mora reopens your last clip, segment and stage with hints hidden and the microphone off. Your position, dictation drafts, favorites and custom titles live in local storage for the current browser or desktop profile and library directory. Clearing site data, changing the site address or moving the library can prevent recovery.

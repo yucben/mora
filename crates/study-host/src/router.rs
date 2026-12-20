@@ -103,6 +103,7 @@ pub enum Route {
         seg_id: u32,
         level: u8,
     },
+    SetProgress { id: ClipId },
     GradeSegment {
         id: ClipId,
         seg_id: u32,
@@ -452,6 +453,9 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 level: parse_u8_range(&query, "level", 1, 1, 4)?,
             })
         }
+        (HttpMethod::Put, ["api", "clips", id, "progress"]) => Ok(Route::SetProgress {
+            id: parse_clip_id(id)?,
+        }),
         (HttpMethod::Post, ["api", "clips", id, "segments", seg_id, "grade"]) => {
             Ok(Route::GradeSegment {
                 id: parse_clip_id(id)?,
@@ -594,6 +598,7 @@ struct ClipsListResponse {
 
 #[derive(Serialize)]
 struct ClipDetailResponse {
+    progress: Option<study_core::store::ClipProgress>,
     library_key: String,
     clip: ClipDetail,
     waveform_peaks: Vec<f32>,
@@ -768,6 +773,7 @@ pub fn dispatch(
             HttpResponse::json(
                 200,
                 &ClipDetailResponse {
+                    progress: ctx.store.progress(&clip).ok(),
                     library_key: ctx.store.library_key(),
                     clip,
                     waveform_peaks,
@@ -839,6 +845,22 @@ pub fn dispatch(
                     word_count: count_words(&seg.text),
                 },
             )
+        }
+        Route::SetProgress { id } => {
+            #[derive(Deserialize)]
+            struct Change {
+                key: String,
+                stage: study_core::model::StudyStage,
+                complete: bool,
+            }
+            let req: Change = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
+            };
+            match ctx.store.set_complete(&id, &req.key, req.stage, req.complete) {
+                Ok(progress) => HttpResponse::json(200, &progress),
+                Err(e) => HttpResponse::from_core_error(e),
+            }
         }
         Route::GradeSegment { id, seg_id } => {
             let req: GradeRequest = match serde_json::from_slice(body) {
@@ -1149,6 +1171,8 @@ print(json.dumps({
         .unwrap();
 
         let detail = ClipDetail {
+            origin: None,
+            transcript_complete: true,
             id: ClipId::parse("sample-clip").unwrap(),
             title: "Sample Clip".into(),
             source: "Test Feed".into(),
@@ -1157,6 +1181,7 @@ print(json.dumps({
             proper_nouns: vec!["Robin".into()],
             segments: vec![
                 Segment {
+                    revision: 0,
                     id: 1,
                     original_start_ms: 0,
                     original_end_ms: 1500,
@@ -1165,6 +1190,7 @@ print(json.dumps({
                     text: "for having me.".into(),
                 },
                 Segment {
+                    revision: 0,
                     id: 2,
                     original_start_ms: 2000,
                     original_end_ms: 4200,

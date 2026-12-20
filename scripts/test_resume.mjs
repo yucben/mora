@@ -206,3 +206,14 @@ test('preferences changed by a second window during deletion survive cleanup', (
   assert.equal(sender.title(clip), 'Current');
   assert.equal(sender.isFavorite(clip.id), true);
 });
+
+test('unchanged wording in a new revision gets a separate draft and position', () => {
+  resetStorage();
+  const session = studySession('library-1');
+  session.remember(clip, target, 2);
+  session.saveDraft(clip, target, 'existing draft');
+  const revised = { ...target, revision: 1 };
+  assert.equal(session.position({ ...clip, segments: [revised] }), null);
+  assert.equal(session.draft(clip, revised), '');
+  assert.equal(session.draft(clip, { ...target, revision: 0 }), 'existing draft');
+});
