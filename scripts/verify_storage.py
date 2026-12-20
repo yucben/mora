@@ -47,8 +47,8 @@ def main():
             model = by_id("storage-model")
             expect(model).to_contain_text("MiB")
             page.screenshot(path=SHOT_DIR / "storage.png")
-            for offset in (10, 46):
-                model.locator("button").dblclick(position={"x": offset, "y": 16})
+            for x, y in ((10, 16), (46, 16), (11, 30)):
+                model.locator("button").dblclick(position={"x": x, "y": y})
                 expect(model).to_contain_text("148 MB")
                 model.get_by_text("取消").click()
                 assert not removed

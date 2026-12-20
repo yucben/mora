@@ -1895,6 +1895,8 @@ button.pill:hover:not(:disabled) {
 }
 
 .storage-list { display: grid; gap: 1rem; }
+.storage-confirm .btn { flex: 1; }
+.storage-confirm p { margin: 0 0 .75rem; }
 .storage-list p:empty { display: none; }
 .storage-row { display: grid; gap: .5rem; }
 .storage-row + .storage-row { padding-top: 1rem; border-top: 1px solid var(--line); }

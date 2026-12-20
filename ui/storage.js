@@ -68,8 +68,9 @@ export function showStorage(dialog, { el, apiJson, openTrash }) {
         });
         const confirm = button('storage.remove', () => refresh(key));
         confirm.classList.add('btn-danger-active');
-        const prompt = el('div', { className: 'section-head-actions' }, [
-          t('storage.confirm'), confirm, cancel,
+        const prompt = el('div', { className: 'storage-confirm' }, [
+          el('p', { text: t('storage.confirm') }),
+          el('div', { className: 'section-head' }, [confirm, cancel]),
         ]);
         manage.disabled = true;
         body.append(prompt);

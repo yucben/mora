@@ -219,6 +219,9 @@ pub(crate) fn clean(data: &Path, target: Target) -> io::Result<()> {
     let Some(_data) = pin(data)? else { return Ok(()) };
     if matches!(target, Target::Cache) {
         for root in scratch::roots(data) {
+            if !metadata(&root)?.is_some_and(|m| m.is_dir()) {
+                continue;
+            }
             #[cfg(windows)]
             let Some(_scratch) = pin(&root)? else { continue };
             scratch::reclaim(&root)?;
@@ -264,7 +267,10 @@ mod tests {
         for path in &saved {
             fs::write(path, b"safe").unwrap();
         }
+        let primary = scratch::roots(&data)[0].clone();
+        fs::write(&primary, b"occupied").unwrap();
         let root = scratch::prepare(&data).unwrap();
+        assert_ne!(primary, root);
         let cache = root.join("ingest-old-12345678");
         fs::create_dir(&cache).unwrap();
         fs::write(cache.join("temp"), b"tmp").unwrap();
