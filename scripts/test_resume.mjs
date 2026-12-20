@@ -150,3 +150,59 @@ test('blocked storage keeps drafts usable in memory and warns once', () => {
   assert.equal(session.draft(clip, target), '');
   assert.equal(warnings, 1);
 });
+
+test('browsing and renaming preserve practice across reopen, with preferences local to the library', () => {
+  resetStorage();
+  const first = { ...target, id: 1, original_start_ms: 0 };
+  const item = { ...clip, title: 'Original', segments: [first, target] };
+  const session = studySession('mine');
+  session.remember(item, target, 4);
+  const study = session.lastStudy(item.id);
+  assert.equal(study.startMs, target.original_start_ms);
+  assert.ok(study.at > 0);
+  session.remember(item, first, 1);
+  session.rename(item, '  New  ');
+  session.setFavorite(item.id, true);
+
+  const reopened = studySession('mine');
+  assert.equal(reopened.title(item), 'New');
+  assert.equal(reopened.isFavorite(item.id), true);
+  assert.deepEqual(reopened.position(item), { index: 0, stage: 1 });
+  assert.deepEqual(reopened.position(item, true), { index: 1, stage: 4 });
+  assert.equal(reopened.position({ ...item, segments: [first] }, true), null);
+  assert.deepEqual(reopened.lastStudy(item.id), study);
+  const other = studySession('theirs');
+  assert.equal(other.title(item), 'Original');
+  assert.equal(other.isFavorite(item.id), false);
+  assert.equal(other.lastStudy(item.id), null);
+
+  const removed = new Set([item.id]);
+  session.forgetClips(removed, session.snapshotClips(removed));
+  assert.equal(reopened.title(item), 'Original');
+  assert.equal(reopened.isFavorite(item.id), false);
+  assert.equal(reopened.lastStudy(item.id), null);
+});
+
+test('positions saved before the library added dates still resume the last practice', () => {
+  resetStorage();
+  const anchor = JSON.stringify([clip.id, clip.source, target.original_start_ms, target.original_end_ms, target.text]);
+  localStorage.setItem('mora.study.v1.library.position.demo', JSON.stringify({ stage: 3, anchor }));
+  const session = studySession('library');
+  session.remember(clip, target, 1);
+  assert.deepEqual(session.position(clip, true), { index: 0, stage: 3 });
+  assert.equal(session.lastStudy(clip.id).at, undefined);
+});
+
+test('preferences changed by a second window during deletion survive cleanup', () => {
+  resetStorage();
+  const sender = studySession('library');
+  const removed = new Set([clip.id]);
+  sender.rename(clip, 'Earlier');
+  const before = sender.snapshotClips(removed);
+  const other = studySession('library');
+  other.rename(clip, 'Current');
+  other.setFavorite(clip.id, true);
+  sender.forgetClips(removed, before);
+  assert.equal(sender.title(clip), 'Current');
+  assert.equal(sender.isFavorite(clip.id), true);
+});

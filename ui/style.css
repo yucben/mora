@@ -467,9 +467,32 @@ button.pill:hover:not(:disabled) {
 .trash-item { padding: .5rem .5rem .5rem 1.25rem; }
 .trash-summary { padding: 1rem 1.25rem; background: var(--hover); }
 
-.clip-row {
+.library-filters, .library-rename {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+}
+
+.library-filters .field-input, .library-rename .field-input { min-width: 0; }
+.library-filters .pill, .library-rename .btn { flex-shrink: 0; }
+
+.library-details {
+  grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .5rem;
+  padding: .5rem 1rem 1.25rem 1.25rem;
+  font-size: .9375rem;
+  color: var(--secondary);
+}
+
+.clip-entry .section-head-actions { gap: .125rem; }
+.clip-entry .btn { padding-inline: .75rem; }
+.library-star { font-size: 1.375rem; }
+.library-star[aria-pressed="true"] { color: var(--accent); }
+
+.clip-row {
+  display: flex;
+  min-width: 0;
   align-items: center;
   gap: 16px;
   padding: 1rem 1.25rem;
@@ -487,6 +510,13 @@ button.pill:hover:not(:disabled) {
 .clip-row.is-selected {
   background: var(--player);
   box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.clip-row img {
+  width: 6rem;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
 }
 
 .clip-row-main {
@@ -1944,7 +1974,10 @@ button.pill:hover:not(:disabled) {
   .topbar { grid-template-columns: auto 1fr; gap: .5rem; padding: .5rem var(--gutter); }
   .stage-rail { grid-row: 2; grid-column: 1 / -1; justify-self: center; }
   .stage1-detail, .import-window-grid { grid-template-columns: minmax(0, 1fr); }
-  .clip-row { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+  .clip-entry { grid-template-columns: minmax(0, 1fr); padding: 0; gap: 0; }
+  .clip-entry .section-head-actions { padding: 0 .75rem .75rem; }
+  .clip-row { gap: .75rem; padding: .875rem; }
+  .clip-row img { width: 4.5rem; }
   .clip-row-stats, .import-panel-head-left, .recite-toolbar { flex-wrap: wrap; }
   .waveform-inner { grid-template-columns: auto minmax(0, 1fr) auto; gap: .75rem; padding: .625rem .875rem; }
   .waveform-meta { grid-row: 2; grid-column: 1 / 3; text-align: left; }
