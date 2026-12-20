@@ -1,0 +1,614 @@
+//! A note owns its transcript snapshot and an independent sentence WAV.
+//! The hidden directory cannot be a ClipId, so it survives clip removal.
+
+use crate::audio::{encode_wav_16bit, slice_raw_ms, WavAudio};
+use crate::model::{ClipId, CoreError, Segment};
+use crate::store::ClipStore;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewStatus {
+    Pending,
+    Reviewing,
+    Mastered,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyNote {
+    pub id: String,
+    pub clip_id: ClipId,
+    pub segment_id: u32,
+    pub title: String,
+    pub source: String,
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub selected_text: String,
+    pub sentence: String,
+    pub translation: Option<String>,
+    pub comment: String,
+    pub status: ReviewStatus,
+}
+
+// Mirror ingest_worker.py's sentence boundaries. Long sentences can be split
+// across timed breath groups. Bound expansion on unpunctuated transcripts.
+fn continues(left: &Segment, right: &Segment) -> bool {
+    let last = left
+        .text
+        .split_whitespace()
+        .next_back()
+        .unwrap_or("")
+        .trim_end_matches(['"', '\'', '”', '’', ')', ']']);
+    let abbreviation = matches!(
+        last.to_ascii_lowercase().as_str(),
+        "u.s."
+            | "u.s.a."
+            | "d.c."
+            | "mr."
+            | "mrs."
+            | "ms."
+            | "dr."
+            | "st."
+            | "jr."
+            | "sr."
+            | "npr."
+            | "a.m."
+            | "p.m."
+            | "e.g."
+            | "i.e."
+            | "vs."
+    );
+    (abbreviation || !last.ends_with(['.', '?', '!']))
+        && right.original_start_ms.saturating_sub(left.original_end_ms) < 850
+}
+
+fn sentence_segments(segments: &[Segment], index: usize) -> &[Segment] {
+    const MAX_SPAN_MS: u32 = 30_000;
+    let mut first = index;
+    let mut last = index;
+    let within_limit = |a: usize, b: usize| {
+        segments[b]
+            .original_end_ms
+            .saturating_sub(segments[a].original_start_ms)
+            <= MAX_SPAN_MS
+    };
+    while first > 0
+        && within_limit(first - 1, last)
+        && continues(&segments[first - 1], &segments[first])
+    {
+        first -= 1;
+    }
+    while last + 1 < segments.len()
+        && within_limit(first, last + 1)
+        && continues(&segments[last], &segments[last + 1])
+    {
+        last += 1;
+    }
+    &segments[first..=last]
+}
+
+// Older clips omit translation. Read only this optional field without changing
+// the general Segment schema, and only when the caller has no translation.
+fn saved_translation(path: &Path, segment_id: u32) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Transcript {
+        segments: Vec<Translation>,
+    }
+    #[derive(Deserialize)]
+    struct Translation {
+        id: u32,
+        translation: Option<String>,
+    }
+    let transcript: Transcript = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    transcript
+        .segments
+        .into_iter()
+        .find(|s| s.id == segment_id)?
+        .translation
+}
+
+fn valid_id(id: &str) -> bool {
+    id.strip_prefix("note-")
+        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Reject links both at the directory boundary and for individual files.
+fn require_path(path: &Path, expected: fn(&fs::Metadata) -> bool) -> Result<(), CoreError> {
+    match path.symlink_metadata() {
+        Ok(meta) if expected(&meta) => Ok(()),
+        Ok(_) => Err(CoreError::InvalidParameter(
+            "unexpected storage entry".into(),
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(CoreError::NotFound("missing study data".into()))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let mut file = File::create_new(path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn timestamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn metadata_bytes(note: &StudyNote) -> Result<Vec<u8>, CoreError> {
+    serde_json::to_vec_pretty(note).map_err(|e| CoreError::Parse(e.to_string()))
+}
+
+fn read_note(root: &Path, id: &str) -> Result<StudyNote, CoreError> {
+    if !valid_id(id) {
+        return Err(CoreError::InvalidParameter("invalid study note id".into()));
+    }
+    require_path(root, fs::Metadata::is_dir)?;
+    let dir = root.join(id);
+    require_path(&dir, fs::Metadata::is_dir)?;
+    let json = dir.join("note.json");
+    require_path(&json, fs::Metadata::is_file)?;
+    let note: StudyNote =
+        serde_json::from_slice(&fs::read(json)?).map_err(|e| CoreError::Parse(e.to_string()))?;
+    if note.id != id || note.start_ms >= note.end_ms {
+        return Err(CoreError::Parse("inconsistent study note".into()));
+    }
+    Ok(note)
+}
+
+impl ClipStore {
+    fn notes_root(&self) -> PathBuf {
+        self.clips_root().join(".study-notes")
+    }
+
+    // Serialize only note commits. Audio extraction happens before locking.
+    fn lock_notes(&self) -> Result<(PathBuf, File), CoreError> {
+        let root = self.notes_root();
+        fs::create_dir_all(&root)?;
+        require_path(&root, fs::Metadata::is_dir)?;
+        let path = root.join(".lock");
+        match require_path(&path, fs::Metadata::is_file) {
+            Ok(()) | Err(CoreError::NotFound(_)) => (),
+            Err(e) => return Err(e),
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        lock.lock()?;
+        Ok((root, lock))
+    }
+
+    pub fn list_notes(&self) -> Result<Vec<StudyNote>, CoreError> {
+        let root = self.notes_root();
+        if !root.try_exists()? {
+            return Ok(Vec::new());
+        }
+        require_path(&root, fs::Metadata::is_dir)?;
+        let mut notes = Vec::new();
+        for entry in fs::read_dir(&root)? {
+            // Ignore incomplete writes or a damaged note without hiding its peers.
+            if let Ok(note) = read_note(&root, &entry?.file_name().to_string_lossy()) {
+                notes.push(note);
+            }
+        }
+        notes.sort_unstable_by(|a, b| b.id.cmp(&a.id));
+        Ok(notes)
+    }
+
+    fn sentence_wav(&self, id: &ClipId, start_ms: u32, end_ms: u32) -> Result<Vec<u8>, CoreError> {
+        require_path(&self.clip_dir(id).join("audio.wav"), fs::Metadata::is_file)?;
+        let audio = self.load_audio(id)?;
+        let samples = slice_raw_ms(&audio.samples, audio.sample_rate, start_ms, end_ms);
+        if samples.is_empty() || end_ms > audio.duration_ms() {
+            return Err(CoreError::Parse("audio does not cover the sentence".into()));
+        }
+        Ok(encode_wav_16bit(samples, audio.sample_rate))
+    }
+
+    pub fn create_note(
+        &self,
+        id: &ClipId,
+        segment_id: u32,
+        selected_text: &str,
+        translation: Option<&str>,
+    ) -> Result<StudyNote, CoreError> {
+        let clip_dir = self.clip_dir(id);
+        require_path(&clip_dir, fs::Metadata::is_dir)?;
+        let json = clip_dir.join("segments.json");
+        require_path(&json, fs::Metadata::is_file)?;
+        let clip = self.load_clip(id)?;
+        let index = clip.segment_index(segment_id)?;
+        let parts = sentence_segments(&clip.segments, index);
+        let sentence = parts
+            .iter()
+            .map(|s| s.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let selected_text = selected_text.trim();
+        if clip.id != *id || selected_text.is_empty() || !sentence.contains(selected_text) {
+            return Err(CoreError::InvalidParameter(
+                "selection must belong to the original sentence".into(),
+            ));
+        }
+        // The save-sentence action sends the entire visible segment.
+        let selected_text = if selected_text == clip.segments[index].text.trim() {
+            sentence.clone()
+        } else {
+            selected_text.to_owned()
+        };
+        let start_ms = parts[0].original_start_ms;
+        let end_ms = parts[parts.len() - 1].original_end_ms;
+        let translation = translation
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| saved_translation(&json, segment_id).filter(|t| !t.trim().is_empty()));
+        let wav = self.sentence_wav(id, start_ms, end_ms)?;
+
+        let (root, _lock) = self.lock_notes()?;
+        let mut stamp = timestamp();
+        let note_id = loop {
+            let candidate = format!("note-{stamp:020}");
+            if !root.join(&candidate).try_exists()? {
+                break candidate;
+            }
+            stamp += 1;
+        };
+        let note = StudyNote {
+            id: note_id,
+            clip_id: id.clone(),
+            segment_id,
+            title: clip.title,
+            source: clip.source,
+            start_ms,
+            end_ms,
+            selected_text,
+            sentence,
+            translation,
+            comment: String::new(),
+            status: ReviewStatus::Pending,
+        };
+
+        let stage = root.join(format!(".{}.tmp", note.id));
+        fs::create_dir(&stage)?;
+        let result = (|| -> Result<(), CoreError> {
+            write_new(&stage.join("audio.wav"), &wav)?;
+            write_new(&stage.join("note.json"), &metadata_bytes(&note)?)?;
+            fs::rename(&stage, root.join(&note.id))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(stage.join("note.json"));
+            let _ = fs::remove_file(stage.join("audio.wav"));
+            let _ = fs::remove_dir(stage);
+        }
+        result?;
+        Ok(note)
+    }
+
+    pub fn update_note(
+        &self,
+        note_id: &str,
+        comment: &str,
+        status: ReviewStatus,
+    ) -> Result<StudyNote, CoreError> {
+        let (root, _lock) = self.lock_notes()?;
+        let mut note = read_note(&root, note_id)?;
+        note.comment = comment.to_owned();
+        note.status = status;
+        // A previous interrupted edit must not block the next one.
+        let tmp = root.join(format!(".{note_id}.{}.tmp", timestamp()));
+        write_new(&tmp, &metadata_bytes(&note)?)?;
+        if let Err(error) = fs::rename(&tmp, root.join(note_id).join("note.json")) {
+            let _ = fs::remove_file(tmp);
+            return Err(error.into());
+        }
+        Ok(note)
+    }
+
+    pub fn delete_note(&self, note_id: &str) -> Result<(), CoreError> {
+        let (root, _lock) = self.lock_notes()?;
+        let note = read_note(&root, note_id)?;
+        let dir = root.join(note_id);
+        // Never recursively remove a directory supplied by a client.
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || !matches!(entry.file_name().to_str(), Some("note.json" | "audio.wav"))
+            {
+                return Err(CoreError::InvalidParameter(
+                    "unexpected study note contents".into(),
+                ));
+            }
+        }
+        let removed = root.join(format!(".{note_id}.{}.deleted", timestamp()));
+        fs::rename(&dir, &removed)?;
+        // Keep the WAV until the last fallible file deletion. A sharing
+        // violation (e.g. on Windows) can then be rolled back without audio loss.
+        let json = removed.join("note.json");
+        if let Err(error) = fs::remove_file(&json) {
+            fs::rename(removed, dir)?;
+            return Err(error.into());
+        }
+        if let Err(error) = fs::remove_file(removed.join("audio.wav")) {
+            if error.kind() != ErrorKind::NotFound {
+                write_new(&json, &metadata_bytes(&note)?)?;
+                fs::rename(removed, dir)?;
+                return Err(error.into());
+            }
+        }
+        // Both user files are gone. Failure to remove an empty staging
+        // directory must not report that the note still exists.
+        let _ = fs::remove_dir(removed);
+        Ok(())
+    }
+
+    pub fn note_audio(&self, note_id: &str) -> Result<Vec<u8>, CoreError> {
+        let root = self.notes_root();
+        let note = read_note(&root, note_id)?;
+        let wav = root.join(note_id).join("audio.wav");
+        require_path(&wav, fs::Metadata::is_file)?;
+        let bytes = fs::read(wav)?;
+        let decoded = WavAudio::from_bytes(&bytes)?;
+        let frame = |ms| u64::from(ms) * u64::from(decoded.sample_rate) / 1000;
+        if decoded.samples.is_empty()
+            || decoded.samples.len() as u64 != frame(note.end_ms) - frame(note.start_ms)
+        {
+            return Err(CoreError::Parse("incomplete sentence audio".into()));
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    const HISTORY: &str = "# Blind Spots — Test\n- [auto] **S02** · `WeakForm` · **to** — omitted\n- [manual] **S03** · `Vocabulary` · **late** — 我的注释\n";
+
+    struct Library {
+        store: ClipStore,
+        id: ClipId,
+        wav: Vec<u8>,
+    }
+
+    impl Library {
+        fn staged() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            let root = std::env::temp_dir().join(format!(
+                "mora-study-notes-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let store = ClipStore::new(root);
+            let id = ClipId::parse("only-clip").unwrap();
+            let dir = store.clip_dir(&id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("blindspots.md"), HISTORY).unwrap();
+            let detail = serde_json::json!({
+                "id": id, "source": "Test feed", "title": "Meeting", "kind": "mock",
+                "duration_ms": 4000,
+                "segments": [
+                    {"id": 1, "original_start_ms": 0, "original_end_ms": 800, "text": "Hello."},
+                    {"id": 2, "original_start_ms": 1000, "original_end_ms": 1900, "text": "I was running"},
+                    {"id": 3, "original_start_ms": 2000, "original_end_ms": 3000,
+                     "text": "late for another meeting.", "translation": "开会要迟到了。"},
+                    {"id": 4, "original_start_ms": 3200, "original_end_ms": 4000, "text": "Bye!"}
+                ]
+            });
+            fs::write(dir.join("segments.json"), detail.to_string()).unwrap();
+            let samples: Vec<_> = (0..64000).map(|i| (i - 32000) as f32 / 32768.0).collect();
+            let wav = encode_wav_16bit(&samples, 16000);
+            fs::write(dir.join("audio.wav"), &wav).unwrap();
+            Self { store, id, wav }
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            fs::remove_dir_all(self.store.clips_root()).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_sentence_survives_removing_the_last_clip_and_reopening() {
+        let lib = Library::staged();
+        let store = &lib.store;
+        let clip = store.clip_dir(&lib.id);
+        assert!(store.list_notes().unwrap().is_empty());
+        let a = store.create_note(&lib.id, 2, " running ", None).unwrap();
+        let b = store.create_note(&lib.id, 3, "late", None).unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.selected_text, "running");
+        assert_eq!(a.sentence, "I was running late for another meeting.");
+        assert_eq!(a.sentence, b.sentence);
+        assert_eq!((a.start_ms, a.end_ms), (1000, 3000));
+        assert_eq!((&*a.source, &*a.title), ("Test feed", "Meeting"));
+        assert_eq!(a.translation, None);
+        assert_eq!(b.translation.as_deref(), Some("开会要迟到了。"));
+        assert_eq!(a.status, ReviewStatus::Pending);
+        let edited = store
+            .update_note(&a.id, "表达\n例句", ReviewStatus::Reviewing)
+            .unwrap();
+        assert_eq!(
+            fs::read(clip.join("blindspots.md")).unwrap(),
+            HISTORY.as_bytes()
+        );
+        fs::remove_dir_all(clip).unwrap();
+
+        let reopened = ClipStore::new(store.clips_root());
+        assert!(reopened.list_clips().unwrap().is_empty());
+        assert_eq!(reopened.list_notes().unwrap(), [b.clone(), edited.clone()]);
+        let excerpt = reopened.note_audio(&a.id).unwrap();
+        assert_eq!(&excerpt[44..], &lib.wav[44 + 32000..44 + 96000]);
+        let mastered = reopened
+            .update_note(&a.id, "表达\n例句", ReviewStatus::Mastered)
+            .unwrap();
+        assert_eq!(mastered.comment, "表达\n例句");
+        assert_eq!(mastered.status, ReviewStatus::Mastered);
+        reopened.delete_note(&a.id).unwrap();
+        assert!(!reopened.notes_root().join(&a.id).exists());
+        assert_eq!(reopened.list_notes().unwrap(), [b.clone()]);
+        assert_eq!(reopened.note_audio(&b.id).unwrap(), excerpt);
+    }
+
+    #[test]
+    fn saving_an_entire_breath_group_selects_the_full_sentence() {
+        let lib = Library::staged();
+        let note = lib
+            .store
+            .create_note(&lib.id, 2, "I was running", None)
+            .unwrap();
+        assert_eq!(
+            note.selected_text,
+            "I was running late for another meeting."
+        );
+    }
+
+    #[test]
+    fn invalid_input_or_incomplete_audio_never_publishes_a_note() {
+        let lib = Library::staged();
+        let store = &lib.store;
+        assert!(store.create_note(&lib.id, 99, "running", None).is_err());
+        for wrong in ["", " ", "unrelated"] {
+            assert!(store.create_note(&lib.id, 2, wrong, None).is_err());
+        }
+        let wav = store.clip_dir(&lib.id).join("audio.wav");
+        fs::remove_file(&wav).unwrap();
+        assert!(store.create_note(&lib.id, 2, "running", None).is_err());
+        for bytes in [&b"bad"[..], &lib.wav[..44 + 95998]] {
+            fs::write(&wav, bytes).unwrap();
+            assert!(store.create_note(&lib.id, 2, "running", None).is_err());
+        }
+        assert!(store.list_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn damaged_or_unexpected_files_do_not_hide_or_delete_other_data() {
+        let lib = Library::staged();
+        let store = &lib.store;
+        let a = store.create_note(&lib.id, 1, "Hello", None).unwrap();
+        let b = store.create_note(&lib.id, 3, "late", Some("迟到")).unwrap();
+        assert_eq!(b.translation.as_deref(), Some("迟到"));
+        for bad in ["..", "../only-clip", "note-1", &format!("{}/..", a.id)] {
+            assert!(store.note_audio(bad).is_err());
+            assert!(store.update_note(bad, "", ReviewStatus::Pending).is_err());
+            assert!(store.delete_note(bad).is_err());
+        }
+        let dir = store.notes_root().join(&a.id);
+        fs::write(dir.join("other"), "keep").unwrap();
+        assert!(store.delete_note(&a.id).is_err());
+        assert!(dir.join("other").exists());
+        fs::write(dir.join("audio.wav"), &lib.wav[..50]).unwrap();
+        assert!(store.note_audio(&a.id).is_err());
+        fs::remove_file(dir.join("audio.wav")).unwrap();
+        assert!(store.note_audio(&a.id).is_err());
+        assert!(store.list_notes().unwrap().contains(&a));
+        fs::write(dir.join("note.json"), "{").unwrap();
+        assert_eq!(store.list_notes().unwrap(), [b]);
+    }
+
+    #[test]
+    fn stale_edits_do_not_block_the_next_update_or_change_the_list() {
+        let lib = Library::staged();
+        let store = &lib.store;
+        let note = store.create_note(&lib.id, 1, "Hello", None).unwrap();
+        let tmp = store.notes_root().join(format!(".{}.123.tmp", note.id));
+        fs::write(&tmp, "interrupted").unwrap();
+        let edited = store
+            .update_note(&note.id, "done", ReviewStatus::Reviewing)
+            .unwrap();
+        assert_eq!(store.list_notes().unwrap(), [edited]);
+        assert_eq!(fs::read(tmp).unwrap(), b"interrupted");
+    }
+
+    #[test]
+    fn unpunctuated_transcripts_have_bounded_excerpts_and_respect_silence() {
+        let mut segments: Vec<_> = (0..120)
+            .map(|id| Segment {
+                id,
+                text: "still talking".into(),
+                original_start_ms: id * 1000,
+                original_end_ms: (id + 1) * 1000,
+                padded_start_ms: 0,
+                padded_end_ms: 0,
+            })
+            .collect();
+        assert_eq!(sentence_segments(&segments, 0).len(), 30);
+        segments[1].original_end_ms = 1150;
+        assert_eq!(sentence_segments(&segments, 0).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_notes_and_source_audio() {
+        use std::os::unix::fs::symlink;
+        let lib = Library::staged();
+        let store = &lib.store;
+        let note = store.create_note(&lib.id, 1, "Hello", None).unwrap();
+        let dir = store.notes_root().join(&note.id);
+        let foreign = store.clips_root().join("foreign");
+        fs::rename(&dir, &foreign).unwrap();
+        symlink(&foreign, &dir).unwrap();
+        assert!(store.note_audio(&note.id).is_err());
+        assert!(store.delete_note(&note.id).is_err());
+        assert!(store
+            .update_note(&note.id, "", ReviewStatus::Mastered)
+            .is_err());
+        let audio = store.clip_dir(&lib.id).join("audio.wav");
+        fs::remove_file(&audio).unwrap();
+        symlink(foreign.join("audio.wav"), audio).unwrap();
+        assert!(store.create_note(&lib.id, 1, "Hello", None).is_err());
+        assert!(foreign.join("note.json").exists());
+    }
+
+    #[test]
+    fn concurrent_saves_and_edits_keep_whole_independent_records() {
+        let lib = Library::staged();
+        let store = &lib.store;
+        let a = store.create_note(&lib.id, 2, "running", None).unwrap();
+        thread::scope(|scope| {
+            for i in 0..8 {
+                let id = &lib.id;
+                let note_id = &a.id;
+                scope.spawn(move || {
+                    let other = ClipStore::new(store.clips_root());
+                    other.create_note(id, 2, "running", None).unwrap();
+                    let status = if i % 2 == 0 {
+                        ReviewStatus::Reviewing
+                    } else {
+                        ReviewStatus::Mastered
+                    };
+                    other.update_note(note_id, &i.to_string(), status).unwrap();
+                });
+            }
+        });
+        let notes = store.list_notes().unwrap();
+        assert_eq!(notes.len(), 9);
+        let updated = notes.iter().find(|note| note.id == a.id).unwrap();
+        let i: u32 = updated.comment.parse().unwrap();
+        assert_eq!(updated.status == ReviewStatus::Reviewing, i % 2 == 0);
+        for note in notes.iter().filter(|note| note.id != a.id) {
+            assert_eq!(note.status, ReviewStatus::Pending);
+            assert!(note.comment.is_empty());
+        }
+    }
+}

@@ -1,6 +1,7 @@
 // Mora — Minimalist Geek Single-Window UI
 // Vanilla ES2022, zero external dependencies, 100% offline local.
 
+import { showStudyNotes } from './notes.js';
 import {
   getLocale,
   setLocale,
@@ -151,6 +152,8 @@ const dom = {
   speedUpBtn: document.getElementById('speed-up-btn'),
   localeToggle: document.getElementById('locale-toggle'),
   cmdTrigger: document.getElementById('cmd-palette-trigger'),
+  openNotes: document.getElementById('open-notes'),
+  notesDialog: document.getElementById('notes-dialog'),
   waveformStrip: document.getElementById('waveform-strip'),
   playToggleBtn: document.getElementById('play-toggle-btn'),
   prevSegBtn: document.getElementById('prev-seg-btn'),
@@ -493,6 +496,16 @@ const api = {
     apiJson(`/api/clips/${enc(clipId)}/blindspots/${enc(bsId)}`, {
       method: 'DELETE',
     }),
+  listNotes: () => apiJson('/api/notes'),
+  saveNote: (clipId, segId, payload) =>
+    apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/notes`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateNote: (id, payload) =>
+    apiJson(`/api/notes/${enc(id)}`, { method: 'POST', body: JSON.stringify(payload) }),
+  deleteNote: (id) => apiJson(`/api/notes/${enc(id)}`, { method: 'DELETE' }),
+  noteAudio: (id) => apiBuffer(`/api/notes/${enc(id)}/audio.wav`),
   analyzeFluency: (clipId, segId, pcm16k) => {
     const clean =
       pcm16k.byteOffset === 0 && pcm16k.byteLength === pcm16k.buffer.byteLength
@@ -672,7 +685,7 @@ class AudioEngine {
       setStatus(t('status.audioError', { error: err.message }), 'error');
       return;
     }
-    if (!buffer) return;
+    if (!buffer || dom.notesDialog.open) return;
 
     const clamped = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.02), offsetSec));
     const src = ctx.createBufferSource();
@@ -1500,7 +1513,7 @@ async function loadStageResources() {
           if (state.coach.key === key) {
             state.coach = { key, data, loading: false, error: null };
             if (state.stage === 3) {
-              renderStage3Context();
+              refreshStage3Highlights();
               renderStage3Coach();
             }
           }
@@ -2081,6 +2094,9 @@ function applyStaticI18n() {
   }
 
   dom.cmdTrigger.title = t('topbar.cmdTriggerTitle');
+  dom.openNotes.title = t('notes.title');
+  dom.openNotes.setAttribute('aria-label', t('notes.title'));
+  dom.openNotes.querySelector('span').textContent = t('notes.title');
 
   if (dom.waveformStrip) {
     dom.waveformStrip.setAttribute('aria-label', t('waveform.stripAria'));
@@ -3675,6 +3691,82 @@ function buildHighlightedTextNodes(text, weakPhrases) {
   return nodes;
 }
 
+// A range may span several weak-form highlights. Keep the original whitespace
+// and reject partial overlaps with adjacent sentences instead of saving more text.
+function noteSelection() {
+  const sentence = document.querySelector('[data-testid="deep-segment-text"]');
+  const selection = window.getSelection();
+  if (!sentence || !selection?.rangeCount || selection.isCollapsed) return '';
+  const range = selection.getRangeAt(0);
+  if (!range.intersectsNode(sentence)) return '';
+  return sentence.contains(range.commonAncestorContainer) ? range.toString().trim() : null;
+}
+
+// Keep the sentence element stable as the coach loads. Defer replacing the
+// individual text nodes while a learner has part of this sentence selected.
+function refreshStage3Highlights() {
+  const sentence = document.querySelector('[data-testid="deep-segment-text"]');
+  if (!sentence) return;
+  if (noteSelection() !== '') {
+    sentence.dataset.pendingHighlights = 'true';
+    return;
+  }
+  delete sentence.dataset.pendingHighlights;
+  const data = state.coach.key === segKey() ? state.coach.data : null;
+  const phrases = [...(data?.weak_forms || []), ...(data?.contractions || [])];
+  sentence.replaceChildren(...buildHighlightedTextNodes(sentence.textContent, phrases));
+}
+
+function updateSaveNoteButton() {
+  const button = document.getElementById('save-note');
+  if (!button) return;
+  const selection = noteSelection();
+  if (selection === '' && document.querySelector('.deep-active-text[data-pending-highlights]')) {
+    refreshStage3Highlights();
+  }
+  button.textContent = t(selection ? 'notes.saveSelection' : 'notes.saveSentence');
+  button.title = t(selection === null ? 'notes.selectWithin' : 'notes.saveHelp');
+  button.disabled = selection === null || button.hasAttribute('aria-busy');
+}
+
+async function saveStudyNote() {
+  const button = document.getElementById('save-note');
+  const seg = currentSegment();
+  if (!button || !seg || button.hasAttribute('aria-busy')) return;
+  const selection = noteSelection();
+  if (selection === null) {
+    setStatus(t('notes.selectWithin'), 'error');
+    return;
+  }
+  const coach = state.coach.key === segKey() ? state.coach.data : null;
+  const translation = [coach?.translation, seg.translation].find((v) => typeof v === 'string' && v.trim());
+  button.setAttribute('aria-busy', 'true');
+  button.disabled = true;
+  try {
+    await api.saveNote(state.activeClipId, seg.id, {
+      selected_text: selection || seg.text,
+      translation: translation?.trim() || null,
+    });
+    setStatus(t('notes.saved'), 'ok');
+  } catch (err) {
+    setStatus(t('status.saveFailed', { error: err.message }), 'error');
+  } finally {
+    button.removeAttribute('aria-busy');
+    updateSaveNoteButton();
+  }
+}
+
+function openStudyNotes() {
+  if (['starting', 'recording'].includes(state.recording.status)) {
+    setStatus(t('notes.finishRecording'), 'info');
+    return;
+  }
+  releasePeek();
+  stopChorusing();
+  audio.stopAll();
+  showStudyNotes(dom.notesDialog, { api, el, formatMs });
+}
+
 function renderStage3Context() {
   const card = document.getElementById('deep-context-card');
   if (!card) return;
@@ -3689,11 +3781,6 @@ function renderStage3Context() {
 
   const prevSeg = state.segmentIdx > 0 ? segs[state.segmentIdx - 1] : null;
   const nextSeg = state.segmentIdx + 1 < segs.length ? segs[state.segmentIdx + 1] : null;
-  const coachData = state.coach.key === segKey() ? state.coach.data : null;
-  const weakForms = coachData
-    ? [...(coachData.weak_forms || []), ...(coachData.contractions || [])]
-    : [];
-
   card.append(
     el('div', { className: 'section-head' }, [
       el('h2', {
@@ -3704,12 +3791,23 @@ function renderStage3Context() {
           end: formatMs(seg.original_end_ms),
         }),
       }),
-      el('button', {
-        type: 'button',
-        className: 'btn',
-        onClick: () => audio.replay(),
-        text: t('stage3.replayBtn'),
-      }),
+      el('div', { className: 'section-head-actions' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn',
+          onClick: () => audio.replay(),
+          text: t('stage3.replayBtn'),
+        }),
+        el('button', {
+          type: 'button',
+          id: 'save-note',
+          className: 'btn btn-primary',
+          dataset: { testid: 'save-note-btn' },
+          'aria-keyshortcuts': 'Control+S Meta+S',
+          onMousedown: (event) => event.preventDefault(),
+          onClick: saveStudyNote,
+        }),
+      ]),
     ]),
     prevSeg
       ? el('div', {
@@ -3723,15 +3821,12 @@ function renderStage3Context() {
           dataset: { testid: 'deep-context-prev' },
           text: t('stage3.clipStart'),
         }),
-    el(
-      'div',
-      {
-        className: 'deep-active-text',
-        lang: 'en',
-        dataset: { testid: 'deep-segment-text' },
-      },
-      buildHighlightedTextNodes(seg.text || '', weakForms)
-    ),
+    el('div', {
+      className: 'deep-active-text',
+      lang: 'en',
+      dataset: { testid: 'deep-segment-text' },
+      text: seg.text,
+    }),
     nextSeg
       ? el('div', {
           className: 'context-neighbor',
@@ -3745,6 +3840,8 @@ function renderStage3Context() {
           text: t('stage3.clipEnd'),
         })
   );
+  if (state.coach.key === segKey() && state.coach.data) refreshStage3Highlights();
+  updateSaveNoteButton();
 }
 
 function renderStage3Coach() {
@@ -4584,6 +4681,13 @@ function buildPaletteCommands() {
       run: () => setStage(4),
     },
     {
+      id: 'study-notes',
+      group: t('palette.group.nav'),
+      label: t('notes.title'),
+      searchTerms: 'study notes review 学习笔记 复习',
+      run: openStudyNotes,
+    },
+    {
       id: 'import-youtube',
       group: t('palette.group.clip'),
       label: t('palette.cmd.importYoutube'),
@@ -4887,6 +4991,11 @@ function bindShellEvents() {
     dom.localeToggle.addEventListener('mousedown', (ev) => ev.preventDefault());
     dom.localeToggle.addEventListener('click', () => handleLocaleToggle());
   }
+  document.addEventListener('selectionchange', updateSaveNoteButton);
+  dom.openNotes.addEventListener('click', openStudyNotes);
+  dom.notesDialog.addEventListener('close', () => {
+    if (state.stage === 2) focusDictationInput();
+  });
   dom.cmdTrigger.addEventListener('click', () => (state.palette.open ? closePalette() : openPalette()));
 
   dom.playToggleBtn.addEventListener('click', () => audio.togglePlayPause());
@@ -4972,7 +5081,8 @@ function bindShellEvents() {
 function bindGlobalKeyboard() {
   window.addEventListener('keydown', (e) => {
     // Chinese/Japanese IME safety: never intercept while composing!
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.keyCode === 229 || dom.notesDialog.open) return;
+    if (e.target === dom.openNotes && ['Enter', 'Tab'].includes(e.key)) return;
 
     const ctrlOrMeta = e.ctrlKey || e.metaKey;
 
@@ -5016,6 +5126,14 @@ function bindGlobalKeyboard() {
       }
     }
 
+    if (state.stage === 3 && ctrlOrMeta && !e.altKey && !e.shiftKey && e.code === 'KeyS') {
+      if (e.target.closest('input, textarea, select, [contenteditable]')) return;
+      if (!window.getSelection().isCollapsed && noteSelection() === '') return;
+      e.preventDefault();
+      if (!e.repeat) saveStudyNote();
+      return;
+    }
+
     // Ctrl+1..4: Switch Study Stage
     if (ctrlOrMeta && !e.altKey && !e.shiftKey && ['1', '2', '3', '4'].includes(e.key)) {
       e.preventDefault();
@@ -5047,7 +5165,7 @@ function bindGlobalKeyboard() {
       const target = e.target;
       const inDictation = target && target.id === 'dictation-input';
       const inAuxiliaryForm =
-        target && !inDictation && Boolean(target.closest('.blindspot-form, .slice-form, .import-panel'));
+        target && !inDictation && Boolean(target.closest('.deep-context-card, .blindspot-form, .slice-form, .import-panel'));
       if (inDictation || (state.stage >= 2 && !inAuxiliaryForm)) {
         e.preventDefault();
         audio.replay();
@@ -5177,6 +5295,7 @@ function bindGlobalKeyboard() {
 
   // Immediate zero-leakage teardown when Alt is released!
   window.addEventListener('keyup', (e) => {
+    if (dom.notesDialog.open) return;
     if (e.key === 'Alt') {
       if (state.stage === 2) e.preventDefault();
       releasePeek();

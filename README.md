@@ -35,6 +35,12 @@ The browser version stores clips, transcripts and study notes under `data/clips/
 
 If the input meter stays flat while you speak, stop recording and select your microphone in Recite. Press `Alt+R` to try again. Mora remembers your choice and leaves the system default unchanged. If the microphone goes offline, reconnect it or choose another input. Mora skips fluency scoring for silent recordings.
 
+## Study Notes
+
+In Deep Understanding (`Ctrl+3`), select an expression in the active segment and press `Ctrl+S`. With no selection, the same shortcut saves the sentence. The note includes the source, playback position, sentence audio and any available translation.
+
+Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Each saved note has its own audio copy in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio. Existing `blindspots.md` entries stay with their clips.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
@@ -64,6 +70,7 @@ node --check ui/i18n.js
 node --check ui/app.js
 uv run --with playwright playwright install chromium
 uv run --with playwright python3 scripts/verify_e2e.py
+uv run --with playwright python3 scripts/verify_notes.py
 ```
 
 ## Project layout

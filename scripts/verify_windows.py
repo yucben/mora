@@ -115,6 +115,19 @@ def exercise(playwright, exe, profile, restart):
                 test("blindspot-submit-btn").click()
             expect(test("blindspot-list")).to_contain_text("重启测试")
             if not restart:
+                test("save-note-btn").click()
+                expect(test("status-message")).to_have_class(re.compile(r".*is-ok.*"))
+            test("open-notes-btn").click()
+            expect(test("note-sentence")).to_have_text(CLIP_FIXTURES[0]["segments"][0]["text"])
+            if restart:
+                test("note-play-btn").click()
+                page.wait_for_function("""() => {
+                    const audio = document.querySelector('[data-testid="note-audio"]');
+                    return audio && audio.currentTime > 0.1;
+                }""", timeout=8000)
+                print("Study note audio played after desktop restart")
+            test("close-notes-btn").click()
+            if not restart:
                 test("stage-tab-4").click()
                 test("record-btn").click()
                 page.wait_for_selector("#record-btn.btn-danger-active", timeout=8000)
