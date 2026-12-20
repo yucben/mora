@@ -48,7 +48,11 @@ cargo build --workspace --release --locked
 
 ### 3. 精解
 
-按 `Ctrl+3` 查看原句、前后文和中文讲解。在「弱读与缩读」里找找刚才漏听的词，再对照「语块搭配与语流节奏」按 `Tab` 重听。把想复习的词组和自己的理解写进「盲点记录」。
+按 `Ctrl+3` 查看原句、前后文和中文讲解。在「弱读与缩读」里找找刚才漏听的词，再对照「语块搭配与语流节奏」按 `Tab` 重听。
+
+选中当前句段里的英文，按 `Ctrl+S` 保存到学习笔记。直接按 `Ctrl+S` 可以保存整句。笔记会带上原句、已有译文、来源、播放位置和这句话的原声。
+
+从顶栏打开「学习笔记」，就能重听原声、写下自己的理解，或把复习状态改为「复习中」或「已掌握」。原片段移走后，仍可离线查看和播放。确认删除单条笔记时，对应的原声副本也会删除。
 
 ### 4. 背诵
 
@@ -81,7 +85,9 @@ Windows 桌面版把片段存放在 `%LOCALAPPDATA%\com.yucben.mora\clips`，源
 | --- | --- |
 | `audio.wav` | 片段音频 |
 | `segments.json` | 片段信息、每句的原文和起止时间 |
-| `blindspots.md` | 听写盲点和手动添加的笔记 |
+| `blindspots.md` | 该片段的历史盲点和手动记录 |
+
+学习笔记单独存放在 `clips/.study-notes/`。每条笔记都有一份原声音频，备份时请包含这个隐藏目录。原有的盲点记录保留在各自的片段里。
 
 如果本机已有 faster-whisper 模型，可以在启动服务前用环境变量 `WHISPER_MODEL_DIR` 指定模型目录。要指定 uv 可执行文件的路径，设置 `STUDY_UV_BIN`。
 
@@ -100,6 +106,7 @@ node --check ui/i18n.js
 node --check ui/app.js
 uv run --with playwright playwright install chromium
 uv run --with playwright python3 scripts/verify_e2e.py
+uv run --with playwright python3 scripts/verify_notes.py
 ```
 
 如果 Linux 缺少 Chromium 依赖，可将安装命令换成 `uv run --with playwright playwright install --with-deps chromium`。

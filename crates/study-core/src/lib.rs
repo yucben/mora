@@ -6,5 +6,6 @@ pub mod audio;
 pub mod cues;
 pub mod diff;
 pub mod model;
+pub mod notes;
 pub mod player;
 pub mod store;

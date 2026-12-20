@@ -22,6 +22,12 @@
           </svg>
           <span class="brand-wordmark">MORA</span>
         </span>
+        <button type="button" class="icon-mini" id="open-notes" data-testid="open-notes-btn" aria-haspopup="dialog">
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="3" width="15" height="18" rx="2"/><path d="M3 8h4M3 16h4M10 9h6M10 13h4"/>
+          </svg>
+          <span>学习笔记</span>
+        </button>
       </div>
 
       <nav class="stage-rail" id="stage-rail" data-testid="stage-rail" aria-label="学习阶段">
@@ -124,6 +130,8 @@
       <div class="telemetry-hints" id="telemetry-hints"></div>
     </footer>
   </div>
+
+  <dialog id="notes-dialog" data-testid="notes-dialog" aria-labelledby="notes-title"></dialog>
 
   <!-- Fuzzy Command Palette (Ctrl+K) -->
   <div class="palette-backdrop" id="palette-backdrop" hidden>
