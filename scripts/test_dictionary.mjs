@@ -65,3 +65,18 @@ test('Cambridge links use only the clicked word, including inflections and contr
   }
   assert.equal(await read('Cats?', '?'), null);
 });
+
+test('Cambridge spelling never replaces the clicked word in the offline dictionary', async () => {
+  const text = 'The U.S. team is well-known.';
+  assert.deepEqual((await read(text, 'S.')).senses, []);
+  assert.match((await read('Call us.', 'us')).senses[0], /我们/);
+  for (const part of ['well', 'known']) {
+    const result = await read(text, part);
+    const single = await read(part, part);
+    assert.equal(result.word, part);
+    assert.equal(result.start, text.indexOf(part));
+    assert.equal(result.ipa, single.ipa);
+    assert.deepEqual(result.senses, single.senses);
+    assert.equal(result.cambridgeUrl, 'https://dictionary.cambridge.org/dictionary/english-chinese-simplified/well-known');
+  }
+});

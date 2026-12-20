@@ -119,15 +119,21 @@ export async function lookupWord({ sentence, start, previous, next }, data) {
   const index = tokens.findIndex(m => m.index <= offset && offset < m.index + m[0].length);
   if (index < 0) return null;
   data ??= await dictionary();
-  const word = tokens[index][0];
-  const key = word.toLowerCase().replaceAll('’', "'").replaceAll('‑', '-').replaceAll('.', '');
+  const token = tokens[index];
+  const slug = token[0].toLowerCase().replaceAll('.', '').replace(/['’‑]/g, '-');
+  // Cambridge indexes the compound. Keep the clicked part for local lookup and questions.
+  const part = /[‑-]/.test(token[0]) && [...token[0].matchAll(/[^‑-]+/g)].find(
+    m => m.index <= offset - token.index && offset - token.index < m.index + m[0].length,
+  );
+  const word = part?.[0] || token[0];
+  const key = word.toLowerCase().replaceAll('’', "'");
   const [ipa, root, ...own] = entry(data, key);
   const lemma = root || key;
   const [lemmaIpa, , ...senses] = entry(data, lemma);
   return {
     word, lemma, ipa, lemmaIpa, senses, inflected: lemma !== key, surfaceSenses: root ? own : [],
-    cambridgeUrl: 'https://dictionary.cambridge.org/dictionary/english-chinese-simplified/' + key.replaceAll("'", '-'),
+    cambridgeUrl: 'https://dictionary.cambridge.org/dictionary/english-chinese-simplified/' + slug,
     phrase: phraseAt(data, text, tokens, index),
-    start: tokens[index].index - prefix.length,
+    start: token.index + (part?.index || 0) - prefix.length,
   };
 }
