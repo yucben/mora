@@ -509,6 +509,41 @@ def verify_model_download(page, tmp_dir: Path) -> None:
     expect(error).to_have_count(0)
 
 
+def clear_study_session(page) -> None:
+    page.evaluate("""() => {
+        for (const key of Object.keys(localStorage)) {
+            if (key.startsWith('mora.study.')) localStorage.removeItem(key);
+        }
+    }""")
+
+
+def verify_draft_after_list_failure(browser, base_url: str) -> None:
+    # Start with no cached library identity. Both the startup and post-import lists fail.
+    page = browser.new_page()
+    try:
+        imported = CLIP_FIXTURES[1]
+        metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
+        page.route("**/api/clips", lambda route: route.fulfill(status=503, json={"error": "unavailable"}), times=2)
+        page.route("**/api/import/probe", lambda route: route.fulfill(json=metadata), times=1)
+        page.route("**/api/import/clip", lambda route: route.fulfill(json={"status": "done", "clip": imported}), times=1)
+        page.goto(base_url, wait_until="networkidle")
+        page.get_by_test_id("toggle-import-btn").click()
+        page.get_by_test_id("yt-url-input").fill("https://www.youtube.com/watch?v=fictclip004")
+        page.get_by_test_id("yt-probe-btn").click()
+        with page.expect_response("**/api/clips") as refresh:
+            page.get_by_test_id("yt-import-submit-btn").click()
+        assert refresh.value.status == 503
+        expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        page.get_by_test_id("start-blind-btn").click()
+        draft = page.get_by_test_id("dictation-input")
+        draft.fill("check my draft")
+        page.reload(wait_until="networkidle")
+        expect(page.locator("#topbar-clip-title")).to_have_text(imported["title"])
+        expect(draft).to_have_value("check my draft")
+    finally:
+        page.close()
+
+
 def verify_slice_during_import(page, base_url: str) -> None:
     original, imported = CLIP_FIXTURES
     metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
@@ -882,7 +917,8 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
 
         sel.select_option("physical")
         page.reload(wait_until="networkidle")
-        page.keyboard.press("Control+4")
+        expect(page.get_by_test_id("cue-tab-3")).to_have_attribute("aria-pressed", "true")
+        expect(sel.locator('option[value="cable"]')).to_have_count(1)
         expect(sel).to_have_value("physical")
         assert page.evaluate("window.__mic.opens.length") == 0
 
@@ -1047,10 +1083,26 @@ def main() -> None:
             page.on("pageerror", lambda e: page_errors.append(str(e)))
             page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
+            # A broken neighbor must not prevent opening an intact lesson.
+            descriptor = tmp_clips / CLIP_FIXTURES[1]["id"] / "segments.json"
+            saved = descriptor.read_bytes()
+            descriptor.write_bytes(b'{"segments":[')
+            page.goto(base_url, wait_until="networkidle")
+            expect(page.get_by_test_id("unreadable-clips")).to_contain_text(CLIP_FIXTURES[1]["id"])
+            expect(page.get_by_test_id(f"clip-item-{interview_id}")).to_have_attribute("aria-current", "true")
+            page.screenshot(path=str(SHOT_DIR / "library-recovery.png"))
+            descriptor.write_bytes(saved)
+            page.reload(wait_until="networkidle")
+            expect(page.get_by_test_id("unreadable-clips")).to_have_count(0)
+            expect(page.get_by_test_id("clip-item-" + CLIP_FIXTURES[1]["id"])).to_be_visible()
+
+            verify_draft_after_list_failure(browser, base_url)
             verify_slice_during_import(page, base_url)
+            clear_study_session(page)
             verify_microphone(page, base_url)
             verify_microphone_input(browser, base_url, console_errors, page_errors)
 
+            clear_study_session(page)
             # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)
             page.goto(base_url, wait_until="networkidle")
             page.wait_for_selector('[data-testid="locale-toggle"]')
@@ -1161,6 +1213,8 @@ def main() -> None:
                 assert pw.lower() not in vp_en_html, f"SPOILER LEAK after ZH->EN switch: '{pw}'"
             layout_report["1280_en_s2"] = check_layout_metrics(page, "1280_en_s2")
 
+            page.keyboard.press("Alt+u")
+            expect(page.get_by_test_id("spoiler-unlocked-text")).not_to_be_empty()
             # Locale and reading size survive a reload. Return to default for screenshots.
             page.reload(wait_until="networkidle")
             page.wait_for_selector('[data-testid="locale-toggle"]')
@@ -1173,11 +1227,10 @@ def main() -> None:
             page.wait_for_timeout(120)
             assert "盲听" in page.locator('[data-testid="stage-tab-2"]').inner_text(), "Switch back to ZH failed"
 
-            # Return to Stage 2 seg 2 in ZH for blind dictation & diff checks
-            page.keyboard.press("Control+2")
-            page.wait_for_selector('[data-testid="dictation-input"]')
-            page.keyboard.press("Alt+ArrowRight")
-            page.wait_for_timeout(200)
+            # Resume the same sentence and draft without restoring the unlocked answer.
+            expect(page.get_by_test_id("stage-tab-2")).to_have_attribute("aria-pressed", "true")
+            expect(page.get_by_test_id("dictation-input")).to_have_value(draft)
+            expect(page.get_by_test_id("spoiler-unlocked-text")).to_be_empty()
             vp_zh_html = page.locator("#stage-viewport").inner_html().lower()
             for pw in probe_words:
                 assert pw.lower() not in vp_zh_html, f"SPOILER LEAK in ZH Stage 2: '{pw}'"
@@ -1327,6 +1380,7 @@ def main() -> None:
             # 7. Stage 1 YouTube Import flow (real study-host + mock isolated worker)
             page.set_viewport_size({"width": 1280, "height": 800})
             page.goto(base_url, wait_until="networkidle")
+            page.keyboard.press("Control+1")
             page.wait_for_selector('[data-testid="toggle-import-btn"]')
             # Open via Ctrl+K bilingual search
             page.keyboard.press("Control+k")

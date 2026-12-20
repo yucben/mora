@@ -99,7 +99,12 @@ def exercise(playwright, exe, profile, restart):
             errors = []
             page.on("pageerror", lambda e: errors.append(str(e)))
             test = page.get_by_test_id
-            test("clip-item-" + CLIP_FIXTURES[0]["id"]).click(timeout=20000)
+            if restart:
+                expect(test("stage-tab-4")).to_have_attribute("aria-pressed", "true", timeout=20000)
+                expect(test("cue-tab-3")).to_have_attribute("aria-pressed", "true")
+                expect(test("record-btn")).not_to_have_class(re.compile(r".*btn-danger-active.*"))
+            else:
+                test("clip-item-" + CLIP_FIXTURES[0]["id"]).click(timeout=20000)
             print(f"Library interactive in {time.monotonic() - start:.2f}s")
             assert page.evaluate("isSecureContext && !!navigator.mediaDevices")
             if not restart:

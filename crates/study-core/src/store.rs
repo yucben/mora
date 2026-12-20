@@ -19,6 +19,12 @@ pub struct ClipStore {
     clips_root: PathBuf,
 }
 
+#[derive(Default)]
+pub struct ClipListing {
+    pub clips: Vec<ClipMeta>,
+    pub unreadable: Vec<ClipId>,
+}
+
 impl ClipStore {
     pub fn new(clips_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -30,15 +36,23 @@ impl ClipStore {
         &self.clips_root
     }
 
+    /// Stable local namespace for browser drafts. Keep the directory path off the wire.
+    pub fn library_key(&self) -> String {
+        // The first import can create a previously missing directory.
+        let path = std::path::absolute(&self.clips_root).unwrap_or_else(|_| self.clips_root.clone());
+        let key = crate::model::fnv1a64(path.as_os_str().as_encoded_bytes());
+        format!("{key:016x}")
+    }
+
     pub fn clip_dir(&self, id: &ClipId) -> PathBuf {
         self.clips_root.join(id.as_str())
     }
 
-    pub fn list_clips(&self) -> Result<Vec<ClipMeta>, CoreError> {
-        if !self.clips_root.exists() {
-            return Ok(vec![]);
+    pub fn list_clips(&self) -> Result<ClipListing, CoreError> {
+        let mut listing = ClipListing::default();
+        if !self.clips_root.try_exists()? {
+            return Ok(listing);
         }
-        let mut metas = Vec::new();
         for entry in fs::read_dir(&self.clips_root)? {
             let entry = entry?;
             let path = entry.path();
@@ -54,12 +68,20 @@ impl ClipStore {
             if !path.join("segments.json").is_file() {
                 continue;
             }
-            let detail = self.load_clip(&id)?;
-            let (blindspots, _) = self.load_blindspots(&id)?;
-            metas.push(detail.to_meta(blindspots.len()));
+            // A partial write in one directory must not hide unrelated lessons.
+            match self.load_clip(&id).and_then(|detail| {
+                let (notes, _) = self.read_blindspots(&id, &detail.title)?;
+                Ok(detail.to_meta(notes.len()))
+            }) {
+                Ok(meta) if meta.id == id && path.join("audio.wav").is_file() => {
+                    listing.clips.push(meta);
+                }
+                _ => listing.unreadable.push(id),
+            }
         }
-        metas.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(metas)
+        listing.clips.sort_by(|a, b| a.id.cmp(&b.id));
+        listing.unreadable.sort();
+        Ok(listing)
     }
 
     pub fn load_clip(&self, id: &ClipId) -> Result<ClipDetail, CoreError> {
@@ -114,9 +136,17 @@ impl ClipStore {
 
     pub fn load_blindspots(&self, id: &ClipId) -> Result<(Vec<BlindSpot>, String), CoreError> {
         let clip = self.load_clip(id)?;
+        self.read_blindspots(id, &clip.title)
+    }
+
+    fn read_blindspots(
+        &self,
+        id: &ClipId,
+        title: &str,
+    ) -> Result<(Vec<BlindSpot>, String), CoreError> {
         let md_path = self.clip_dir(id).join("blindspots.md");
         if !md_path.is_file() {
-            let md = format_blindspots_markdown(&clip.title, &[]);
+            let md = format_blindspots_markdown(title, &[]);
             return Ok((vec![], md));
         }
         let markdown = fs::read_to_string(&md_path)?;
@@ -573,6 +603,18 @@ mod tests {
     }
 
     #[test]
+    fn draft_namespace_survives_first_import() {
+        let (base, _) = make_temp_store("first-import");
+        let dir = base.join("parent").join("..").join("clips");
+        let store = ClipStore::new(&dir);
+        let key = store.library_key();
+        fs::create_dir_all(base.join("parent")).unwrap();
+        fs::create_dir_all(base.join("clips")).unwrap();
+        assert_eq!(key, ClipStore::new(dir).library_key());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn blindspots_store_is_idempotent_human_readable_and_deletable() {
         let (dir, store) = make_temp_store("blindspots");
         seed_test_clip(&dir, "demo-clip");
@@ -784,7 +826,8 @@ mod tests {
 
         // Both parent and child appear in list_clips.
         let list = store.list_clips().unwrap();
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.clips.len(), 2);
+        assert!(list.unreadable.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

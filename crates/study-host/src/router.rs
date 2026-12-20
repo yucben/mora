@@ -567,11 +567,14 @@ struct HealthResponse {
 
 #[derive(Serialize)]
 struct ClipsListResponse {
+    library_key: String,
     clips: Vec<ClipMeta>,
+    unreadable: Vec<ClipId>,
 }
 
 #[derive(Serialize)]
 struct ClipDetailResponse {
+    library_key: String,
     clip: ClipDetail,
     waveform_peaks: Vec<f32>,
     blindspots: Vec<BlindSpot>,
@@ -704,7 +707,11 @@ pub fn dispatch(
             },
         ),
         Route::ListClips => match ctx.store.list_clips() {
-            Ok(clips) => HttpResponse::json(200, &ClipsListResponse { clips }),
+            Ok(listing) => HttpResponse::json(200, &ClipsListResponse {
+                library_key: ctx.store.library_key(),
+                clips: listing.clips,
+                unreadable: listing.unreadable,
+            }),
             Err(e) => HttpResponse::from_core_error(e),
         },
         Route::GetClip { id } => {
@@ -723,6 +730,7 @@ pub fn dispatch(
             HttpResponse::json(
                 200,
                 &ClipDetailResponse {
+                    library_key: ctx.store.library_key(),
                     clip,
                     waveform_peaks,
                     blindspots,
@@ -1214,6 +1222,34 @@ print(json.dumps({
     }
 
     #[test]
+    fn incomplete_clips_do_not_block_the_library() {
+        let (base, ctx) = setup_fixture("incomplete");
+        let root = ctx.store.clips_root();
+        let list = || {
+            let response = dispatch(&ctx, &HttpMethod::Get, "/api/clips", &[], None);
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+        };
+        let before = list();
+        let broken = root.join("partial/segments.json");
+        fs::create_dir(root.join("partial")).unwrap();
+        fs::write(&broken, r#"{"segments":["#).unwrap();
+        let during = list();
+        assert_eq!(during["clips"], before["clips"]);
+        assert_eq!(during["unreadable"], serde_json::json!(["partial"]));
+        assert_eq!(fs::read_to_string(&broken).unwrap(), r#"{"segments":["#);
+
+        let notes = root.join("sample-clip/blindspots.md");
+        let original = fs::read(&notes).unwrap();
+        fs::write(&notes, [0xff]).unwrap();
+        assert_eq!(list()["unreadable"], serde_json::json!(["partial", "sample-clip"]));
+        fs::write(notes, original).unwrap();
+        fs::remove_file(broken).unwrap();
+        assert_eq!(list(), before);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn full_http_dispatch_contract_works_end_to_end() {
         let (base, ctx) = setup_fixture("e2e");
 
@@ -1233,10 +1269,15 @@ print(json.dumps({
         assert_eq!(clips.status, 200);
         let cv: serde_json::Value = serde_json::from_slice(&clips.body).unwrap();
         assert_eq!(cv["clips"].as_array().unwrap().len(), 1);
+        let key = ctx.store.library_key();
+        assert_eq!(cv["library_key"], key);
+        assert_eq!(key, ClipStore::new(ctx.store.clips_root()).library_key());
+        assert_ne!(key, ClipStore::new(base.join("elsewhere")).library_key());
 
         let detail = dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None);
         assert_eq!(detail.status, 200);
         let dv: serde_json::Value = serde_json::from_slice(&detail.body).unwrap();
+        assert_eq!(dv["library_key"], key);
         assert_eq!(dv["waveform_peaks"].as_array().unwrap().len(), 240);
 
         // 3. Segment WAV at 1.0x and 0.8x WSOLA
