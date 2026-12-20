@@ -358,10 +358,6 @@ pub fn dictionary_asset_type(path: &str) -> Option<&'static str> {
     match path {
         "assets/dictionary.json" => Some("application/json; charset=utf-8"),
         "assets/dictionary.txt" => Some("text/plain; charset=utf-8"),
-        "assets/En-us-go.ogg" | "assets/En-us-late.ogg" | "assets/En-us-mean.ogg"
-        | "assets/En-us-run.ogg" | "assets/En-us-running.ogg" | "assets/En-us-you.ogg" => {
-            Some("audio/ogg")
-        }
         _ => None,
     }
 }
@@ -2551,7 +2547,7 @@ sys.exit("reached end of recording")
             Route::StaticAsset("fonts/geist-latin.woff2".into())
         );
 
-        for resource in ["dictionary.json", "dictionary.txt", "En-us-running.ogg"] {
+        for resource in ["dictionary.json", "dictionary.txt"] {
             let path = format!("assets/{resource}");
             assert_eq!(
                 parse_route(&HttpMethod::Get, &format!("/{path}")).unwrap(),
@@ -2567,7 +2563,7 @@ sys.exit("reached end of recording")
             "/assets/sub/deep.png",
             "/api/health.png",
             "/assets/shell.sh",
-            "/assets/missing.ogg",
+            "/assets/En-us-running.ogg",
             "/fonts/En-us-run.ogg",
             "/assets/private.txt",
             "/assets/",

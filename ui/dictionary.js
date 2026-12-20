@@ -1,5 +1,4 @@
 // Offline English-to-Chinese lookup. No lesson text enters an asset request.
-const recordings = new Set(['go', 'late', 'mean', 'run', 'running', 'you']);
 let loaded;
 
 function dictionary() {
@@ -115,58 +114,20 @@ function phraseAt(data, text, tokens, index) {
 export async function lookupWord({ sentence, start, previous, next }, data) {
   const prefix = previous ? previous + ' ' : '';
   const text = prefix + sentence + (next ? ' ' + next : '');
-  const tokens = [...text.matchAll(/[a-z]+(?:['’][a-z]+)*/gi)];
+  const tokens = [...text.matchAll(/\b(?:[a-z]\.)+[a-z]\b|[a-z]+(?:['’‑-][a-z]+)*/gi)];
   const offset = start + prefix.length;
   const index = tokens.findIndex(m => m.index <= offset && offset < m.index + m[0].length);
   if (index < 0) return null;
   data ??= await dictionary();
   const word = tokens[index][0];
-  const key = word.toLowerCase().replaceAll('’', "'");
+  const key = word.toLowerCase().replaceAll('’', "'").replaceAll('‑', '-').replaceAll('.', '');
   const [ipa, root, ...own] = entry(data, key);
   const lemma = root || key;
   const [lemmaIpa, , ...senses] = entry(data, lemma);
   return {
-    word, lemma, ipa, lemmaIpa, senses, surfaceSenses: root ? own : [],
+    word, lemma, ipa, lemmaIpa, senses, inflected: lemma !== key, surfaceSenses: root ? own : [],
+    cambridgeUrl: 'https://dictionary.cambridge.org/dictionary/english-chinese-simplified/' + key.replaceAll("'", '-'),
     phrase: phraseAt(data, text, tokens, index),
     start: tokens[index].index - prefix.length,
   };
-}
-
-let active;
-
-export function stopWord() {
-  const playing = active;
-  active = null;
-  if (playing?.recording) playing.recording.pause();
-  if (playing?.utterance) window.speechSynthesis.cancel();
-}
-
-export async function pronounce(word, status) {
-  stopWord();
-  const request = {};
-  active = request;
-  const key = word.toLowerCase();
-  if (recordings.has(key)) {
-    const recording = new Audio('/assets/En-us-' + key + '.ogg');
-    request.recording = recording;
-    try {
-      await recording.play();
-      if (active === request) status('recording');
-      return;
-    } catch {
-      if (active !== request) return;
-    }
-  }
-  const synth = window.speechSynthesis;
-  const voice = synth?.getVoices().find(v => v.localService && /^en[-_]us$/i.test(v.lang));
-  if (!voice) return status('unavailable');
-  const speech = new SpeechSynthesisUtterance(word);
-  request.utterance = speech;
-  speech.voice = voice;
-  speech.lang = 'en-US';
-  speech.onerror = () => {
-    if (active === request) status('unavailable');
-  };
-  status('system');
-  synth.speak(speech);
 }

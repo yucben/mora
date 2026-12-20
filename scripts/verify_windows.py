@@ -1,5 +1,6 @@
 """Install the NSIS build and exercise the actual WebView2 app on a clean CI user."""
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -15,6 +16,7 @@ import time
 
 import psutil
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
+from verify_dictionary import CAMBRIDGE, click_word
 from verify_e2e import CLIP_FIXTURES, ROOT, create_fictional_clip
 
 
@@ -77,6 +79,40 @@ def connect(playwright, app, profile):
     raise TimeoutError(f"WebView2 debugging endpoint unavailable: {last_error}")
 
 
+def verify_cambridge(page):
+    sentence = page.get_by_test_id("deep-segment-text")
+    sentence.scroll_into_view_if_needed()
+    click_word(page, sentence, "meeting")
+    link = page.get_by_test_id("word-cambridge")
+    target = CAMBRIDGE + "meeting"
+    expect(link).to_have_attribute("href", target)
+    original = page.url
+    previous = set(psutil.pids())
+
+    def wait_for_browser():
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            for pid in set(psutil.pids()) - previous:
+                try:
+                    process = psutil.Process(pid)
+                    name = process.name().lower()
+                    if name in {"msedge.exe", "chrome.exe", "firefox.exe"} and target in process.cmdline():
+                        return name
+                except psutil.Error:
+                    continue
+            time.sleep(0.01)
+        raise AssertionError("No external browser received the Cambridge entry URL")
+
+    # A browser may launch a short-lived process to forward the URL to an existing instance.
+    with ThreadPoolExecutor(max_workers=1) as monitor:
+        browser = monitor.submit(wait_for_browser)
+        link.click()
+        print("Cambridge entry received by", browser.result(), target)
+    expect(page).to_have_url(original)
+    assert page.context.pages == [page], "Cambridge opened inside WebView2"
+    page.keyboard.press("Escape")
+
+
 def exercise(playwright, exe, profile, restart):
     profile = profile.resolve()
     (profile / "EBWebView/DevToolsActivePort").unlink(missing_ok=True)
@@ -131,6 +167,7 @@ def exercise(playwright, exe, profile, restart):
                 test("save-note-btn").click()
                 expect(test("status-message")).to_have_text(re.compile("已保存到学习笔记|Saved to Study Notes"))
             else:
+                verify_cambridge(page)
                 # Exercise the DELETE body through WebView2's virtual origin.
                 test("stage-tab-1").click()
                 clip_id = CLIP_FIXTURES[0]["id"]

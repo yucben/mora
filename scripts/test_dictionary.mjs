@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { lookupWord, pronounce, stopWord } from '../ui/dictionary.js';
+import { lookupWord } from '../ui/dictionary.js';
 
 const data = JSON.parse(readFileSync(new URL('../ui/assets/dictionary.json', import.meta.url)));
 const read = (sentence, token, extra) => lookupWord({ sentence, start: sentence.indexOf(token), ...extra }, data);
@@ -46,25 +46,22 @@ test('phrases match the clicked occurrence across speech boundaries but stop at 
   assert.equal((await read('I ran out of time', 'of')).phrase.text, 'ran out of');
 });
 
-test('an unavailable recording falls back only to local American English', async () => {
-  let spoken, cancelled = false;
-  const voices = [{lang: 'en-US', localService: false}, {lang: 'en-GB', localService: true}];
-  globalThis.Audio = class { play() { return Promise.reject(); } pause() {} };
-  globalThis.window = { speechSynthesis: {
-    speak: speech => { spoken = speech; },
-    getVoices: () => voices,
-    cancel: () => { cancelled = true; },
-  }};
-  globalThis.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
-  const messages = [];
-  await pronounce('run', status => messages.push(status));
-  assert.deepEqual(messages, ['unavailable']);
-  assert.equal(spoken, undefined);
-  voices.push({ lang: 'en-US', localService: true });
-  await pronounce('run', status => messages.push(status));
-  assert.equal(spoken.text, 'run');
-  assert.equal(spoken.voice, voices.at(-1));
-  assert.equal(messages.at(-1), 'system');
-  stopWord();
-  assert.ok(cancelled);
+test('Cambridge links use only the clicked word, including inflections and contractions', async () => {
+  for (const [sentence, token, slug] of [
+    ['An hour', 'An', 'an'],
+    ['We were running late.', 'running', 'running'],
+    ['They went home.', 'went', 'went'],
+    ["Don't go!", "'t", 'don-t'],
+    ['The U.S. team', 'S.', 'us'],
+    ['Dr. Green', 'Dr', 'dr'],
+    ['“Well‑known”', 'known', 'well-known'],
+    ['A well-known story', 'well', 'well-known'],
+    ['I’m here.', '’m', 'i-m'],
+    ['“Cats?”#note/next', 'Cats', 'cats'],
+    ['A glorpazoid appeared.', 'glorpazoid', 'glorpazoid'],
+  ]) {
+    const result = await read(sentence, token);
+    assert.equal(result.cambridgeUrl, 'https://dictionary.cambridge.org/dictionary/english-chinese-simplified/' + slug);
+  }
+  assert.equal(await read('Cats?', '?'), null);
 });

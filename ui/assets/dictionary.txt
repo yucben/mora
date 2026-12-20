@@ -1,16 +1,5 @@
 Mora offline dictionary
 
-US English recordings by Dvortygirl, via Wikimedia Commons.
-Each original recording is unmodified and licensed separately under
-CC BY-SA 3.0, https://creativecommons.org/licenses/by-sa/3.0/
-
-https://commons.wikimedia.org/wiki/File:En-us-go.ogg
-https://commons.wikimedia.org/wiki/File:En-us-late.ogg
-https://commons.wikimedia.org/wiki/File:En-us-mean.ogg
-https://commons.wikimedia.org/wiki/File:En-us-run.ogg
-https://commons.wikimedia.org/wiki/File:En-us-running.ogg
-https://commons.wikimedia.org/wiki/File:En-us-you.ogg
-
 Chinese glosses and inflections selected and edited from ECDICT
 https://github.com/skywind3000/ECDICT/tree/39cfb9672c0906b63569e0453c2e6abfb9ab182a
 

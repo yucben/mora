@@ -9,6 +9,34 @@ use tauri::{
     AppHandle, Manager, WebviewUrl, WebviewWindowBuilder,
 };
 
+#[cfg(any(windows, test))]
+mod cambridge;
+
+#[cfg(windows)]
+fn open_cambridge(url: &str) {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    if !cambridge::is_entry(url) {
+        return;
+    }
+    let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    // Pass the validated HTTPS URL directly to the registered handler, without arguments.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            windows_sys::w!("open"),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        eprintln!("Windows failed to open Cambridge Dictionary (code {result})");
+    }
+}
+
 // WebView2 routes this secure virtual origin to the in-process handler.
 // No TCP port, shell commands, or filesystem permissions are exposed to JS.
 const ORIGIN: &str = "https://mora.localhost";
@@ -54,7 +82,7 @@ fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> HttpResponse {
             let mime = match path.rsplit('.').next() {
                 Some("js") => "text/javascript; charset=utf-8",
                 Some("css") => "text/css; charset=utf-8",
-                Some("json" | "txt" | "ogg") => {
+                Some("json" | "txt") => {
                     let Some(mime) = study_host::router::dictionary_asset_type(&path[1..]) else {
                         return HttpResponse::error(404, "Asset not found");
                     };
@@ -141,7 +169,11 @@ fn main() {
                 })
                 .use_https_scheme(true)
                 .on_navigation(|url| url.origin().ascii_serialization() == ORIGIN)
-                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .on_new_window(|_url, _| {
+                    #[cfg(windows)]
+                    open_cambridge(_url.as_str());
+                    NewWindowResponse::Deny
+                })
                 .build()?;
             Ok(())
         })
