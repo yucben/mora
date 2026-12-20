@@ -3,7 +3,14 @@
 use crate::{importer::run_helper, scratch::ordinary};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io::{self, Read}, path::{Path, PathBuf}, process::Command, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+};
 
 static PREPARING: Mutex<()> = Mutex::new(());
 const ARCHIVE: &str = "mora-worker.tar.xz";
@@ -31,7 +38,9 @@ fn checksum(path: &Path) -> io::Result<String> {
     let mut buf = [0; 65536];
     loop {
         let n = file.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         hash.update(&buf[..n]);
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -39,7 +48,9 @@ fn checksum(path: &Path) -> io::Result<String> {
 
 fn check_dir(path: &Path) -> io::Result<()> {
     let m = path.symlink_metadata()?;
-    if !m.is_dir() || !ordinary(&m) { return Err(invalid()); }
+    if !m.is_dir() || !ordinary(&m) {
+        return Err(invalid());
+    }
     Ok(())
 }
 
@@ -54,12 +65,19 @@ impl Manifest {
             for entry in fs::read_dir(dir)? {
                 let path = entry?.path();
                 let m = path.symlink_metadata()?;
-                if !ordinary(&m) { return Err(invalid()); }
+                if !ordinary(&m) {
+                    return Err(invalid());
+                }
                 if m.is_dir() {
                     pending.push(path);
                     continue;
                 }
-                let name = path.strip_prefix(root).unwrap().to_str().ok_or_else(invalid)?.replace('\\', "/");
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .ok_or_else(invalid)?
+                    .replace('\\', "/");
                 if !m.is_file() || self.files.get(&name).ok_or_else(invalid)? != &checksum(&path)? {
                     return Err(invalid());
                 }
@@ -67,7 +85,9 @@ impl Manifest {
                 count += 1;
             }
         }
-        if count != self.files.len() { return Err(invalid()); }
+        if count != self.files.len() {
+            return Err(invalid());
+        }
         Ok(total)
     }
 }
@@ -77,7 +97,11 @@ fn system_tool(name: &str) -> Command {
     {
         use std::os::windows::process::CommandExt;
         let root = std::env::var_os("SystemRoot").unwrap_or_default();
-        let mut cmd = Command::new(PathBuf::from(root).join("System32").join(format!("{name}.exe")));
+        let mut cmd = Command::new(
+            PathBuf::from(root)
+                .join("System32")
+                .join(format!("{name}.exe")),
+        );
         cmd.creation_flags(0x08000000);
         cmd
     }
@@ -88,8 +112,10 @@ fn system_tool(name: &str) -> Command {
 impl Tools {
     fn paths(&self, data: &Path) -> io::Result<(Manifest, PathBuf)> {
         let manifest: Manifest = serde_json::from_str(self.manifest)?;
-        if manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|c| c.is_ascii_hexdigit())
-            || !manifest.files.contains_key("mora-worker.exe") {
+        if manifest.sha256.len() != 64
+            || !manifest.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+            || !manifest.files.contains_key("mora-worker.exe")
+        {
             return Err(invalid());
         }
         let dir = data.join(format!(".mora-tools-{}", manifest.sha256));
@@ -99,16 +125,38 @@ impl Tools {
     fn fetch(&self, target: &Path, bytes: u64) -> io::Result<()> {
         let source = self.source.as_deref().unwrap_or_default();
         if source.starts_with("https://") || source.starts_with("http://127.0.0.1:") {
-            let ok = run_helper(system_tool("curl").args(["-q", "--globoff", "--silent", "--fail", "--location",
-                "--proto-redir", "=https", "--max-time", "1800", "--connect-timeout", "30",
-                "--max-filesize", &bytes.to_string(), "--output"]).arg(target).arg("--").arg(source))?;
-            if !ok { return Err(invalid()); }
+            let ok = run_helper(
+                system_tool("curl")
+                    .args([
+                        "-q",
+                        "--globoff",
+                        "--silent",
+                        "--fail",
+                        "--location",
+                        "--proto-redir",
+                        "=https",
+                        "--max-time",
+                        "1800",
+                        "--connect-timeout",
+                        "30",
+                        "--max-filesize",
+                        &bytes.to_string(),
+                        "--output",
+                    ])
+                    .arg(target)
+                    .arg("--")
+                    .arg(source),
+            )?;
+            if !ok {
+                return Err(invalid());
+            }
         } else {
             // The preview has no public release server. Accept its companion
             // artifact from Downloads or an explicitly supplied local path.
             let source = if source.is_empty() {
                 PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(invalid)?)
-                    .join("Downloads").join(ARCHIVE)
+                    .join("Downloads")
+                    .join(ARCHIVE)
             } else {
                 PathBuf::from(source)
             };
@@ -137,18 +185,23 @@ impl Tools {
         let result = (|| {
             let archive = temp.join(ARCHIVE);
             self.fetch(&archive, manifest.bytes)?;
-            if archive.metadata()?.len() != manifest.bytes || checksum(&archive)? != manifest.sha256 {
+            if archive.metadata()?.len() != manifest.bytes || checksum(&archive)? != manifest.sha256
+            {
                 return Err(invalid());
             }
             let unpacked = temp.join("tools");
             fs::create_dir(&unpacked)?;
-            let ok = run_helper(system_tool("tar").arg("-xf").arg(&archive).arg("-C").arg(&unpacked))?;
-            if !ok { return Err(invalid()); }
+            // Windows' inbox tar has no XZ support. Stream the pinned archive
+            // into the private staging directory without an intermediate tar.
+            let file = io::BufReader::new(fs::File::open(&archive)?);
+            tar::Archive::new(lzma_rust2::XzReader::new(file, false)).unpack(&unpacked)?;
             manifest.verify(&unpacked)?;
             if replacing {
                 // Keep unknown files available for recovery. Never run them.
-                let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| invalid())?.as_nanos();
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| invalid())?
+                    .as_nanos();
                 fs::rename(&dir, data.join(format!(".mora-unverified-{nonce}")))?;
             }
             fs::rename(unpacked, dir)?;
@@ -160,7 +213,9 @@ impl Tools {
 
     pub(crate) fn installed(&self, data: &Path, remove: bool) -> io::Result<u64> {
         let (manifest, dir) = self.paths(data)?;
-        if !dir.try_exists()? { return Ok(0); }
+        if !dir.try_exists()? {
+            return Ok(0);
+        }
         let size = manifest.verify(&dir)?;
         if remove {
             fs::remove_dir_all(dir)?;
@@ -175,9 +230,14 @@ mod tests {
 
     #[test]
     fn only_publish_verified_tools_and_reuse_them_offline() {
-        let root = std::env::temp_dir().join(format!("mora-tools-{}-{}",
-            std::process::id(), std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "mora-tools-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let pack = root.join("input");
         fs::create_dir_all(&pack).unwrap();
         let scratch = crate::scratch::prepare(&root).unwrap();
@@ -185,8 +245,14 @@ mod tests {
         let worker = pack.join("mora-worker.exe");
         fs::write(&worker, b"test worker").unwrap();
         // Test extraction with the same xz format as the generated artifact.
-        assert!(system_tool("tar").arg("-cJf").arg(&source)
-            .arg("-C").arg(&pack).arg("mora-worker.exe").status().unwrap().success());
+        let encoder =
+            lzma_rust2::XzWriter::new(fs::File::create(&source).unwrap(), Default::default())
+                .unwrap();
+        let mut archive = tar::Builder::new(encoder);
+        archive
+            .append_path_with_name(&worker, "mora-worker.exe")
+            .unwrap();
+        archive.into_inner().unwrap().finish().unwrap();
         let original = fs::read(&source).unwrap();
         let manifest = serde_json::json!({
             "sha256": checksum(&source).unwrap(), "bytes": original.len(),
