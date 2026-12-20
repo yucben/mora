@@ -1138,6 +1138,11 @@ print(json.dumps({
         assert_eq!(get("/api/trash").status, 200);
         assert!(clip.join(".mora-trashed-v1").is_dir());
         fs::write(descriptor, &before[1]).unwrap();
+        let audio = clip.join("audio.wav");
+        fs::write(&audio, &before[0][..100]).unwrap();
+        assert_ne!(request(&restarted, HttpMethod::Delete, url).status, 200);
+        assert!(clip.join(".mora-trashed-v1").is_dir());
+        fs::write(audio, &before[0]).unwrap();
         for _ in 0..2 {
             assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
         }

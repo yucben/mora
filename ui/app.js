@@ -1329,6 +1329,7 @@ async function init() {
 }
 
 async function selectClip(clipId, opts = {}) {
+  if (opts.fromImport && !state.ytImport.autoSelect) return;
   const selection = { clipId };
   state.selection = selection;
   if (!opts.fromImport) state.ytImport.autoSelect = false;
@@ -2339,7 +2340,11 @@ async function changeTrash(id, trashed) {
       if (!list.clips?.some(c => c.id === id)) throw new Error('Clip unavailable');
       state.clips = list.clips;
       state.clipLoadState = 'ready';
-      if (state.stage === 1) await selectClip(id);
+      if (state.stage === 1) {
+        await selectClip(id);
+        // Preserve the open error or the user's newer selection.
+        if (state.activeClipId !== id) return;
+      }
     }
     if (trashed && state.trash) state.trash = await api.listTrash();
     setStatus(t(trashed ? 'stage1.moved' : 'stage1.restored'), 'ok');

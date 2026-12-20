@@ -96,8 +96,20 @@ impl ClipStore {
             fs::create_dir(marker)?;
         } else {
             // Keep the marker if the clip would break the active library.
-            if !dir.join("audio.wav").is_file() {
+            let audio = dir.join("audio.wav");
+            if !audio.is_file() {
                 return Err(CoreError::NotFound(format!("audio.wav for clip '{id}'")));
+            }
+            // Check the RIFF envelope without loading a long recording into memory.
+            let mut file = File::open(audio)?;
+            let mut header = [0; 12];
+            std::io::Read::read_exact(&mut file, &mut header)?;
+            let size = file.metadata()?.len();
+            let declared = u32::from_le_bytes(header[4..8].try_into().unwrap());
+            if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || size < 44
+                || (declared != u32::MAX && u64::from(declared) + 8 > size)
+            {
+                return Err(CoreError::Parse("invalid or incomplete WAV".into()));
             }
             let notes = dir.join("blindspots.md");
             if notes.try_exists()? {
