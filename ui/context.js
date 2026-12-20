@@ -4,7 +4,7 @@ export function lessonSelection() {
   const selection = window.getSelection();
   if (!selection?.rangeCount || selection.isCollapsed) return '';
   const range = selection.getRangeAt(0);
-  for (const node of document.querySelectorAll('[data-testid="deep-segment-text"], [data-study-example]')) {
+  for (const node of document.querySelectorAll('[data-testid="deep-segment-text"], [data-study-example], [data-study-text]')) {
     if (!range.intersectsNode(node)) continue;
     if (!node.contains(range.commonAncestorContainer)) return null;
     const prefix = range.cloneRange();
@@ -16,7 +16,7 @@ export function lessonSelection() {
     const start = prefix.toString().length + raw.indexOf(text);
     return {
       text, sentence: node.textContent, start, end: start + text.length,
-      example: node.hasAttribute('data-study-example'),
+      example: !node.matches('[data-testid="deep-segment-text"]'),
     };
   }
   return '';
