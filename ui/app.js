@@ -63,6 +63,7 @@ const state = {
   speed: 1.0,
 
   // Stage 1: Clip slicing & preview
+  previewSlice: false,
   sliceStartId: null,
   sliceEndId: null,
   sliceTitle: '',
@@ -1176,7 +1177,7 @@ function getMainWaveformPeaks() {
 
 function computeStage1SliceBand() {
   if (state.stage !== 1 || !state.clip || !state.clip.duration_ms) return null;
-  if (state.practiceRange) {
+  if (state.practiceRange && !state.previewSlice) {
     const { startMs, endMs } = state.practiceRange;
     return { start: startMs / state.clip.duration_ms, end: endMs / state.clip.duration_ms };
   }
@@ -1363,6 +1364,7 @@ function practiceRange(range, jumpMs = null) {
   if (index < 0) return setStatus(t('range.empty'), 'info');
 
   state.practiceRange = range;
+  state.previewSlice = false;
   state.rangeEdit = null;
   state.stage = saved?.stage ?? 2;
   if (state.stage === 4) {
@@ -1382,6 +1384,7 @@ function seekPreview(targetMs) {
   if (index < 0) return setStatus(t('range.empty'), 'info');
   const { first, last } = rangeBounds(clip.segments, state.practiceRange);
   if (index < first || index > last) state.practiceRange = null;
+  state.previewSlice = false;
   state.rangeEdit = null;
   goToSegment(index, { force: true, autoPlay: true });
 }
@@ -1504,6 +1507,7 @@ async function selectClip(clipId, opts = {}) {
     }
     pendingJump = null;
     state.practiceRange = saved?.range ?? null;
+    state.previewSlice = false;
     state.rangeEdit = null;
     state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
@@ -2994,7 +2998,7 @@ function renderStage1() {
     const sliceEnd = segs.findIndex(s => s.id === state.sliceEndId);
     const { first, last } = rangeBounds(segs, state.practiceRange);
     segs.forEach((s, idx) => {
-      const inSlice = state.practiceRange ? idx >= first && idx <= last : idx >= sliceStart && idx <= sliceEnd;
+      const inSlice = state.practiceRange && !state.previewSlice ? idx >= first && idx <= last : idx >= sliceStart && idx <= sliceEnd;
       const durSec = Math.max(0, (s.original_end_ms - s.original_start_ms) / 1000).toFixed(1);
       segList.appendChild(
         el(
@@ -3005,6 +3009,7 @@ function renderStage1() {
             'aria-current': String(idx === state.segmentIdx),
             onClick: () => {
               if (idx < first || idx > last) state.practiceRange = null;
+              state.previewSlice = false;
               state.rangeEdit = null;
               goToSegment(idx, { force: true });
             },
@@ -3036,6 +3041,7 @@ function renderStage1() {
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceStartId = Number(e.target.value);
           if (sliceEnd < e.target.selectedIndex) state.sliceEndId = state.sliceStartId;
           renderStageContent();
@@ -3057,6 +3063,7 @@ function renderStage1() {
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
           state.ytImport.autoSelect = false;
+          state.previewSlice = true;
           state.sliceEndId = Number(e.target.value);
           if (sliceStart > e.target.selectedIndex) state.sliceStartId = state.sliceEndId;
           renderStageContent();
