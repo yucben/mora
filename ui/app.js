@@ -1436,7 +1436,10 @@ async function selectClip(clipId, opts = {}) {
     audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
-    state.progress = data.progress;
+    // A later list refresh can point to a different library at the same address.
+    state.progress = data.progress && data.library_key
+      ? { ...data.progress, library_key: data.library_key }
+      : null;
     selection.loading = false;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
     state.blindspots = Array.isArray(data.blindspots) ? data.blindspots : [];
@@ -2315,12 +2318,17 @@ function renderProgress() {
 async function changeProgress() {
   const { clip, progress, segmentIdx, stage } = state;
   if (state.progressWrite || state.selection?.loading || !clip || !progress) return renderProgress();
-  const change = { key: progress.keys[segmentIdx], stage: stageNames[stage], complete: dom.completion.checked };
+  const change = {
+    library_key: progress.library_key,
+    key: progress.keys[segmentIdx],
+    stage: stageNames[stage],
+    complete: dom.completion.checked,
+  };
   dom.completion.disabled = true;
   state.progressWrite = api.setProgress(clip.id, change).then(saved => {
     if (state.clip !== clip) return;
     // A preceding segment may have arrived while this transcript was open.
-    state.progress = { ...saved, keys: progress.keys };
+    state.progress = { ...saved, keys: progress.keys, library_key: progress.library_key };
     const meta = state.clips.find(c => c.id === clip.id);
     if (meta) meta.progress = saved;
     state.progressDirty = saved;

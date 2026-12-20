@@ -849,6 +849,7 @@ pub fn dispatch(
         Route::SetProgress { id } => {
             #[derive(Deserialize)]
             struct Change {
+                library_key: String,
                 key: String,
                 stage: study_core::model::StudyStage,
                 complete: bool,
@@ -857,6 +858,9 @@ pub fn dispatch(
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
             };
+            if req.library_key != ctx.store.library_key() {
+                return HttpResponse::error(409, "study library changed");
+            }
             match ctx.store.set_complete(&id, &req.key, req.stage, req.complete) {
                 Ok(progress) => HttpResponse::json(200, &progress),
                 Err(e) => HttpResponse::from_core_error(e),
@@ -1244,6 +1248,48 @@ print(json.dumps({
         assert_eq!(dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None).status, 200);
         assert_eq!(fs::read(marker.join("extra")).unwrap(), b"keep");
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn progress_rejects_marks_and_undo_from_another_library_with_the_same_clip() {
+        let (base_a, a) = setup_fixture("progress-a");
+        let (base_b, b) = setup_fixture("progress-b");
+        let detail = |ctx: &AppContext| {
+            let response = dispatch(ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None);
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+        };
+        let old = detail(&a);
+        let current = detail(&b);
+        assert_eq!(old["progress"]["keys"], current["progress"]["keys"]);
+        assert_ne!(old["library_key"], current["library_key"]);
+
+        let put = |request: &serde_json::Value| {
+            let body = serde_json::to_vec(request).unwrap();
+            dispatch(&b, &HttpMethod::Put, "/api/clips/sample-clip/progress", &body, None).status
+        };
+        let path = b.store.clips_root().join(".mora-progress-v1.json");
+        let mut request = serde_json::json!({
+            "key": old["progress"]["keys"][0], "stage": "BlindDictation", "complete": true
+        });
+        request["library_key"] = old["library_key"].clone();
+        assert_eq!(put(&request), 409);
+        request.as_object_mut().unwrap().remove("library_key");
+        assert_eq!(put(&request), 400);
+        assert!(!path.exists());
+
+        request["library_key"] = current["library_key"].clone();
+        assert_eq!(put(&request), 200);
+        let before = fs::read(&path).unwrap();
+        request["library_key"] = old["library_key"].clone();
+        request["complete"] = false.into();
+        assert_eq!(put(&request), 409);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        request["complete"] = true.into();
+        request["key"] = old["progress"]["keys"][1].clone();
+        assert_eq!(put(&request), 409);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(base_a).unwrap();
+        fs::remove_dir_all(base_b).unwrap();
     }
 
     #[test]
