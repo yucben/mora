@@ -157,6 +157,7 @@ const state = {
 // ============================================================================
 const dom = {
   clipBadge: document.querySelector('[data-testid="active-clip-badge"]'),
+  theme: document.getElementById('theme'),
   readingSize: document.getElementById('reading-size'),
   progress: document.getElementById('study-progress'),
   completion: document.getElementById('segment-complete'),
@@ -1073,6 +1074,17 @@ function computeRmsPeaks(samples, bars = 120) {
 // ============================================================================
 // High-DPI Canvas Waveform Renderer
 // ============================================================================
+// The frame loop also paints paused tracks. Only read CSS when the palette changes.
+let waveColors;
+function refreshWaveColors() {
+  const style = getComputedStyle(document.documentElement);
+  const names = [
+    'baseline', 'slice', 'edge', 'played', 'unplayed', 'hover', 'halo', 'cursor',
+    'pass', 'retry', 'neutral', 'track',
+  ];
+  waveColors = Object.fromEntries(names.map(name => [name, style.getPropertyValue(`--wave-${name}`).trim()]));
+}
+
 // Stage 4 recreates its canvases on entry. Cache each size between resizes
 // so animation frames don't force layout after updating the time label.
 const waveformSizes = new WeakMap();
@@ -1107,7 +1119,7 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
 
   const midY = cssH / 2;
   // Subtle baseline
-  ctx.fillStyle = options.baselineColor || '#b7d0c4';
+  ctx.fillStyle = waveColors.baseline;
   ctx.fillRect(0, Math.floor(midY), cssW, 1);
 
   if (!peaks || peaks.length === 0) return;
@@ -1116,17 +1128,16 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
   if (options.sliceBand && options.sliceBand.end > options.sliceBand.start) {
     const sx = options.sliceBand.start * cssW;
     const ex = options.sliceBand.end * cssW;
-    ctx.fillStyle = options.sliceFillColor || 'rgba(18, 99, 77, 0.08)';
+    ctx.fillStyle = waveColors.slice;
     ctx.fillRect(sx, 0, Math.max(2, ex - sx), cssH);
-    ctx.fillStyle = options.sliceEdgeColor || 'rgba(18, 99, 77, 0.60)';
+    ctx.fillStyle = waveColors.edge;
     ctx.fillRect(Math.floor(sx), 0, 1, cssH);
     ctx.fillRect(Math.floor(ex), 0, 1, cssH);
   }
 
   const progress = Math.max(0, Math.min(1, options.progress ?? 0));
-  const playedColor = options.playedColor || '#12634d';
-  const unplayedColor = options.unplayedColor || '#698577';
-  const hoverColor = options.hoverColor || '#37735c';
+  const playedColor = options.playedColor || waveColors.played;
+  const unplayedColor = options.unplayedColor || waveColors.unplayed;
   const hoverRatio = options.hoverRatio;
 
   const count = peaks.length;
@@ -1146,7 +1157,7 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
     } else if (ratio <= progress) {
       ctx.fillStyle = playedColor;
     } else if (hoverRatio !== null && hoverRatio !== undefined && ratio <= hoverRatio && ratio > progress) {
-      ctx.fillStyle = hoverColor;
+      ctx.fillStyle = waveColors.hover;
     } else {
       ctx.fillStyle = unplayedColor;
     }
@@ -1156,9 +1167,9 @@ function drawWaveformCanvas(canvas, peaks, options = {}) {
   // Keep the playhead distinct even where it crosses a dark peak.
   if (options.showPlayhead !== false) {
     const px = Math.max(1, Math.min(cssW - 1, Math.round(progress * cssW)));
-    ctx.fillStyle = '#fff';
+    ctx.fillStyle = waveColors.halo;
     ctx.fillRect(px - 2, 1, 4, cssH - 2);
-    ctx.fillStyle = options.cursorColor || '#191b1a';
+    ctx.fillStyle = waveColors.cursor;
     ctx.fillRect(px - 1, 2, 2, cssH - 4);
   }
 }
@@ -1243,14 +1254,13 @@ function renderFrameLoop() {
       }
       const userTone = rec.fluency
         ? rec.fluency.passed
-          ? '#315d94'
-          : '#9f521b'
-        : '#655790';
+          ? waveColors.pass
+          : waveColors.retry
+        : waveColors.neutral;
       drawWaveformCanvas(userCanvas, rec.peaks, {
         progress: rec.playingSelf ? selfProg : 1,
-        baselineColor: '#c5ccdb',
         playedColor: userTone,
-        unplayedColor: '#8896b2',
+        unplayedColor: waveColors.track,
         showPlayhead: rec.playingSelf,
       });
     }
@@ -2265,6 +2275,12 @@ function applyStaticI18n() {
 
   document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
   document.title = t('app.title');
+
+  dom.theme.setAttribute('aria-label', t('topbar.theme'));
+  dom.theme.title = t('topbar.theme');
+  for (const option of dom.theme.options) {
+    option.textContent = t('theme.' + option.value);
+  }
 
   dom.readingSize.setAttribute('aria-label', t('topbar.readingSize'));
   dom.readingSize.title = t('topbar.readingSize');
@@ -5866,6 +5882,21 @@ function bindShellEvents() {
   if (!supportsFieldSizing) {
     window.addEventListener('resize', () => autoResizeTextarea(document.getElementById('dictation-input')));
   }
+
+  dom.theme.value = window.moraTheme.mode;
+  // Arrow keys change a collapsed native select one option at a time.
+  let navigatingTheme = false;
+  dom.theme.addEventListener('keydown', () => { navigatingTheme = true; });
+  dom.theme.addEventListener('keyup', () => { navigatingTheme = false; });
+  dom.theme.addEventListener('blur', () => { navigatingTheme = false; });
+  dom.theme.addEventListener('change', () => {
+    window.moraTheme.set(dom.theme.value);
+    if (!navigatingTheme) restoreStudyFocus(dom.theme);
+  });
+  refreshWaveColors();
+  window.addEventListener('themechange', refreshWaveColors);
+  window.matchMedia('(forced-colors: active)').addEventListener('change', refreshWaveColors);
+
   const applyReadingSize = () => {
     document.documentElement.dataset.reading = dom.readingSize.value;
     autoResizeTextarea(document.getElementById('dictation-input'));
@@ -5882,16 +5913,20 @@ function bindShellEvents() {
     try {
       localStorage.setItem('mora.readingSize', dom.readingSize.value);
     } catch { /* Keep the selection for this window. */ }
-    if (document.activeElement !== dom.readingSize) return;
+    restoreStudyFocus(dom.readingSize);
+  });
+
+  function restoreStudyFocus(target) {
+    if (document.activeElement !== target) return;
     if (state.stage === 2) {
       // The textarea retains its draft and selection while the menu is open.
       focusDictationInput();
     } else if (state.stage === 1) {
       const clip = dom.stageViewport.querySelector('.clip-row.is-selected');
       if (clip) clip.focus();
-      else dom.readingSize.blur();
+      else target.blur();
     }
-  });
+  }
 
   dom.clipBadge.addEventListener('click', () => setStage(1));
   dom.stageTabs.forEach((btn) => {
@@ -6019,10 +6054,8 @@ function bindGlobalKeyboard() {
       return;
     }
 
-    if (e.target === dom.completion && e.key === 'Tab') return;
-    if (e.target === dom.readingSize || e.target.id === 'mic-input') {
-      if (e.key === 'Tab' || (e.altKey && ['Alt', 'ArrowDown', 'ArrowUp'].includes(e.key))) return;
-    }
+    if (e.key === 'Tab' && (e.target === dom.completion || e.target.id === 'mic-input' || e.target.closest?.('.topbar'))) return;
+    if (e.target.tagName === 'SELECT' && e.altKey && ['Alt', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
 
     // Escape: cancel peek, close raw markdown drawer, or close idle import panel
     if (e.key === 'Escape') {

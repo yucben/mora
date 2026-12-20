@@ -5,7 +5,7 @@ use study_host::importer::ImportConfig;
 use study_host::router::{dispatch, AppContext, HttpMethod, HttpResponse, MAX_BODY_BYTES};
 use tauri::{
     http::{Request, Response},
-    webview::NewWindowResponse,
+    webview::{NewWindowResponse, PageLoadEvent},
     AppHandle, Manager, WebviewUrl, WebviewWindowBuilder,
 };
 
@@ -132,6 +132,13 @@ fn main() {
                 .title("Mora")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(800.0, 540.0)
+                // Keep WebView2's blank startup surface hidden until the theme is applied.
+                .visible(false)
+                .on_page_load(|window, payload| {
+                    if matches!(payload.event(), PageLoadEvent::Finished) {
+                        let _ = window.show();
+                    }
+                })
                 .use_https_scheme(true)
                 .on_navigation(|url| url.origin().ascii_serialization() == ORIGIN)
                 .on_new_window(|_, _| NewWindowResponse::Deny)

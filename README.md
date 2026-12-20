@@ -65,6 +65,10 @@ Mora clears drafts, saved positions, favorites and custom titles for deleted cli
 
 Open Settings in the library to see the size of saved content and Trash. The desktop app also lets you clear temporary import files or remove the English speech model after a lookup or import finishes. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
 
+## Appearance
+
+Mora follows your system theme by default. Choose **Light** or **Dark** in the top bar to save a preference on this device. Select **System** to follow the system again. Switching themes keeps your audio playing and your dictation draft in place.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
@@ -95,6 +99,7 @@ node --check ui/app.js
 node --test scripts/test*.mjs
 uv run --with playwright playwright install chromium
 uv run --with playwright python3 scripts/verify_e2e.py
+uv run --with playwright python3 scripts/verify_theme.py
 uv run --with playwright python3 scripts/verify_notes.py
 uv run --with playwright --with numpy python3 scripts/verify_transcription.py
 uv run --with playwright python3 scripts/verify_question_sources.py

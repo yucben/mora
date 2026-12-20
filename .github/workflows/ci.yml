@@ -55,6 +55,7 @@ jobs:
         run: |
           node --check ui/i18n.js
           node --check ui/app.js
+          node --check ui/theme.js
           node --test scripts/test*.mjs
 
       - name: Install Playwright Chromium
@@ -63,6 +64,7 @@ jobs:
       - name: Run browser verification
         run: |
           uv run --with playwright python3 scripts/verify_e2e.py
+          uv run --with playwright python3 scripts/verify_theme.py
           uv run --with playwright python3 scripts/verify_storage.py
           uv run --with playwright python3 scripts/verify_notes.py
           uv run --with playwright python3 scripts/verify_ranges.py
