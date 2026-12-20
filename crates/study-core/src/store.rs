@@ -984,7 +984,20 @@ mod tests {
         fs::write(dir.join("right/segments.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
         store.set_trashed(&source, true).unwrap();
         let restarted = ClipStore::new(&dir);
+        let descriptor = dir.join("right/segments.json");
+        let original = fs::metadata(&descriptor).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&descriptor, read_only).unwrap();
         assert_eq!(progress(&restarted, &right).summary.blind_dictation, 1);
+        assert!(restarted.load_clip(&right).unwrap().origin.is_none());
+        fs::set_permissions(&descriptor, original).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| assert_eq!(progress(&restarted, &right).summary.blind_dictation, 1));
+            }
+        });
+        assert!(restarted.load_clip(&right).unwrap().origin.is_some());
         assert!(restarted.set_complete(&source, &key, DeepUnderstanding, false).is_err());
         restarted.set_complete(&right, &key, BlindDictation, false).unwrap();
         restarted.set_trashed(&source, false).unwrap();
@@ -997,10 +1010,59 @@ mod tests {
             assert_eq!(meta.progress.unwrap().deep_understanding, 1);
         }
 
-        // A descriptive label shared by two possible parents is insufficient.
+        // A later lookalike must not detach an already identified slice.
         seed_test_clip(&dir, "unrelated");
-        assert_eq!(progress(&restarted, &right).summary.deep_understanding, 0);
+        assert_eq!(progress(&restarted, &right).summary.deep_understanding, 1);
         assert_eq!(progress(&restarted, &nested).summary.deep_understanding, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_slice_keeps_origin_after_parent_deletion_and_restarts() {
+        use crate::model::StudyStage::BlindDictation;
+        let (dir, store) = make_temp_store("legacy-origin");
+        seed_test_clip(&dir, "source");
+        let source = ClipId::parse("source").unwrap();
+        let child = ClipId::parse("child").unwrap();
+        store.slice_subclip(&source, &child, "Second", 2, 3).unwrap();
+        let descriptor = dir.join("child/segments.json");
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+        let origin = legacy.as_object_mut().unwrap().remove("origin").unwrap();
+        legacy["extra"] = serde_json::json!({"words": ["preserved"]});
+        let original = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&descriptor, &original).unwrap();
+
+        let snapshot = store.load_clip(&child).unwrap();
+        store.list_clips().unwrap();
+        let key = store.progress(&snapshot).unwrap().keys[0].clone();
+        assert_eq!(fs::read(&descriptor).unwrap(), original);
+        store.set_complete(&child, &key, BlindDictation, true).unwrap();
+        store.set_trashed(&source, true).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+
+        let restarted = ClipStore::new(&dir);
+        let reopened = restarted.load_clip(&child).unwrap();
+        let progress = restarted.progress(&reopened).unwrap();
+        assert_eq!(progress.keys[0], key);
+        assert_eq!(progress.summary.blind_dictation, 1);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+        assert_eq!(saved["origin"], origin);
+        assert_eq!(saved["extra"], legacy["extra"]);
+        restarted.set_complete(&child, &key, BlindDictation, false).unwrap();
+        let clips = ClipStore::new(&dir).list_clips().unwrap().clips;
+        assert_eq!(clips[0].progress.as_ref().unwrap().blind_dictation, 0);
+
+        // An old window can still see a matching parent and its mark. It must
+        // never write the inferred origin into a newly imported clip.
+        seed_test_clip(&dir, "source");
+        restarted.set_complete(&source, &key, BlindDictation, true).unwrap();
+        restarted.set_trashed(&child, true).unwrap();
+        restarted.empty_trash(confirmation(&restarted)).unwrap();
+        seed_test_clip(&dir, "child");
+        let replacement = fs::read(&descriptor).unwrap();
+        assert_eq!(store.progress(&snapshot).unwrap().summary.blind_dictation, 1);
+        assert!(store.set_complete(&child, &key, BlindDictation, true).is_err());
+        assert_eq!(fs::read(&descriptor).unwrap(), replacement);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,11 +1,12 @@
 //! Completion belongs to a version of a sentence, independently of the clip
 //! used to reach it. Keep only opaque keys and manual marks outside clip folders.
-use super::{ClipDetail, ClipId, ClipStore, CoreError, File, Ordering, TMP_SEQ};
+use super::{trash, ClipDetail, ClipId, ClipStore, CoreError, File, Ordering, TMP_SEQ, TRASH_MARKER};
 use crate::model::{fnv1a64, ProgressSummary, Segment, SegmentOrigin, StudyStage};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::path::Path;
 
 const MARKS: &str = ".mora-progress-v1.json";
 type Marks = BTreeMap<String, BTreeSet<StudyStage>>;
@@ -17,6 +18,11 @@ pub struct ClipProgress {
     // One key per segment in transcript order, even for duplicate segments.
     pub keys: Vec<String>,
     marks: Marks,
+}
+
+fn legacy_slice(clip: &ClipDetail) -> bool {
+    clip.origin.as_ref().is_none_or(|o| o.source_id.trim().is_empty())
+        && clip.source.contains(" (slice S") && clip.source.ends_with(')')
 }
 
 fn key(origin: &SegmentOrigin, segment: &Segment) -> String {
@@ -59,6 +65,9 @@ impl ClipStore {
         let end = end.parse().ok()?;
         let mut matches = fs::read_dir(self.clips_root()).ok()?.filter_map(|entry| {
             let id = ClipId::parse(entry.ok()?.file_name().to_str()?).ok()?;
+            if id == child.id {
+                return None;
+            }
             // Trashing the parent must leave the slice usable.
             let parent = self.read_clip(&id).ok()?;
             if parent.id != id || parent.source != source || parent.kind != child.kind {
@@ -84,6 +93,45 @@ impl ClipStore {
         matches.next().is_none().then_some(first)
     }
 
+    // Call under the exclusive Trash lock. Keep the mapping with its clip
+    // so deleting and reusing the directory cannot resurrect an old origin.
+    fn pin_origin(&self, clip: &ClipDetail, origin: &SegmentOrigin) -> Result<(), CoreError> {
+        let dir = self.clip_dir(&clip.id);
+        let path = dir.join("segments.json");
+        if !trash::directory(&dir)? || dir.join(TRASH_MARKER).try_exists()? {
+            return Err(CoreError::NotFound(format!("clip '{}'", clip.id)));
+        }
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.permissions().readonly() {
+            return Err(CoreError::InvalidParameter("cannot update clip".into()));
+        }
+        let raw = fs::read(&path)?;
+        let current: ClipDetail = serde_json::from_slice(&raw)
+            .map_err(|e| CoreError::Parse(e.to_string()))?;
+        if current != *clip {
+            return Err(CoreError::InvalidParameter("clip changed".into()));
+        }
+        // Preserve fields from newer importers that ClipDetail doesn't model.
+        let mut json: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| CoreError::Parse(e.to_string()))?;
+        json["origin"] = serde_json::json!(origin);
+        let bytes = serde_json::to_vec_pretty(&json).map_err(|e| CoreError::Parse(e.to_string()))?;
+        self.write_progress_file(&path, &bytes)
+    }
+
+    fn write_progress_file(&self, path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.clips_root().join(format!("{MARKS}.tmp.{}.{seq}", std::process::id()));
+        let mut file = File::create_new(&tmp)?;
+        let result = file.write_all(bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(err) = result.and_then(|_| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn read_marks(&self) -> Result<Marks, CoreError> {
         let path = self.clips_root().join(MARKS);
         match path.symlink_metadata() {
@@ -98,7 +146,21 @@ impl ClipStore {
 
     pub(super) fn progress_for(&self, clip: &ClipDetail, saved: &Marks) -> ClipProgress {
         let origin = self.segment_origin(clip);
-        let keys: Vec<_> = clip.segments.iter().map(|s| key(&origin, s)).collect();
+        let progress = Self::summarize(clip, saved, &origin);
+        // Only persist an inferred link once it actually supplies a mark.
+        // A read-only library can still show the existing progress.
+        if legacy_slice(clip) && !progress.marks.is_empty() {
+            if let Ok(lock) = self.trash_lock_file() {
+                if lock.lock().is_ok() && self.segment_origin(clip) == origin {
+                    let _ = self.pin_origin(clip, &origin);
+                }
+            }
+        }
+        progress
+    }
+
+    fn summarize(clip: &ClipDetail, saved: &Marks, origin: &SegmentOrigin) -> ClipProgress {
+        let keys: Vec<_> = clip.segments.iter().map(|s| key(origin, s)).collect();
         let unique: BTreeSet<_> = keys.iter().collect();
         let marks: Marks = unique.iter()
             .filter_map(|&k| saved.get(k).map(|v| (k.clone(), v.clone())))
@@ -145,18 +207,13 @@ impl ClipStore {
         if stages.is_empty() {
             marks.remove(expected);
         }
+        if complete && legacy_slice(&clip) {
+            self.pin_origin(&clip, &origin)?;
+        }
         if changed {
             let bytes = serde_json::to_vec(&marks).map_err(|e| CoreError::Parse(e.to_string()))?;
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = self.clips_root().join(format!("{MARKS}.tmp.{}.{seq}", std::process::id()));
-            let mut file = File::create_new(&tmp)?;
-            let result = file.write_all(&bytes).and_then(|_| file.sync_all());
-            drop(file);
-            if let Err(err) = result.and_then(|_| fs::rename(&tmp, self.clips_root().join(MARKS))) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err.into());
-            }
+            self.write_progress_file(&self.clips_root().join(MARKS), &bytes)?;
         }
-        Ok(self.progress_for(&clip, &marks))
+        Ok(Self::summarize(&clip, &marks, &origin))
     }
 }
