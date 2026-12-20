@@ -12,7 +12,7 @@ use tauri::{
 // WebView2 routes this secure virtual origin to the in-process handler.
 // No TCP port, shell commands, or filesystem permissions are exposed to JS.
 const ORIGIN: &str = "https://mora.localhost";
-const CSP: &str = "default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP: &str = "default-src 'self'; img-src 'self' data:; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> HttpResponse {
     if req.headers().get("origin").is_some_and(|v| v != ORIGIN) {

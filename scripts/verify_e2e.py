@@ -580,6 +580,16 @@ def verify_library(page, tmp_clips):
         route.abort()
 
     page.route(remote, block_remote)
+    # Apply the desktop policy to this real library page, including local images.
+    desktop = (ROOT / "src-tauri/src/main.rs").read_text(encoding="utf-8")
+    csp = desktop.split('const CSP: &str = "', 1)[1].split('"', 1)[0]
+
+    def desktop_headers(route):
+        response = route.fetch()
+        route.fulfill(response=response, headers={**response.headers, "content-security-policy": csp})
+
+    entry = page.url
+    page.route(entry, desktop_headers)
     thumbnail = base64.b64encode((UI_DIR / "assets/favicon-32.png").read_bytes()).decode()
 
     # Exercise the real store -> /api/clips -> library, including a remote-only image.
@@ -672,6 +682,7 @@ def verify_library(page, tmp_clips):
     for descriptor, contents in originals.items():
         descriptor.write_bytes(contents)
     page.unroute(remote)
+    page.unroute(entry, desktop_headers)
     clear_study_session(page)
 
 
