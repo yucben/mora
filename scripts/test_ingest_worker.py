@@ -339,14 +339,15 @@ class TestProgressiveSource(unittest.TestCase):
 
     def test_interrupted_snapshot_keeps_published_text_and_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp:
-            target = Path(temp)
+            target = Path(temp) / "clip"
+            target.mkdir()
             old = {"transcription": {"completed": [0]}, "segments": [{"text": "Still here."}]}
             iw._publish_snapshot(target, old)
             with mock.patch.object(Path, "replace", side_effect=OSError("out of space")):
                 with self.assertRaises(OSError):
                     iw._publish_snapshot(target, {"transcription": {"completed": [0, 1]}})
             self.assertEqual(json.loads((target / "segments.json").read_text()), old)
-            self.assertEqual(list(target.glob(".transcribing-*")), [])
+            self.assertEqual(list(target.parent.glob(".transcribing-*")), [])
 
 
 class TestAudioTrackSelection(unittest.TestCase):

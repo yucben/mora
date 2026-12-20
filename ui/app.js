@@ -1310,17 +1310,8 @@ function waitForTranscript(startMs, endMs, backward, retry) {
   const at = transcriptionGap(state.clip, startMs, endMs, backward);
   if (at === null) return false;
   pendingJump = { at, retry };
-  void prioritizeTranscript(at).then(ready => {
-    if (ready && pendingJump?.retry === retry) onTranscriptReady(at);
-  });
+  void resumeTranscript();
   return true;
-}
-
-function onTranscriptReady(startMs) {
-  if (pendingJump?.at !== startMs) return;
-  const { retry } = pendingJump;
-  pendingJump = null;
-  retry();
 }
 
 function onTranscriptUpdated() {
@@ -1328,6 +1319,11 @@ function onTranscriptUpdated() {
   const segments = state.clip.segments;
   if (!segments.some(s => s.id === state.sliceStartId)) state.sliceStartId = segments[0]?.id;
   if (!segments.some(s => s.id === state.sliceEndId)) state.sliceEndId = segments.at(-1)?.id;
+  if (!pendingJump) return;
+  const { at, retry } = pendingJump;
+  if (transcriptionGap(state.clip, at, at + 1) !== null) return;
+  pendingJump = null;
+  retry();
 }
 
 function practiceRange(range, jumpMs = null) {
@@ -1403,6 +1399,7 @@ function rangeForm(clip) {
   preset.value = String(state.rangeEdit?.index ?? options.findIndex(o => sameRange(o.range, current)));
   function edit(index) {
     pendingJump = null;
+    renderTranscription();
     state.ytImport.autoSelect = false;
     preset.value = String(index);
     state.rangeEdit = { start: start.value, end: end.value, index };
@@ -2367,10 +2364,6 @@ function syncTransportUi() {
 // Closing that panel or changing stages must never stop the local worker.
 let transcription = null;
 
-function hasTranscript(clip, ms) {
-  return transcriptionGap(clip, ms, ms + 1) === null;
-}
-
 function transcriptionLabel(clip) {
   const plan = clip?.transcription;
   if (!plan || !clip.duration_ms) return '';
@@ -2385,7 +2378,7 @@ function renderTranscription() {
   button.hidden = !clip?.transcription || clip.transcript_complete;
   if (button.hidden) return;
   const paused = transcription?.paused;
-  const position = transcription?.target;
+  const position = pendingJump?.at;
   button.disabled = !paused;
   const action = paused ? t('transcription.resume')
     : position != null ? t('transcription.priority', { time: formatMs(position) }) : '';
@@ -2396,22 +2389,9 @@ function watchTranscript(job) {
   clearTimeout(transcription?.timer);
   transcription = null;
   if (state.clip?.transcription && !state.clip.transcript_complete) {
-    transcription = { clip: state.clip, libraryKey: state.libraryKey, target: null, paused: false };
+    transcription = { clip: state.clip, libraryKey: state.libraryKey, paused: false };
     void pollTranscript(transcription, job);
   }
-}
-
-async function prioritizeTranscript(startMs) {
-  if (hasTranscript(state.clip, startMs)) {
-    if (transcription) transcription.target = null;
-    renderTranscription();
-    return true;
-  }
-  if (transcription) {
-    transcription.target = Math.floor(startMs);
-    void resumeTranscript();
-  }
-  return false;
 }
 
 async function resumeTranscript() {
@@ -2431,7 +2411,7 @@ async function pollTranscript(watch, job) {
       job = watch.jobId
         ? await api.getYoutubeImportJob(watch.jobId)
         : await apiJson('/api/clips/' + enc(clip.id) + '/transcription', {
-            method: 'POST', body: JSON.stringify({ library_key: watch.libraryKey, priority_ms: watch.target }),
+            method: 'POST', body: JSON.stringify({ library_key: watch.libraryKey, priority_ms: pendingJump?.at ?? null }),
           });
     }
     if (!current()) return;
@@ -2475,13 +2455,8 @@ async function refreshTranscript(watch) {
   if (row) Object.assign(row, {
     transcription: clip.transcription, segment_count: clip.segments.length, progress: data.progress,
   });
-  onTranscriptUpdated();
   if (oldContext !== neighbors() && typeof onTranscriptContextChanged === 'function') onTranscriptContextChanged();
-  if (watch.target != null && hasTranscript(clip, watch.target)) {
-    const startMs = watch.target;
-    watch.target = null;
-    onTranscriptReady(startMs);
-  }
+  onTranscriptUpdated();
   updateShellHeaderAndTelemetry();
   if (state.stage === 1) {
     const saved = captureEditableFocus();
@@ -2711,6 +2686,7 @@ async function removeFromLibrary(ids) {
     pendingJump = null;
     state.practiceRange = null;
     state.clip = null;
+    watchTranscript();
     state.clipWaveformPeaks = [];
     state.segmentWaveform = null;
     state.blindspots = [];

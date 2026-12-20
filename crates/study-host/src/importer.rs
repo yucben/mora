@@ -400,17 +400,8 @@ impl ImportManager {
             if ms >= clip.duration_ms {
                 return Err(ImportError::BadRequest("Position outside video".into()));
             }
-            let dir = self.store.clip_dir(&id);
-            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-            let tmp = dir.join(format!(".priority-{}-{seq}", std::process::id()));
-            let mut file = fs::File::create_new(&tmp)
+            self.store.prioritize_transcription(&id, ms)
                 .map_err(|_| ImportError::Conflict("Cannot schedule passage".into()))?;
-            let result = std::io::Write::write_all(&mut file, ms.to_string().as_bytes());
-            drop(file);
-            if result.and_then(|_| fs::rename(&tmp, dir.join(".transcribe-ms"))).is_err() {
-                let _ = fs::remove_file(tmp);
-                return Err(ImportError::Conflict("Cannot schedule passage".into()));
-            }
         }
         self.launch(ValidatedImportRequest {
             clip_id: id, title: clip.title, url: source.url.clone(), kind: clip.kind, resume: true,

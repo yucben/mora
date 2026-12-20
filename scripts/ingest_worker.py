@@ -1909,7 +1909,7 @@ def _transcribe_batch(
 
 def _publish_snapshot(target: Path, detail: dict[str, Any]) -> None:
     output = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", delete=False, dir=target, prefix=".transcribing-",
+        mode="w", encoding="utf-8", delete=False, dir=target.parent, prefix=".transcribing-",
     )
     temporary = Path(output.name)
     try:
@@ -1945,8 +1945,11 @@ def transcribe_source(
         if (target / ".mora-trashed-v1").exists():
             raise MediaError("Video moved to Trash")
         try:
-            priority = int((target / ".transcribe-ms").read_text(encoding="ascii")) // step
-        except (FileNotFoundError, ValueError):
+            practice = target / ".mora-practice-v1.json"
+            data = json.loads(practice.read_text(encoding="utf-8")) if practice.is_file() and not practice.is_symlink() else {}
+            ms = data.get("priority_ms") if isinstance(data, dict) and "mora_practice_v1" in data else None
+            priority = ms // step if isinstance(ms, int) else None
+        except (OSError, ValueError):
             priority = None
         index = priority if priority in pending else min(pending)
         start = index * step

@@ -118,8 +118,10 @@ def verify(root, page):
         assert scheduled.value.ok
         assert scheduled.value.request.post_data_json == {"library_key": library, "priority_ms": 3000000}
         expect(status).to_contain_text("50:00")
-        (root / "priority").touch()
-        expect(status).to_contain_text("5%")
+        with page.expect_response(api + "/practice") as pin:
+            (root / "priority").touch()
+            expect(status).to_contain_text("5%")
+        assert pin.value.ok and pin.value.request.post_data_json["library_key"] == library
         expect(draft).to_have_value("")
         info = json.loads(snapshot.read_text())
         assert info["transcription"]["completed"] == [0, 16]
@@ -171,8 +173,16 @@ def verify(root, page):
         expect(draft).to_have_value("minute fifty")
         expect(mark).to_be_checked()
         assert page.request.get(api).json()["progress"]["keys"][16] == key
+        trash = url + "/api/trash"
+        assert page.request.put(trash + "/" + clip_id).ok
+        confirmation = page.request.get(trash).json()
+        assert len(confirmation) == 1 and confirmation[0]["id"] == clip_id
+        items = [{"id": clip_id, "token": confirmation[0]["token"]}]
+        deleted = page.request.delete(trash, data={"items": items})
+        assert deleted.ok, deleted.text()
+        assert not snapshot.parent.exists()
         assert not errors, errors
-        print("First practice, priority at 50:00, interruption, split, restart and 40/40 batches passed")
+        print("First practice, priority at 50:00, interruption, split, restart, 40/40 batches and Trash passed")
     finally:
         proc.terminate()
         proc.wait(timeout=10)

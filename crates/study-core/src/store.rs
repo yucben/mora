@@ -147,7 +147,7 @@ impl ClipStore {
                 .symlink_metadata().is_ok_and(|meta| meta.is_file());
         }
         if detail.id == *id && detail.transcription.is_some() {
-            self.restore_practiced(&mut detail)?;
+            self.restore_practiced(&mut detail);
         }
         Ok(detail)
     }
@@ -1196,6 +1196,39 @@ mod tests {
         assert_eq!(store.progress(&snapshot).unwrap().summary.blind_dictation, 1);
         assert!(store.set_complete(&child, &key, BlindDictation, true).is_err());
         assert_eq!(fs::read(&descriptor).unwrap(), replacement);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn practice_and_priority_survive_restore_without_claiming_unrelated_files() {
+        let (dir, store) = make_temp_store("transcription-trash");
+        seed_test_clip(&dir, "source");
+        let id = ClipId::parse("source").unwrap();
+        let mut clip = store.load_clip(&id).unwrap();
+        clip.transcription = Some(crate::model::Transcription { batch_ms: 1000, completed: vec![0] });
+        clip.transcript_complete = false;
+        fs::write(dir.join("source/segments.json"), serde_json::to_vec(&clip).unwrap()).unwrap();
+        let key = store.progress(&clip).unwrap().keys[0].clone();
+        let path = store.clip_dir(&id).join(super::progress::PRACTICE);
+        fs::write(&path, b"personal").unwrap();
+        assert!(store.prioritize_transcription(&id, 1200).is_err());
+        assert!(store.remember_practice(&id, &key).is_err());
+        store.set_trashed(&id, true).unwrap();
+        assert!(store.empty_trash(confirmation(&store)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"personal");
+        store.set_trashed(&id, false).unwrap();
+        fs::remove_file(&path).unwrap();
+        store.remember_practice(&id, &key).unwrap();
+        store.prioritize_transcription(&id, 1200).unwrap();
+        store.set_trashed(&id, true).unwrap();
+        assert!(store.prioritize_transcription(&id, 1300).is_err());
+        store.set_trashed(&id, false).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["priority_ms"], 1200);
+        assert_eq!(saved["mora_practice_v1"][&key]["segment"]["text"], clip.segments[0].text);
+        store.set_trashed(&id, true).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+        assert!(!store.clip_dir(&id).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

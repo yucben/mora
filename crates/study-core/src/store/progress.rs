@@ -14,7 +14,28 @@ struct Practiced {
     words: Vec<crate::model::TimedWord>,
 }
 
-const PRACTICED: &str = ".mora-practiced-v1.json";
+// A single sidecar shares the Trash lock and atomic writer with progress.
+// The worker reads the next priority without modifying the learner's versions.
+pub(super) const PRACTICE: &str = ".mora-practice-v1.json";
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Practice {
+    mora_practice_v1: BTreeMap<String, Practiced>,
+    priority_ms: Option<u32>,
+}
+
+fn read_practice(path: &Path) -> Result<Practice, CoreError> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(CoreError::InvalidParameter("invalid practice file".into()));
+    }
+    serde_json::from_slice(&fs::read(path)?).map_err(|e| CoreError::Parse(e.to_string()))
+}
+
+pub(super) fn recognized(path: &Path) -> bool {
+    read_practice(path).is_ok()
+}
+
 const MARKS: &str = ".mora-progress-v1.json";
 type Marks = BTreeMap<String, BTreeSet<StudyStage>>;
 
@@ -186,23 +207,46 @@ impl ClipStore {
         Ok(self.progress_for(clip, &self.read_marks()?))
     }
 
-    fn practiced(&self, id: &ClipId) -> Result<BTreeMap<String, Practiced>, CoreError> {
-        match fs::read(self.clip_dir(id).join(PRACTICED)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| CoreError::Parse(e.to_string())),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+    fn practice(&self, id: &ClipId) -> Result<Practice, CoreError> {
+        let dir = self.clip_dir(id);
+        if !trash::directory(&dir)? {
+            return Err(CoreError::NotFound(format!("clip '{id}'")));
+        }
+        let path = dir.join(PRACTICE);
+        match path.symlink_metadata() {
+            Ok(_) => read_practice(&path),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Practice::default()),
             Err(e) => Err(e.into()),
         }
     }
 
+    fn save_practice(&self, id: &ClipId, practice: &Practice) -> Result<(), CoreError> {
+        let bytes = serde_json::to_vec(practice).map_err(|e| CoreError::Parse(e.to_string()))?;
+        self.write_progress_file(&self.clip_dir(id).join(PRACTICE), &bytes)
+    }
+
+    pub fn prioritize_transcription(&self, id: &ClipId, ms: u32) -> Result<(), CoreError> {
+        let lock = self.trash_lock_file()?;
+        lock.lock()?;
+        let clip = self.load_clip(id)?;
+        if clip.id != *id || clip.transcription.is_none() || ms >= clip.duration_ms {
+            return Err(CoreError::InvalidParameter("invalid transcription position".into()));
+        }
+        let mut practice = self.practice(id)?;
+        practice.priority_ms = Some(ms);
+        self.save_practice(id, &practice)
+    }
+
     // A later punctuation pass can split a practiced sentence. Restore only
     // that exact span and source, leaving new neighboring speech untouched.
-    pub(super) fn restore_practiced(&self, clip: &mut ClipDetail) -> Result<(), CoreError> {
-        let saved = self.practiced(&clip.id)?;
-        if saved.is_empty() {
-            return Ok(());
+    pub(super) fn restore_practiced(&self, clip: &mut ClipDetail) {
+        // An unreadable or unrelated file must not hide a playable source.
+        let Ok(practice) = self.practice(&clip.id) else { return };
+        if practice.mora_practice_v1.is_empty() {
+            return;
         }
         let origin = self.segment_origin(clip);
-        for (expected, previous) in saved {
+        for (expected, previous) in practice.mora_practice_v1 {
             let old = previous.segment;
             let (start, end) = (old.original_start_ms, old.original_end_ms);
             let from = clip.segments.partition_point(|s| s.original_start_ms < start);
@@ -221,7 +265,6 @@ impl ClipStore {
             let b = clip.words.partition_point(|w| w.start_ms < end);
             clip.words.splice(a..b, previous.words);
         }
-        Ok(())
     }
 
     pub fn remember_practice(&self, id: &ClipId, expected: &str) -> Result<(), CoreError> {
@@ -239,15 +282,14 @@ impl ClipStore {
         if clip.transcription.is_none() {
             return Ok(());
         }
-        let mut saved = self.practiced(id)?;
-        if saved.contains_key(expected) {
+        let mut practice = self.practice(id)?;
+        if practice.mora_practice_v1.contains_key(expected) {
             return Ok(());
         }
         let words = clip.words.iter().filter(|w| w.start_ms >= segment.original_start_ms
             && w.start_ms < segment.original_end_ms).cloned().collect();
-        saved.insert(expected.to_owned(), Practiced { segment: segment.clone(), words });
-        let bytes = serde_json::to_vec(&saved).map_err(|e| CoreError::Parse(e.to_string()))?;
-        self.write_progress_file(&self.clip_dir(id).join(PRACTICED), &bytes)
+        practice.mora_practice_v1.insert(expected.to_owned(), Practiced { segment: segment.clone(), words });
+        self.save_practice(id, &practice)
     }
 
     pub fn set_complete(
