@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import wave
 
 import psutil
 
@@ -83,7 +84,7 @@ def measure_resume(exe, env, clip, duration_ms):
     first = segments[0]
     if not 0 <= first["padded_start_ms"] < first["padded_end_ms"] <= duration_ms:
         raise ValueError("First sentence audio outside sample")
-    print("Local WAV resume with cached model", json.dumps(stats))
+    print("Local WAV to first playable sentence including model download", json.dumps(stats))
 
 
 def benchmark(exe):
@@ -102,10 +103,13 @@ def benchmark(exe):
         env = dict(os.environ, MORA_MODEL_CACHE=str(cache))
         env.pop("WHISPER_MODEL_DIR", None)
         print("Startup", measure([exe, "--help"], env)[1])
-        for mode in ("cold", "warm"):
-            if mode == "warm":
-                env.update(HF_HUB_OFFLINE="1", HTTPS_PROXY="http://127.0.0.1:1",
-                           HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="")
+        # Exercise the production batch path first with an empty model cache.
+        with wave.open(str(sample), "rb") as audio:
+            duration_ms = audio.getnframes() * 1000 // audio.getframerate()
+        measure_resume(exe, env, clip, duration_ms)
+        env.update(HF_HUB_OFFLINE="1", HTTPS_PROXY="http://127.0.0.1:1",
+                   HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="")
+        for mode in ("offline", "offline repeat"):
             output, stats = measure([exe, "self-test", "--wav", sample], env)
             result = json.loads(output)
             tokens = re.findall("[a-z']+", result["text"].lower())
@@ -117,7 +121,6 @@ def benchmark(exe):
             print(mode, json.dumps(stats), result["text"])
             if not stats["cache_bytes"] or stats["word_errors"] > 3:
                 raise ValueError("Check the model cache and transcript")
-        measure_resume(exe, env, clip, result["wav_duration_ms"])
         return stats["cache_bytes"], media_bytes
 
 

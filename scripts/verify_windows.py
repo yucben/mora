@@ -110,8 +110,8 @@ def exercise(playwright, exe, profile, restart):
             assert page.evaluate("isSecureContext && !!navigator.mediaDevices")
             if not restart:
                 test("start-blind-btn").click()
-                page.wait_for_selector("#play-toggle-btn.is-playing", timeout=8000)
-                print(f"Launch to synthetic first sentence playback {time.monotonic() - start:.3f}s")
+                expect(test("waveform-time")).to_have_text(re.compile(r"^00:0(?:0\.[1-9]|[1-9]\.)"), timeout=8000)
+                print(f"Launch to 0.1s synthetic first sentence playback {time.monotonic() - start:.3f}s")
                 field = test("dictation-input")
                 field.fill(CLIP_FIXTURES[0]["segments"][0]["text"])
                 field.press("Enter")
