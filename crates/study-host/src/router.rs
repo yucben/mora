@@ -13,7 +13,7 @@ use study_core::cues::{build_recall_cues, count_words, hint_for_level, DeepCoach
 use study_core::diff::grade_dictation;
 use study_core::model::{BlindSpot, BlindSpotKind, ClipDetail, ClipId, ClipMeta, CoreError, GradeReport, LoopWindow};
 use study_core::store::{ClipStore, TrashItem};
-use study_core::notes::{ReviewStatus, StudyNote};
+use study_core::notes::{NoteDraft, ReviewStatus, StudyNote};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -92,6 +92,12 @@ pub enum Route {
         speed: f32,
         pad_start_ms: u32,
         pad_end_ms: u32,
+    },
+    PassageAudio {
+        id: ClipId,
+        seg_id: u32,
+        window: LoopWindow,
+        speed: f32,
     },
     SegmentWaveform {
         id: ClipId,
@@ -441,6 +447,17 @@ pub fn parse_route(method: &HttpMethod, raw_url: &str) -> Result<Route, HttpResp
                 pad_end_ms: parse_u32_bounded(&query, "pad_end_ms", 180, 2000)?,
             })
         }
+        (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "passage.wav"]) => {
+            Ok(Route::PassageAudio {
+                id: parse_clip_id(id)?,
+                seg_id: parse_seg_id(seg_id)?,
+                speed: parse_speed_param(&query)?,
+                window: LoopWindow {
+                    start_ms: parse_u32_bounded(&query, "start_ms", 0, u32::MAX)?,
+                    end_ms: parse_u32_bounded(&query, "end_ms", 0, u32::MAX)?,
+                },
+            })
+        }
         (HttpMethod::Get, ["api", "clips", id, "segments", seg_id, "waveform"]) => {
             Ok(Route::SegmentWaveform {
                 id: parse_clip_id(id)?,
@@ -545,11 +562,11 @@ struct GradeRequest {
     auto_record_blindspots: bool,
 }
 
-#[derive(Deserialize)]
-struct CreateNoteRequest {
-    selected_text: String,
-    #[serde(default)]
-    whole_sentence: bool,
+#[derive(Serialize)]
+struct Lesson {
+    #[serde(flatten)]
+    report: study_core::model::CoachReport,
+    context: study_core::context::SentenceContext,
     translation: Option<String>,
 }
 
@@ -815,6 +832,27 @@ pub fn dispatch(
                 body: render_loop_wav(&audio.samples, speed, audio.sample_rate),
             }
         }
+        Route::PassageAudio { id, seg_id, speed, window } => {
+            let passage = ctx.store.load_clip(&id).and_then(|clip| clip.sentence_context(seg_id));
+            let context = match passage {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            if window.start_ms < context.start_ms || window.end_ms > context.end_ms
+                || window.start_ms >= window.end_ms
+            {
+                return HttpResponse::error(400, "invalid sentence audio range");
+            }
+            let audio = match ctx.store.load_window(&id, window) {
+                Ok(a) => a,
+                Err(e) => return HttpResponse::from_core_error(e),
+            };
+            HttpResponse {
+                status: 200,
+                content_type: "audio/wav",
+                body: render_loop_wav(&audio.samples, speed, audio.sample_rate),
+            }
+        }
         Route::SegmentWaveform {
             id,
             seg_id,
@@ -927,23 +965,33 @@ pub fn dispatch(
                 Ok(c) => c,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            let seg = match clip.segment(seg_id) {
-                Ok(s) => s,
+            let context = match clip.sentence_context(seg_id) {
+                Ok(c) => c,
                 Err(e) => return HttpResponse::from_core_error(e),
             };
-            HttpResponse::json(200, &ctx.coach.analyze_segment(seg))
+            let segment = study_core::model::Segment {
+                id: seg_id,
+                text: context.sentence.clone(),
+                original_start_ms: context.start_ms,
+                original_end_ms: context.end_ms,
+                ..clip.segment(seg_id).expect("validated by sentence_context").clone()
+            };
+            HttpResponse::json(200, &Lesson {
+                report: ctx.coach.analyze_segment(&segment),
+                translation: ctx.store.context_translation(&clip, seg_id, &context),
+                context,
+            })
         }
         Route::ListNotes => match ctx.store.list_notes() {
             Ok(notes) => HttpResponse::json(200, &NotesResponse { notes }),
             Err(e) => HttpResponse::from_core_error(e),
         },
         Route::CreateNote { id, seg_id } => {
-            let req: CreateNoteRequest = match serde_json::from_slice(body) {
+            let req: NoteDraft = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
             };
-            let selection = (!req.whole_sentence).then_some(req.selected_text.as_str());
-            match ctx.store.create_note(&id, seg_id, selection, req.translation.as_deref()) {
+            match ctx.store.save_note(&id, seg_id, req) {
                 Ok(note) => HttpResponse::json(201, &note),
                 Err(e) => HttpResponse::from_core_error(e),
             }
@@ -1587,6 +1635,17 @@ print(json.dumps({
             None,
         );
         assert_eq!(coach.status, 200);
+        let data: serde_json::Value = serde_json::from_slice(&coach.body).unwrap();
+        assert_eq!(data["context"]["start_ms"], 2000);
+        assert_eq!(data["context"]["end_ms"], 4200);
+        let passage = |query| dispatch(&ctx, &HttpMethod::Get,
+            &format!("/api/clips/sample-clip/segments/2/passage.wav?{query}"), &[], None);
+        let clip = passage("start_ms=2300&end_ms=2600");
+        assert_eq!(clip.status, 200);
+        assert_eq!(WavAudio::from_bytes(&clip.body).unwrap().duration_ms(), 300);
+        for invalid in ["", "start_ms=0&end_ms=2100", "start_ms=2000&end_ms=4201", "start_ms=3000&end_ms=2500"] {
+            assert_eq!(passage(invalid).status, 400);
+        }
 
         // 5. Grade with auto_record_blindspots + manual blindspot + delete
         let grade_body = br#"{"hypothesis":"there's something so about attitude","auto_record_blindspots":true}"#;

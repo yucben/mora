@@ -1303,6 +1303,14 @@ button.pill:hover:not(:disabled) {
   line-height: 1.5;
 }
 
+.note-options { font-size: .9375rem; }
+.note-options summary { cursor: pointer; color: var(--secondary); }
+.note-options label { display: flex; align-items: baseline; gap: .5rem; margin: .5rem 0; }
+.note-options input { flex: none; }
+.note-options textarea { width: 100%; padding: .5rem; margin-top: .5rem; resize: vertical; }
+.note-options .pinned-selection { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.context-neighbor:empty { display: none; }
+
 .deep-active-text {
   font-size: var(--sentence);
   letter-spacing: -.018em;
