@@ -24,6 +24,7 @@ import {
   translateFluencyFlags,
 } from './i18n.js';
 import { studySession } from './resume.js';
+import { stageNames, formatProgress, formatClipProgress } from './progress.js';
 
 const SPEEDS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3];
 const TARGET_REC_SR = 16000;
@@ -39,6 +40,8 @@ const MIC_STORAGE_KEY = 'mora.micInput';
 // ============================================================================
 const state = {
   clips: [],
+  librarySearch: '',
+  favoritesOnly: false,
   unreadableClips: [],
   clipLoadState: 'loading', // 'loading' | 'ready' | 'empty' | 'offline'
   activeClipId: null,
@@ -46,6 +49,9 @@ const state = {
   trashBusy: false,
   selection: null,
   clip: null,
+  progress: null,
+  progressWrite: null,
+  progressDirty: null,
   clipWaveformPeaks: [],
   segmentIdx: 0,
   segmentWaveform: null, // { clipId, segId, peaks, start_ms, end_ms, duration_ms }
@@ -144,6 +150,10 @@ const state = {
 const dom = {
   clipBadge: document.querySelector('[data-testid="active-clip-badge"]'),
   readingSize: document.getElementById('reading-size'),
+  progress: document.getElementById('study-progress'),
+  completion: document.getElementById('segment-complete'),
+  completionLabel: document.getElementById('completion-label'),
+  stageCount: document.getElementById('stage-count'),
   topbarClipTitle: document.getElementById('topbar-clip-title'),
   topbarSegCounter: document.getElementById('topbar-seg-counter'),
   stageRail: document.getElementById('stage-rail'),
@@ -357,11 +367,14 @@ async function apiBuffer(url) {
 const api = {
   async listClips() {
     const data = await apiJson('/api/clips');
-    state.unreadableClips = Array.isArray(data.unreadable) ? data.unreadable : [];
     useStudyLibrary(data.library_key);
+    state.unreadableClips = Array.isArray(data.unreadable) ? data.unreadable : [];
     return data;
   },
   getClip: (id) => apiJson(`/api/clips/${enc(id)}`),
+  setProgress: (id, change) => apiJson(`/api/clips/${enc(id)}/progress`, {
+    method: 'PUT', body: JSON.stringify(change),
+  }),
   getSegmentWaveform: (clipId, segId, bars = 120) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/waveform?bars=${bars}`),
   getSegmentAudio: (clipId, segId, speed) =>
@@ -1255,8 +1268,18 @@ async function init() {
 
 function useStudyLibrary(key) {
   if (!key || state.libraryKey === key) return;
+  if (state.libraryKey) {
+    // A restarted host may reuse IDs. Keep this page, its callbacks and caches
+    // bound to the original library until startup reads the new index.
+    state.selection = null;
+    document.body.inert = true;
+    window.location.reload();
+    throw new Error('Library changed');
+  }
   state.trash = null;
   state.libraryKey = key;
+  state.librarySearch = '';
+  state.favoritesOnly = false;
   state.session = studySession(key, () => {
     setStatus(t('status.sessionOnly'), 'error', 6000);
   });
@@ -1268,8 +1291,9 @@ function rememberPosition() {
 
 async function selectClip(clipId, opts = {}) {
   if (opts.fromImport && !state.ytImport.autoSelect) return;
-  const selection = { clipId };
+  const selection = { clipId, loading: true };
   state.selection = selection;
+  renderProgress();
   if (!opts.fromImport) state.ytImport.autoSelect = false;
   cancelRecording();
   stopChorusing();
@@ -1277,6 +1301,8 @@ async function selectClip(clipId, opts = {}) {
   releasePeek(true);
 
   try {
+    // A new clip can include a segment whose mark is still being saved.
+    if (state.progressWrite) await state.progressWrite;
     const data = await api.getClip(clipId);
     if (selection !== state.selection) return;
     if (opts.fromImport && !state.ytImport.autoSelect) return;
@@ -1290,10 +1316,16 @@ async function selectClip(clipId, opts = {}) {
     audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
+    state.progress = data.progress;
+    selection.loading = false;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
     state.blindspots = Array.isArray(data.blindspots) ? data.blindspots : [];
     state.blindspotsMarkdown = '';
-    const saved = state.session.position(state.clip);
+    const saved = state.session.position(state.clip, opts.practice);
+    if (opts.remember !== false && !matchesLibrary(state.clip)) {
+      state.librarySearch = '';
+      state.favoritesOnly = false;
+    }
     state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
     state.lastGrade = null;
@@ -1308,7 +1340,7 @@ async function selectClip(clipId, opts = {}) {
     state.sliceEndId = segs[Math.min(segs.length - 1, 5)]?.id ?? segs[segs.length - 1]?.id ?? null;
     state.sliceTitle = '';
 
-    if (opts.resume && saved) {
+    if ((opts.resume || opts.practice) && saved) {
       state.stage = saved.stage;
       // A restored recitation starts concealed and never opens the microphone.
       if (state.stage === 4) state.cueLevel = 3;
@@ -1329,6 +1361,9 @@ async function selectClip(clipId, opts = {}) {
     }
     setStatus(t('status.clipLoadFailed', { error: err.message }), 'error');
     return false;
+  } finally {
+    selection.loading = false;
+    renderProgress();
   }
 }
 
@@ -1386,6 +1421,7 @@ async function setStage(nextStage) {
   state.stage = s;
   rememberPosition();
   renderAll();
+  if (s === 1) void refreshProgressList();
   if (s === 4) void refreshMicInputs();
   await loadStageResources();
 
@@ -2145,14 +2181,66 @@ function syncTransportUi() {
   dom.playToggleBtn.classList.toggle('is-playing', audio.isPlaying);
 }
 
+function renderProgress() {
+  const { progress, stage, segmentIdx } = state;
+  dom.progress.hidden = !stageNames[stage] || !currentSegment();
+  if (dom.progress.hidden) return;
+  const key = progress?.keys[segmentIdx];
+  dom.completionLabel.textContent = t('progress.complete');
+  dom.completion.disabled = !key || Boolean(state.progressWrite || state.selection?.loading);
+  dom.completion.checked = Boolean(progress?.marks[key]?.includes(stageNames[stage]));
+  dom.stageCount.textContent = key ? formatProgress(progress, stage) : t('progress.unavailable');
+}
+
+async function changeProgress() {
+  const { clip, progress, segmentIdx, stage } = state;
+  if (state.progressWrite || state.selection?.loading || !clip || !progress) return renderProgress();
+  const change = { key: progress.keys[segmentIdx], stage: stageNames[stage], complete: dom.completion.checked };
+  dom.completion.disabled = true;
+  state.progressWrite = api.setProgress(clip.id, change).then(saved => {
+    if (state.clip !== clip) return;
+    // A preceding segment may have arrived while this transcript was open.
+    state.progress = { ...saved, keys: progress.keys };
+    const meta = state.clips.find(c => c.id === clip.id);
+    if (meta) meta.progress = saved;
+    state.progressDirty = saved;
+  }).catch(() => setStatus(t('progress.failed'), 'error'));
+  await state.progressWrite;
+  state.progressWrite = null;
+  renderProgress();
+}
+
+// A shared segment may have changed other clips' counts. Refresh just those
+// labels on returning to the library, leaving in-flight list edits alone.
+async function refreshProgressList() {
+  if (state.progressWrite) await state.progressWrite;
+  const dirty = state.progressDirty;
+  if (!dirty) return;
+  try {
+    const data = await apiJson('/api/clips');
+    if (state.progressDirty !== dirty || state.libraryKey !== data.library_key) return;
+    state.progressDirty = null;
+    const summaries = new Map(data.clips.map(c => [c.id, c.progress]));
+    for (const meta of state.clips) {
+      if (!summaries.has(meta.id)) continue;
+      meta.progress = summaries.get(meta.id);
+      const label = document.querySelector(`[data-testid="clip-item-${CSS.escape(meta.id)}"] .clip-progress`);
+      if (label) label.textContent = formatClipProgress(meta.progress);
+    }
+  } catch {
+    if (state.stage === 1) setStatus(t('stage1.trashRefreshFailed'), 'error');
+  }
+}
+
 function updateShellHeaderAndTelemetry() {
+  renderProgress();
   const clip = state.clip;
   const segs = clip?.segments || [];
   const total = segs.length;
   const segNum = total > 0 ? state.segmentIdx + 1 : 0;
 
   if (clip) {
-    dom.topbarClipTitle.textContent = clip.title;
+    dom.topbarClipTitle.textContent = state.session.title(clip);
   } else if (state.clipLoadState === 'loading') {
     dom.topbarClipTitle.textContent = t('topbar.loadingClips');
   } else if (state.clipLoadState === 'empty') {
@@ -2297,7 +2385,8 @@ async function removeFromLibrary(ids) {
     state.cues = { key: null, data: null, loading: false, error: null };
     state.stage = 1;
     // An automatic fallback must not overwrite another window's newer position.
-    if (state.clips.length) await selectClip(state.clips[0].id, { remember: false });
+    const fallback = state.clips.find(matchesLibrary) || state.clips[0];
+    if (fallback) await selectClip(fallback.id, { remember: false });
   }
 }
 
@@ -2339,7 +2428,7 @@ function trashAction(clip, trashed) {
   const label = t(trashed ? 'stage1.move' : 'stage1.restore');
   return el('button', {
     type: 'button', className: 'btn btn-ghost',
-    text: label, 'aria-label': label + ' · ' + (clip.title || clip.id),
+    text: label, 'aria-label': label + ' · ' + state.session.title(clip),
     dataset: { testid: (trashed ? 'trash-' : 'restore-') + clip.id },
     disabled: trashActionDisabled(),
     onClick: () => changeTrash(clip.id, trashed),
@@ -2433,11 +2522,175 @@ function renderTrash() {
   ]));
   for (const clip of state.trash) {
     panel.appendChild(el('div', { className: 'trash-item' }, [
-      el('span', { className: 'clip-row-title', text: clip.title || clip.id }),
+      el('span', { className: 'clip-row-title', text: state.session.title(clip) }),
       trashAction(clip, false),
     ]));
   }
   return panel;
+}
+
+function matchesLibrary(clip) {
+  if (state.favoritesOnly && !state.session.isFavorite(clip.id)) return false;
+  const query = state.librarySearch.trim().toLowerCase();
+  if (!query) return true;
+  const yt = clip.youtube;
+  return [state.session.title(clip), clip.title, clip.source, clip.id, yt?.title, yt?.channel, yt?.url]
+    .some(field => field?.toLowerCase().includes(query));
+}
+
+function lastStudyLabel(study) {
+  if (!study) return t('library.new');
+  const parts = [getStageShortMode(study.stage)];
+  if (Number.isFinite(study.startMs)) parts.push(formatMs(study.startMs));
+  const date = new Date(study.at);
+  if (Number.isFinite(date.getTime())) {
+    const time = date.toLocaleString(getLocale(), { dateStyle: 'medium', timeStyle: 'short' });
+    parts.push(t('library.last', { time }));
+  }
+  return parts.join(' · ');
+}
+
+function libraryDetails(clip) {
+  const input = el('input', {
+    className: 'field-input', value: state.session.title(clip),
+    'aria-label': t('library.title'), maxLength: 120, required: true, pattern: '.*\\S.*',
+    dataset: { testid: 'title-' + clip.id },
+  });
+  const form = el('form', {
+    className: 'library-rename',
+    onSubmit: e => {
+      e.preventDefault();
+      state.session.rename(clip, input.value.trim());
+      if (!matchesLibrary(clip)) state.librarySearch = '';
+      renderAll();
+      document.getElementById('details-' + clip.id)?.focus();
+    },
+  }, [
+    input,
+    el('button', { type: 'submit', className: 'btn', text: t('library.rename') }),
+  ]);
+  const yt = clip.youtube;
+  return el('div', { className: 'library-details', id: 'info-' + clip.id }, [
+    el('span', { text: t('library.original', { title: yt?.title || clip.title || clip.id }) }),
+    el('span', { text: yt?.url || clip.source || t('stage1.defaultSource') }),
+    el('div', { className: 'clip-row-stats' }, [
+      clip.kind ? el('span', { className: 'clip-kind-tag', text: translateClipKind(clip.kind) }) : null,
+      el('span', { text: t('stage1.segCount', { count: clip.segment_count ?? 0 }) }),
+      el('span', { text: t('stage1.spotCount', { count: clip.blindspot_count ?? 0 }) }),
+    ]),
+    form,
+  ]);
+}
+
+function libraryEntry(clip) {
+  const { id, youtube } = clip;
+  const title = state.session.title(clip);
+  const selected = id === state.activeClipId;
+  const study = state.session.lastStudy(id);
+  const source = youtube?.channel || clip.source || t('stage1.defaultSource');
+  // Only use the embedded image. Even a valid remote URL would leak a library visit.
+  const data = youtube?.thumbnail_data;
+  const thumbnail = /^data:image\/(jpeg|png|webp);base64,/i.test(data)
+    ? el('img', { src: data, alt: '', loading: 'lazy', onError: e => e.target.remove() })
+    : null;
+  const select = el('button', {
+    type: 'button', className: `clip-row${selected ? ' is-selected' : ''}`,
+    'aria-current': String(selected),
+    dataset: { testid: 'clip-item-' + id, clipId: id },
+    onClick: () => selectClip(id),
+    onDblclick: () => selectClip(id, { autoStage: 2, autoPlay: true }),
+  }, [
+    thumbnail,
+    el('span', { className: 'clip-row-main' }, [
+      el('span', { className: 'clip-row-title', text: title, title }),
+      el('span', { className: 'clip-row-source', text: source + ' · ' + formatDurationShort(clip.duration_ms) }),
+      el('span', { className: 'muted-note', text: lastStudyLabel(study) }),
+      el('span', { className: 'clip-progress', text: formatClipProgress(clip.progress) }),
+    ]),
+  ]);
+  const star = el('button', {
+    type: 'button', className: 'icon-mini library-star', dataset: { testid: 'favorite-' + id },
+    onClick: () => {
+      const favorite = !state.session.isFavorite(id);
+      state.session.setFavorite(id, favorite);
+      if (!favorite && state.favoritesOnly) {
+        renderStageContent();
+        document.getElementById('favorites-only').focus();
+      } else {
+        showFavorite(favorite);
+      }
+    },
+  });
+  function showFavorite(favorite) {
+    star.title = t(favorite ? 'library.unfavorite' : 'library.favorite');
+    star.setAttribute('aria-label', star.title + ' · ' + title);
+    star.setAttribute('aria-pressed', String(favorite));
+    star.textContent = favorite ? '★' : '☆';
+  }
+  showFavorite(state.session.isFavorite(id));
+
+  const actions = el('div', { className: 'section-head-actions' }, [
+    star,
+    el('button', {
+      type: 'button', className: 'btn', text: t(study ? 'library.resume' : 'library.start'),
+      dataset: { testid: 'resume-' + id },
+      onClick: () => selectClip(id, { practice: true, autoStage: 2 }),
+    }),
+    el('button', {
+      type: 'button', className: 'btn btn-ghost', id: 'details-' + id,
+      text: t('library.details'), 'aria-expanded': 'false',
+      onClick: e => {
+        const details = row.querySelector('.library-details');
+        if (details) details.remove();
+        else row.appendChild(libraryDetails(clip));
+        e.currentTarget.setAttribute('aria-expanded', String(!details));
+      },
+    }),
+    trashAction(clip, true),
+  ]);
+  const row = el('div', { className: 'clip-entry' }, [select, actions]);
+  return row;
+}
+
+function renderLibrary(root) {
+  const list = el('div', { className: 'clip-list', dataset: { testid: 'clip-list' } });
+  if (state.clips.length) {
+    const search = el('input', {
+      type: 'search', className: 'field-input', value: state.librarySearch,
+      placeholder: t('library.search'), 'aria-label': t('library.search'),
+      dataset: { testid: 'library-search' },
+      onInput: e => {
+        state.librarySearch = e.target.value;
+        refresh();
+      },
+    });
+    const favorites = el('button', {
+      type: 'button', id: 'favorites-only', text: t('library.favorites'),
+      onClick: () => {
+        state.favoritesOnly = !state.favoritesOnly;
+        refresh();
+      },
+    });
+    root.appendChild(el('div', { className: 'library-filters' }, [search, favorites]));
+    function refresh() {
+      favorites.className = 'pill' + (state.favoritesOnly ? ' is-accent' : '');
+      favorites.setAttribute('aria-pressed', String(state.favoritesOnly));
+      const visible = state.clips.filter(matchesLibrary);
+      list.replaceChildren(...visible.map(libraryEntry));
+      if (!visible.length) {
+        list.appendChild(el('div', { className: 'palette-empty', role: 'status', text: t('library.noMatch') }));
+      }
+      const showPreview = visible.some(c => c.id === state.activeClipId);
+      root.querySelector('[data-testid="start-blind-btn"]').disabled = !showPreview;
+      const detail = root.querySelector('.stage1-detail');
+      if (detail) detail.hidden = !showPreview;
+    }
+    refresh();
+  } else {
+    if (state.unreadableClips.length) return;
+    list.appendChild(el('div', { className: 'palette-empty mono', text: t('stage1.noClips') }));
+  }
+  root.appendChild(list);
 }
 
 function renderStage1() {
@@ -2476,68 +2729,22 @@ function renderStage1() {
     ]),
   ]);
 
-  const clipList = el('div', {
-    className: 'clip-list',
-    dataset: { testid: 'clip-list' },
-  });
-
+  root.appendChild(head);
+  if (state.trash) root.appendChild(renderTrash());
+  if (showImportPanel) root.appendChild(buildYoutubeImportPanel());
   if (state.unreadableClips.length) {
-    clipList.appendChild(el('div', {
-      className: 'palette-empty',
-      role: 'status',
+    root.appendChild(el('div', {
+      className: 'muted-note', role: 'status',
       dataset: { testid: 'unreadable-clips' },
       text: t('stage1.unreadable', { ids: state.unreadableClips.join(', ') }),
     }));
   }
-  if (state.clips.length === 0 && !state.unreadableClips.length) {
-    clipList.appendChild(
-      el('div', { className: 'palette-empty mono', text: t('stage1.noClips') })
-    );
-  } else {
-    for (const c of state.clips) {
-      const isSelected = c.id === state.activeClipId;
-      const row = el('div', { className: 'clip-entry' });
-      row.appendChild(
-        el(
-          'button',
-          {
-            type: 'button',
-            className: `clip-row${isSelected ? ' is-selected' : ''}`,
-            'aria-current': String(isSelected),
-            dataset: { testid: `clip-item-${c.id}`, clipId: c.id },
-            onClick: () => selectClip(c.id),
-            onDblclick: () => selectClip(c.id, { autoStage: 2, autoPlay: true }),
-          },
-          [
-            el('div', { className: 'clip-row-main' }, [
-              el('span', { className: 'clip-row-title', text: c.title || c.id, title: c.title || c.id }),
-              el('span', { className: 'clip-row-source', text: c.source || t('stage1.defaultSource') }),
-            ]),
-            el('div', { className: 'clip-row-stats mono' }, [
-              c.kind ? el('span', { className: 'clip-kind-tag', text: translateClipKind(c.kind) }) : null,
-              el('span', { text: formatDurationShort(c.duration_ms) }),
-              el('span', { text: t('stage1.segCount', { count: c.segment_count ?? 0 }) }),
-              el('span', { text: t('stage1.spotCount', { count: c.blindspot_count ?? 0 }) }),
-            ]),
-          ]
-        )
-      );
-      row.appendChild(trashAction(c, true));
-      clipList.appendChild(row);
-    }
-  }
-
-  root.appendChild(head);
-  if (state.trash) root.appendChild(renderTrash());
-  if (showImportPanel) {
-    root.appendChild(buildYoutubeImportPanel());
-  }
-  root.appendChild(clipList);
+  renderLibrary(root);
 
   // Active Clip Detail: Segment timeline preview + Sub-Clip Slicer
   if (state.clip) {
     const segs = state.clip.segments || [];
-    const detail = el('div', { className: 'stage1-detail' });
+    const detail = el('div', { className: 'stage1-detail', hidden: !matchesLibrary(state.clip) });
 
     // Segment list panel (defaults to blind timestamps so Stage 1 never leaks Stage 2!)
     const segPanel = el('div', { className: 'panel' });
@@ -2647,7 +2854,7 @@ function renderStage1() {
       type: 'text',
       className: 'field-input',
       dataset: { testid: 'slice-title-input' },
-      placeholder: t('stage1.sliceTitlePlaceholder', { title: state.clip.title }),
+      placeholder: t('stage1.sliceTitlePlaceholder', { title: state.session.title(state.clip) }),
       value: state.sliceTitle,
       onInput: (e) => {
         state.ytImport.autoSelect = false;
@@ -2699,7 +2906,7 @@ async function handleCreateSlice() {
   if (!state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
   const startId = Math.min(state.sliceStartId, state.sliceEndId);
   const endId = Math.max(state.sliceStartId, state.sliceEndId);
-  const title = state.sliceTitle.trim() || `${state.clip.title} (#${startId}-#${endId})`;
+  const title = state.sliceTitle.trim() || `${state.session.title(state.clip)} (#${startId}-#${endId})`;
   const slugBase = String(state.clip.id || 'clip')
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
@@ -4897,9 +5104,9 @@ function buildPaletteCommands() {
     cmds.push({
       id: `clip-${c.id}`,
       group: t('palette.group.clip'),
-      label: t('palette.cmd.jumpClip', { title: c.title || c.id }),
+      label: t('palette.cmd.jumpClip', { title: state.session.title(c) }),
       shortcut: c.id === state.activeClipId ? t('palette.activeTag') : '',
-      searchTerms: `clip jump select 片段 精学片段 跳转 切换 ${c.title || ''} ${c.id} ${c.source || ''}`,
+      searchTerms: `clip jump select 片段 精学片段 跳转 切换 ${state.session.title(c)} ${c.title || ''} ${c.id} ${c.source || ''}`,
       run: () => selectClip(c.id),
     });
   }
@@ -5066,6 +5273,7 @@ function bindShellEvents() {
   });
   dom.cmdTrigger.addEventListener('click', () => (state.palette.open ? closePalette() : openPalette()));
 
+  dom.completion.addEventListener('change', changeProgress);
   dom.playToggleBtn.addEventListener('click', () => audio.togglePlayPause());
   dom.prevSegBtn.addEventListener('click', () => goToSegment(state.segmentIdx - 1));
   dom.nextSegBtn.addEventListener('click', () => goToSegment(state.segmentIdx + 1));
@@ -5170,6 +5378,7 @@ function bindGlobalKeyboard() {
       return;
     }
 
+    if (e.target === dom.completion && e.key === 'Tab') return;
     if (e.target === dom.readingSize || e.target.id === 'mic-input') {
       if (e.key === 'Tab' || (e.altKey && ['Alt', 'ArrowDown', 'ArrowUp'].includes(e.key))) return;
     }
@@ -5344,20 +5553,21 @@ function bindGlobalKeyboard() {
         return;
       }
       if (e.key === 'Enter' && e.target?.closest?.('button')) return;
-      if (e.key === 'Enter' && state.clip) {
+      if (e.key === 'Enter' && state.clip && matchesLibrary(state.clip)) {
         e.preventDefault();
         startBlindOnActiveClip();
         return;
       }
       if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && state.clips.length > 0) {
         e.preventDefault();
-        const curIdx = Math.max(
-          0,
-          state.clips.findIndex((c) => c.id === state.activeClipId)
-        );
+        const visible = state.clips.filter(matchesLibrary);
+        if (!visible.length) return;
+        const curIdx = visible.findIndex(c => c.id === state.activeClipId);
         const delta = e.key === 'ArrowDown' ? 1 : -1;
-        const nextIdx = (curIdx + delta + state.clips.length) % state.clips.length;
-        selectClip(state.clips[nextIdx].id);
+        const nextIdx = curIdx < 0
+          ? (delta < 0 ? visible.length - 1 : 0)
+          : (curIdx + delta + visible.length) % visible.length;
+        selectClip(visible[nextIdx].id);
       }
     }
   });

@@ -15,6 +15,7 @@ Run (uses Playwright's bundled Chromium unless PLAYWRIGHT_CHROMIUM_PATH is set):
 """
 
 from __future__ import annotations
+import base64
 import json
 import math
 import os
@@ -528,6 +529,147 @@ def clear_study_session(page) -> None:
     }""")
 
 
+def verify_library_switch(browser, base_url):
+    # The same host address can serve a different directory after a restart.
+    page = browser.new_page()
+    try:
+        first, second = (clip["id"] for clip in CLIP_FIXTURES)
+        index = base_url + "/api/clips"
+        previous = page.request.get(index).json()
+        previous["library_key"] = "old-library"
+        previous["clips"][1]["title"] = "Old library only"
+        detail = page.request.get(index + "/" + first).json()
+        detail["library_key"] = previous["library_key"]
+        page.route(index, lambda route: route.fulfill(json=previous), times=1)
+        page.route(index + "/" + first, lambda route: route.fulfill(json=detail), times=1)
+        page.goto(base_url, wait_until="networkidle")
+        neighbor = page.get_by_test_id("clip-item-" + second)
+        expect(neighbor).to_contain_text("Old library only")
+        page.get_by_test_id("favorite-" + second).click()
+        pending = []
+        page.route(index, pending.append, times=1)
+        with page.expect_request(index):
+            neighbor.click()
+        expect(page.get_by_test_id("favorite-" + second)).to_have_count(0)
+        expect(page.get_by_test_id("start-blind-btn")).to_have_count(0)
+        pending[0].continue_()
+        expect(neighbor).to_contain_text(CLIP_FIXTURES[1]["title"])
+        expect(page.locator("#topbar-clip-title")).to_have_text(CLIP_FIXTURES[0]["title"])
+        expect(page.get_by_test_id("favorite-" + second)).to_have_attribute("aria-pressed", "false")
+        old_star = "mora.study.v1.old-library.favorite." + second
+        assert page.evaluate("key => localStorage.getItem(key)", old_star) == "true"
+
+        # If the next restart interrupts the refresh, leave the old rows inaccessible.
+        page.route(index + "/" + first, lambda route: route.fulfill(json=detail), times=1)
+        page.route(index, lambda route: route.fulfill(status=503, json={}), times=1)
+        page.get_by_test_id("clip-item-" + first).click()
+        expect(page.locator("#topbar-clip-title")).to_have_text("本地服务未连接")
+        expect(neighbor).to_have_count(0)
+        expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
+    finally:
+        page.close()
+
+
+def verify_library(page, tmp_clips):
+    first, second = (clip["id"] for clip in CLIP_FIXTURES)
+    file = tmp_clips / first / "segments.json"
+    before = file.read_bytes()
+    remote = "https://example.invalid/remote.jpg"
+    requests = []
+    def block_remote(route):
+        requests.append(route.request.url)
+        route.abort()
+
+    page.route(remote, block_remote)
+    thumbnail = base64.b64encode((UI_DIR / "assets/favicon-32.png").read_bytes()).decode()
+
+    def with_metadata(route):
+        data = route.fetch().json()
+        for clip in data["clips"]:
+            if clip["id"] == first:
+                clip["youtube"] = {"channel": "City Radio", "thumbnail": remote,
+                                   "thumbnail_data": "data:image/png;base64," + thumbnail}
+            else:
+                clip["youtube"] = {"thumbnail_data": remote}
+        route.fulfill(json=data)
+
+    page.route("**/api/clips", with_metadata)
+    page.reload(wait_until="networkidle")
+    row = page.get_by_test_id("clip-item-" + first)
+    neighbor = page.get_by_test_id("clip-item-" + second)
+    search = page.get_by_test_id("library-search")
+    favorites = page.locator("#favorites-only")
+    star = page.get_by_test_id("favorite-" + first)
+    resume = page.get_by_test_id("resume-" + first)
+    expect(row).to_contain_text("City Radio · 0:13")
+    expect(row.locator("img")).to_have_js_property("naturalWidth", 32)
+    expect(neighbor.locator("img")).to_have_count(0)
+    search.fill("city radio")
+    expect(neighbor).to_have_count(0)
+    favorites.click()
+    expect(row).to_have_count(0)
+    expect(page.get_by_test_id("start-blind-btn")).to_be_disabled()
+    favorites.click()
+    search.fill("")
+    star.press("Enter")
+    favorites.click()
+    expect(row).to_be_visible()
+    expect(neighbor).to_have_count(0)
+    page.locator("#details-" + first).click()
+    title = page.get_by_test_id("title-" + first)
+    title.fill("  ")
+    title.press("Enter")
+    expect(title).to_be_visible()
+    title.fill("  Morning <practice>  ")
+    title.press("Enter")
+    expect(page.locator("#topbar-clip-title")).to_have_text("Morning <practice>")
+    expect(row).to_contain_text("Morning <practice>")
+    favorites.click()
+    resume.click()
+    expect(page.get_by_test_id("dictation-input")).to_be_visible()
+    page.keyboard.press("Alt+ArrowRight")
+    page.get_by_test_id("dictation-input").fill("library draft")
+    page.keyboard.press("Control+1")
+    expect(row).to_contain_text("00:02.8")
+    expect(row).to_contain_text("上次学习")
+    neighbor.click()
+    expect(neighbor).to_have_attribute("aria-current", "true")
+    page.reload(wait_until="networkidle")
+    expect(star).to_have_attribute("aria-pressed", "true")
+    expect(row).to_contain_text("Morning <practice>")
+    page.screenshot(path=SHOT_DIR / "library-zh.png")
+    page.set_viewport_size({"width": 1024, "height": 700})
+    page.get_by_test_id("locale-toggle").click()
+    page.locator("#details-" + first).click()
+    expect(page.locator("#info-" + first)).to_contain_text(CLIP_FIXTURES[0]["title"])
+    expect(resume).to_have_text("Resume")
+    assert page.locator("#stage-viewport").evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.screenshot(path=SHOT_DIR / "library-details-en.png")
+    page.get_by_test_id("locale-toggle").click()
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.get_by_test_id("trash-" + first).click()
+    expect(row).to_have_count(0)
+    page.get_by_test_id("toggle-trash").click()
+    expect(page.get_by_test_id("trash-list")).to_contain_text("Morning <practice>")
+    page.get_by_test_id("restore-" + first).click()
+    expect(star).to_have_attribute("aria-pressed", "true")
+    expect(row).to_have_attribute("aria-current", "true")
+    assert file.read_bytes() == before
+    resume.click()
+    expect(page.get_by_test_id("segment-counter")).to_have_text("02/04")
+    expect(page.get_by_test_id("dictation-input")).to_have_value("library draft")
+    assert SEG2_TEXT not in page.locator("#stage-viewport").inner_text()
+    page.keyboard.press("Control+4")
+    page.keyboard.press("Control+1")
+    resume.click()
+    expect(page.get_by_test_id("stage-view-4")).to_be_visible()
+    assert SEG2_TEXT not in page.locator("#stage-viewport").inner_text()
+    assert not requests
+    page.unroute("**/api/clips", with_metadata)
+    page.unroute(remote)
+    clear_study_session(page)
+
+
 def verify_draft_after_list_failure(browser, base_url: str) -> None:
     # Start with no cached library identity. Both the startup and post-import lists fail.
     page = browser.new_page()
@@ -555,6 +697,55 @@ def verify_draft_after_list_failure(browser, base_url: str) -> None:
         page.close()
 
 
+def verify_progress(browser, base_url: str) -> None:
+    page = browser.new_page(viewport={"width": 1024, "height": 768})
+    try:
+        page.goto(base_url, wait_until="networkidle")
+        check = page.get_by_test_id("segment-complete")
+        count = page.get_by_test_id("stage-count")
+        expect(check).to_be_hidden()
+        for stage in (2, 3, 4):
+            page.keyboard.press(f"Control+{stage}")
+            expect(check).not_to_be_checked()
+            expect(count).to_have_text("0/4 · 0%")
+            check.check()
+            expect(count).to_have_text("1/4 · 25%")
+        page.screenshot(path=SHOT_DIR / "progress-recite.png")
+
+        page.reload(wait_until="networkidle")
+        expect(check).to_be_checked()
+        page.get_by_test_id("locale-toggle").click()
+        expect(page.get_by_text("Segment complete", exact=True)).to_be_visible()
+        page.get_by_test_id("next-seg-btn").click()
+        expect(check).not_to_be_checked()
+        expect(count).to_have_text("1/4 · 25%")
+        page.get_by_test_id("prev-seg-btn").click()
+        expect(check).to_be_checked()
+        page.keyboard.press("Control+1")
+        row = page.get_by_test_id("clip-item-" + CLIP_FIXTURES[0]["id"])
+        expect(row.locator(".clip-progress")).to_have_text(
+            "Blind 1/4 · 25% Deep 1/4 · 25% Recite 1/4 · 25%"
+        )
+        page.screenshot(path=SHOT_DIR / "progress-library.png")
+
+        # A failed write must leave the confirmed state intact.
+        page.keyboard.press("Control+2")
+        page.route("**/progress", lambda r: r.fulfill(status=503), times=1)
+        check.click()
+        expect(page.get_by_test_id("status-message")).to_contain_text("Couldn’t save progress")
+        for stage in (2, 3, 4):
+            page.keyboard.press(f"Control+{stage}")
+            expect(check).to_be_checked()
+            check.uncheck()
+            expect(count).to_have_text("0/4 · 0%")
+        page.keyboard.press("Control+1")
+        expect(row.locator(".clip-progress")).to_have_text(
+            "Blind 0/4 · 0% Deep 0/4 · 0% Recite 0/4 · 0%"
+        )
+    finally:
+        page.close()
+
+
 def verify_slice_during_import(page, base_url: str) -> None:
     original, imported = CLIP_FIXTURES
     metadata = {"video_id": "fictclip004", "title": imported["title"], "duration_sec": 90}
@@ -564,6 +755,7 @@ def verify_slice_during_import(page, base_url: str) -> None:
     # Each edit must cancel auto-selection on its own. Use real, loadable clip
     # details so a mistaken switch cannot be masked by a failed clip request.
     for edit in ("start", "end", "title", "late-title", "empty", "stale-list", "bad-detail"):
+        clear_study_session(page)
         clips = [] if edit == "empty" else [original]
         page.route("**/api/clips", lambda route: route.fulfill(json={"clips": clips}), times=1)
         page.goto(base_url)
@@ -837,6 +1029,7 @@ def verify_microphone(page, base_url: str) -> None:
     assert analysis.value.request.sizes()["requestBodySize"] == 240 * SAMPLE_RATE * 4 < 16 * 1024**2
     expect(record).to_be_enabled()
     expect(page.locator("#playback-self-btn")).to_be_enabled()
+    expect(page.get_by_test_id("segment-complete")).not_to_be_checked()
 
 
 def verify_microphone_input(browser, base_url: str, console_errors: list[str], page_errors: list[str]) -> None:
@@ -1225,6 +1418,9 @@ def main() -> None:
             expect(page.get_by_test_id("unreadable-clips")).to_have_count(0)
             expect(page.get_by_test_id("clip-item-" + CLIP_FIXTURES[1]["id"])).to_be_visible()
 
+            verify_library_switch(browser, base_url)
+            verify_library(page, tmp_clips)
+            verify_progress(browser, base_url)
             verify_draft_after_list_failure(browser, base_url)
             verify_slice_during_import(page, base_url)
             clear_study_session(page)
@@ -1414,6 +1610,9 @@ def main() -> None:
                 assert notes_file.read_bytes() == original_notes
             expect(page.get_by_test_id("status-message")).to_contain_text("听写通过")
 
+            expect(page.get_by_test_id("segment-complete")).not_to_be_checked()
+            expect(page.get_by_test_id("stage-count")).to_have_text("0/4 · 0%")
+
             # Soft-gate unlock resets on Alt+ArrowRight
             page.keyboard.press("Alt+u")
             page.wait_for_function(
@@ -1439,6 +1638,7 @@ def main() -> None:
                 "() => (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('习语') || (document.querySelector('[data-testid=\"coach-notes\"]')?.innerText || '').includes('语速')",
                 timeout=3000,
             )
+            expect(page.get_by_test_id("segment-complete")).not_to_be_checked()
             expect(page.locator(".deep-active-text")).to_have_css("font-size", "29px")
             expect(page.locator(".weak-form-note").first).to_have_css("font-size", "16px")
             wf_cards = page.locator('[data-testid="coach-weak-forms"] .weak-form-phrase').all_inner_texts()

@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+mod progress;
+pub use progress::ClipProgress;
 mod trash;
 pub use trash::{TrashItem, TrashedClip};
 
@@ -59,6 +61,8 @@ impl ClipStore {
         if !self.clips_root.try_exists()? {
             return Ok(listing);
         }
+        // A damaged progress file must not hide the library.
+        let marks = self.read_marks().ok();
         for entry in fs::read_dir(&self.clips_root)? {
             let entry = entry?;
             let path = entry.path();
@@ -77,7 +81,9 @@ impl ClipStore {
             // A partial write in one directory must not hide unrelated lessons.
             match self.load_clip(&id).and_then(|detail| {
                 let (notes, _) = self.read_blindspots(&id, &detail.title)?;
-                Ok(detail.to_meta(notes.len()))
+                let mut meta = detail.to_meta(notes.len());
+                meta.progress = marks.as_ref().map(|m| self.progress_for(&detail, m).summary);
+                Ok(meta)
             }) {
                 Ok(meta) if meta.id == id && path.join("audio.wav").is_file() => {
                     listing.clips.push(meta);
@@ -347,6 +353,7 @@ impl ClipStore {
             .iter()
             .enumerate()
             .map(|(i, seg)| Segment {
+                revision: seg.revision,
                 id: (i + 1) as u32,
                 original_start_ms: seg.original_start_ms.saturating_sub(base_start_ms),
                 original_end_ms: seg.original_end_ms.saturating_sub(base_start_ms),
@@ -365,7 +372,12 @@ impl ClipStore {
             }
         }
 
+        let mut origin = self.segment_origin(&parent);
+        origin.offset_ms = origin.offset_ms.checked_add(base_start_ms)
+            .ok_or_else(|| CoreError::InvalidParameter("invalid source offset".into()))?;
         let new_detail = ClipDetail {
+            origin: Some(origin),
+            transcript_complete: parent.transcript_complete,
             youtube: None,
             words: parent.words.iter()
                 .filter(|word| word.start_ms >= base_start_ms && word.end_ms <= window.end_ms)
@@ -423,7 +435,9 @@ impl ClipStore {
             return Err(CoreError::Io(err.to_string()));
         }
 
-        Ok(new_detail.to_meta(0))
+        let mut meta = new_detail.to_meta(0);
+        meta.progress = self.progress(&new_detail).ok().map(|p| p.summary);
+        Ok(meta)
     }
 
     fn lock_blindspots(&self, id: &ClipId) -> Result<(File, File), CoreError> {
@@ -617,6 +631,8 @@ mod tests {
         fs::write(clip_dir.join("audio.wav"), encode_wav_16bit(&samples, sr)).unwrap();
 
         let detail = ClipDetail {
+            origin: None,
+            transcript_complete: true,
             youtube: None,
             words: vec![],
             id: ClipId::parse(id).unwrap(),
@@ -627,6 +643,7 @@ mod tests {
             proper_nouns: vec!["Robin".into()],
             segments: vec![
                 Segment {
+                    revision: 0,
                     id: 1,
                     original_start_ms: 0,
                     original_end_ms: 1500,
@@ -635,6 +652,7 @@ mod tests {
                     text: "for having me.".into(),
                 },
                 Segment {
+                    revision: 0,
                     id: 2,
                     original_start_ms: 2000,
                     original_end_ms: 4000,
@@ -643,6 +661,7 @@ mod tests {
                     text: "There's something so demoralizing about that attitude.".into(),
                 },
                 Segment {
+                    revision: 0,
                     id: 3,
                     original_start_ms: 4400,
                     original_end_ms: 5800,
@@ -1031,6 +1050,175 @@ mod tests {
             }
         }
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn completion_follows_rebased_slices_and_survives_restart_and_restore() {
+        use crate::model::StudyStage::*;
+        let (dir, store) = make_temp_store("progress-slice");
+        seed_test_clip(&dir, "source");
+        let source = ClipId::parse("source").unwrap();
+        let left = ClipId::parse("left").unwrap();
+        let right = ClipId::parse("right").unwrap();
+        let nested = ClipId::parse("nested").unwrap();
+        store.slice_subclip(&source, &left, "First", 1, 2).unwrap();
+        store.slice_subclip(&source, &right, "Second", 2, 3).unwrap();
+        store.slice_subclip(&right, &nested, "One", 1, 1).unwrap();
+
+        let progress = |store: &ClipStore, id: &ClipId| {
+            store.progress(&store.load_clip(id).unwrap()).unwrap()
+        };
+        let key = progress(&store, &source).keys[1].clone();
+        assert_eq!(progress(&store, &left).keys[1], key);
+        assert_eq!(progress(&store, &right).keys[0], key);
+        assert_eq!(progress(&store, &nested).keys[0], key);
+        for id in [&left, &right, &source] {
+            store.set_complete(id, &key, BlindDictation, true).unwrap();
+        }
+        store.set_complete(&nested, &key, DeepUnderstanding, true).unwrap();
+        assert_eq!(progress(&store, &source).summary.blind_dictation, 1);
+        let mut renamed = store.load_clip(&source).unwrap();
+        renamed.title = "Renamed".into();
+        fs::write(dir.join("source/segments.json"), serde_json::to_vec(&renamed).unwrap()).unwrap();
+
+        // Recreate a slice written before origin tracking.
+        let mut legacy = store.load_clip(&right).unwrap();
+        legacy.origin = None;
+        fs::write(dir.join("right/segments.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        store.set_trashed(&source, true).unwrap();
+        let restarted = ClipStore::new(&dir);
+        let descriptor = dir.join("right/segments.json");
+        let original = fs::metadata(&descriptor).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&descriptor, read_only).unwrap();
+        assert_eq!(progress(&restarted, &right).summary.blind_dictation, 1);
+        assert!(restarted.load_clip(&right).unwrap().origin.is_none());
+        fs::set_permissions(&descriptor, original).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| assert_eq!(progress(&restarted, &right).summary.blind_dictation, 1));
+            }
+        });
+        assert!(restarted.load_clip(&right).unwrap().origin.is_some());
+        assert!(restarted.set_complete(&source, &key, DeepUnderstanding, false).is_err());
+        restarted.set_complete(&right, &key, BlindDictation, false).unwrap();
+        restarted.set_trashed(&source, false).unwrap();
+        let summary = progress(&restarted, &source).summary;
+        assert_eq!(summary.total, Some(3));
+        assert_eq!(summary.blind_dictation, 0);
+        assert_eq!(summary.deep_understanding, 1);
+        assert_eq!(summary.extreme_recitation, 0);
+        for meta in restarted.list_clips().unwrap().clips {
+            assert_eq!(meta.progress.unwrap().deep_understanding, 1);
+        }
+
+        // A later lookalike must not detach an already identified slice.
+        seed_test_clip(&dir, "unrelated");
+        assert_eq!(progress(&restarted, &right).summary.deep_understanding, 1);
+        assert_eq!(progress(&restarted, &nested).summary.deep_understanding, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_slice_keeps_origin_after_parent_deletion_and_restarts() {
+        use crate::model::StudyStage::BlindDictation;
+        let (dir, store) = make_temp_store("legacy-origin");
+        seed_test_clip(&dir, "source");
+        let source = ClipId::parse("source").unwrap();
+        let child = ClipId::parse("child").unwrap();
+        store.slice_subclip(&source, &child, "Second", 2, 3).unwrap();
+        let descriptor = dir.join("child/segments.json");
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+        let origin = legacy.as_object_mut().unwrap().remove("origin").unwrap();
+        legacy["extra"] = serde_json::json!({"words": ["preserved"]});
+        let original = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&descriptor, &original).unwrap();
+
+        let snapshot = store.load_clip(&child).unwrap();
+        store.list_clips().unwrap();
+        let key = store.progress(&snapshot).unwrap().keys[0].clone();
+        assert_eq!(fs::read(&descriptor).unwrap(), original);
+        store.set_complete(&child, &key, BlindDictation, true).unwrap();
+        store.set_trashed(&source, true).unwrap();
+        store.empty_trash(confirmation(&store)).unwrap();
+
+        let restarted = ClipStore::new(&dir);
+        let reopened = restarted.load_clip(&child).unwrap();
+        let progress = restarted.progress(&reopened).unwrap();
+        assert_eq!(progress.keys[0], key);
+        assert_eq!(progress.summary.blind_dictation, 1);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+        assert_eq!(saved["origin"], origin);
+        assert_eq!(saved["extra"], legacy["extra"]);
+        restarted.set_complete(&child, &key, BlindDictation, false).unwrap();
+        let clips = ClipStore::new(&dir).list_clips().unwrap().clips;
+        assert_eq!(clips[0].progress.as_ref().unwrap().blind_dictation, 0);
+
+        // An old window can still see a matching parent and its mark. It must
+        // never write the inferred origin into a newly imported clip.
+        seed_test_clip(&dir, "source");
+        restarted.set_complete(&source, &key, BlindDictation, true).unwrap();
+        restarted.set_trashed(&child, true).unwrap();
+        restarted.empty_trash(confirmation(&restarted)).unwrap();
+        seed_test_clip(&dir, "child");
+        let replacement = fs::read(&descriptor).unwrap();
+        assert_eq!(store.progress(&snapshot).unwrap().summary.blind_dictation, 1);
+        assert!(store.set_complete(&child, &key, BlindDictation, true).is_err());
+        assert_eq!(fs::read(&descriptor).unwrap(), replacement);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn completion_distinguishes_revisions_but_ignores_numbers_and_padding() {
+        use crate::model::{SegmentOrigin, StudyStage::*};
+        let (dir, store) = make_temp_store("progress-identity");
+        seed_test_clip(&dir, "interview");
+        let id = ClipId::parse("interview").unwrap();
+        let mut clip = store.load_clip(&id).unwrap();
+        let save = |clip: &ClipDetail| {
+            fs::write(dir.join("interview/segments.json"), serde_json::to_vec(clip).unwrap()).unwrap();
+        };
+        clip.origin = Some(SegmentOrigin { source_id: "youtube:abc".into(), offset_ms: 60000 });
+        clip.transcript_complete = false;
+        save(&clip);
+        let key = store.progress(&clip).unwrap().keys[0].clone();
+        assert!(store.set_complete(&id, &key, SelectClip, true).is_err());
+        let saved = store.set_complete(&id, &key, ExtremeRecitation, true).unwrap();
+        assert_eq!(saved.summary.total, None);
+        assert_eq!(saved.summary.extreme_recitation, 1);
+
+        let mut moved = clip.segments[0].clone();
+        moved.id = 42;
+        moved.padded_end_ms += 1;
+        clip.segments.push(moved);
+        clip.transcript_complete = true;
+        let duplicate = store.progress(&clip).unwrap().summary;
+        assert_eq!(duplicate.total, Some(3));
+        assert_eq!(duplicate.extreme_recitation, 1);
+        clip.segments.remove(0);
+        for change in 0..6 {
+            let mut updated = clip.clone();
+            let last = updated.segments.last_mut().unwrap();
+            match change {
+                0 => last.text.push('!'),
+                1 => last.original_end_ms -= 1,
+                2 => last.original_start_ms += 1,
+                3 => last.revision += 1,
+                4 => updated.origin.as_mut().unwrap().source_id = "youtube:ABC".into(),
+                _ => updated.origin.as_mut().unwrap().offset_ms += 1,
+            }
+            save(&updated);
+            assert_eq!(store.progress(&updated).unwrap().summary.extreme_recitation, 0);
+            assert!(store.set_complete(&id, &key, ExtremeRecitation, false).is_err());
+        }
+        save(&clip);
+        assert_eq!(store.progress(&clip).unwrap().summary.extreme_recitation, 1);
+        fs::write(dir.join(".mora-progress-v1.json"), b"{").unwrap();
+        assert!(store.set_complete(&id, &key, ExtremeRecitation, false).is_err());
+        assert!(store.list_clips().unwrap().clips[0].progress.is_none());
+        assert_eq!(fs::read(dir.join(".mora-progress-v1.json")).unwrap(), b"{");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

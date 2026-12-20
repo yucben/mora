@@ -119,7 +119,7 @@ impl<'de> Deserialize<'de> for ClipId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum StudyStage {
     #[serde(alias = "select_clip")]
     SelectClip,
@@ -149,6 +149,8 @@ pub struct LoopWindow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
+    #[serde(default)]
+    pub revision: u32,
     pub id: u32,
     pub original_start_ms: u32,
     pub original_end_ms: u32,
@@ -195,6 +197,14 @@ pub fn compute_loop_window(
     Some(LoopWindow { start_ms, end_ms })
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProgressSummary {
+    pub total: Option<usize>,
+    pub blind_dictation: usize,
+    pub deep_understanding: usize,
+    pub extreme_recitation: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChapterInfo {
     pub title: String,
@@ -226,6 +236,8 @@ pub struct TimedWord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipMeta {
+    #[serde(default)]
+    pub progress: Option<ProgressSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube: Option<YoutubeSource>,
     pub id: ClipId,
@@ -238,7 +250,21 @@ pub struct ClipMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentOrigin {
+    pub source_id: String,
+    pub offset_ms: u32,
+}
+
+fn complete() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipDetail {
+    #[serde(default)]
+    pub origin: Option<SegmentOrigin>,
+    #[serde(default = "complete")]
+    pub transcript_complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube: Option<YoutubeSource>,
     pub id: ClipId,
@@ -256,6 +282,7 @@ pub struct ClipDetail {
 impl ClipDetail {
     pub fn to_meta(&self, blindspot_count: usize) -> ClipMeta {
         ClipMeta {
+            progress: None,
             youtube: self.youtube.clone(),
             id: self.id.clone(),
             title: self.title.clone(),
