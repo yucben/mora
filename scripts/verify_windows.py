@@ -6,6 +6,7 @@ import hashlib
 import json
 import urllib.request
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -122,6 +123,41 @@ def exercise(playwright, exe, profile, restart):
                 expect(test("fluency-metrics")).to_be_visible(timeout=10000)
                 test("playback-self-btn").click()
                 page.wait_for_selector("#playback-self-btn.btn-primary", timeout=2000)
+
+                mic_input = test("mic-input")
+                expect(mic_input).to_be_visible(timeout=10000)
+                devices = mic_input.locator("option[value]:not([value=''])")
+                expect(devices.first).to_be_attached(timeout=10000)
+                chosen = devices.first.get_attribute("value")
+                assert chosen, "No concrete microphone device exposed"
+                mic_input.select_option(chosen)
+                expect(mic_input).to_have_value(chosen)
+                page.evaluate("""() => {
+                    const media = navigator.mediaDevices, gum = media.getUserMedia.bind(media);
+                    window.__moraMute = false;
+                    media.getUserMedia = async (constraints) => {
+                        const stream = await gum(constraints), track = stream.getAudioTracks()[0];
+                        window.__moraDevice = track.getSettings().deviceId;
+                        if (window.__moraMute) track.enabled = false;
+                        return stream;
+                    };
+                }""")
+                record, level = test("record-btn"), test("mic-level")
+                record.click()
+                expect(record).to_have_class(re.compile(r".*btn-danger-active.*"), timeout=8000)
+                assert page.evaluate("window.__moraDevice") == chosen
+                expect(level).to_have_attribute("aria-valuenow", re.compile(r"^([1-9]\d?|100)$"), timeout=10000)
+                page.wait_for_timeout(1800)
+                record.click()
+                expect(test("fluency-metrics")).to_be_visible(timeout=10000)
+                page.evaluate("() => { window.__moraMute = true; }")
+                record.click()
+                expect(record).to_have_class(re.compile(r".*btn-danger-active.*"), timeout=8000)
+                expect(level).to_have_attribute("aria-valuenow", "0", timeout=10000)
+                page.wait_for_timeout(1800)
+                record.click()
+                expect(test("mic-issue")).to_be_visible(timeout=10000)
+                expect(test("fluency-metrics")).to_have_count(0)
             # Exercise the installed Rust-to-worker route without depending on
             # a public video remaining available in CI. No probe result is needed.
             if not restart:
