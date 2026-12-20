@@ -31,6 +31,8 @@ cargo build --workspace --release --locked
 3. Select **Probe**, then **Save to Library**. Mora saves the full audio and transcript. Check **Also save video** to keep a local MP4. A timestamped link to the same video opens the saved material. Restore videos from **Trash** to use them again. The first run downloads worker dependencies and the `base.en` model.
 4. Select the clip and press `Ctrl+2` to start dictation. Press `Tab` to replay a segment and `Enter` to check your answer. Use `Ctrl+3` for explanations and `Ctrl+4` for recitation. Allow microphone access when you record.
 
+Start when the first segments appear. Transcription continues in the background. Under **Practice range**, choose a chapter or enter start and end times. To jump to minute 50, enter `50:00` and choose **Continue from start time**. Mora finishes the current batch, then prioritizes the requested passage. Each range keeps its own position and draft.
+
 Check **Segment complete** above the player when you finish a segment. Clear the check to undo it. Blind Dictation, Deep Understanding and Extreme Recitation each have their own marks. Overlapping clips cut from the same source share those marks. Each segment counts once per stage. Include `clips/.mora-progress-v1.json` in your backup.
 
 In **Select** (`Ctrl+1`), search the Study Library by title, channel or source. Star a clip to find it under **Favorites only**. Open **Details** to rename it, or choose **Resume** to return to its last practice stage and sentence.
@@ -41,15 +43,27 @@ The browser version stores clips, transcripts and study notes under `data/clips/
 
 If the input meter stays flat while you speak, stop recording and select your microphone in Recite. Press `Alt+R` to try again. Mora remembers your choice and leaves the system default unchanged. If the microphone goes offline, reconnect it or choose another input. Mora skips fluency scoring for silent recordings.
 
+## Dictionary and optional AI coaching
+
+In Deep Understanding, click a word to see its base form, American pronunciation and meanings offline. Mora uses bundled recordings where available and can use a local US English voice for other words. Select a phrase to replay it when the recording has unambiguous word timings.
+
+Open **Settings → AI coach settings** to choose the teaching language, enter an OpenAI-compatible gateway, model and API key, then enable coaching for this session. Opening Deep Understanding sends the current segment and the next two with nearby text to the gateway. Select English text for translation, grammar or follow-up questions. Questions include the selection, lesson and relevant conversation. Choose **Explain full clip** to request the whole transcript.
+
+In Blind Dictation and Extreme Recitation, **Show translation** reveals the translation for ten seconds. If coaching is on and no translation is available locally, Mora requests a lesson for that sentence. Gateway fees may apply. Disabling coaching or quitting the host clears the key. Saved lessons remain available offline.
+
 ## Study Notes
 
-In Deep Understanding (`Ctrl+3`), select an expression in the active segment and press `Ctrl+S`. With no selection, the same shortcut saves the sentence. The note includes the source, playback position, sentence audio and any available translation.
+In Deep Understanding (`Ctrl+3`), select an expression in the active segment and press `Ctrl+S`. With no selection, the same shortcut saves the sentence. Choose which translations, explanations and replies to save. Notes from recordings include the source, playback position and sentence audio. Generated examples are text only.
 
-Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Each saved note has its own audio copy in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio.
+Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Mora keeps note audio in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio.
 
 Open **Trash** in **Select** to restore a clip. Choosing **Empty Trash** and confirming permanently deletes the clips in Trash. Your Study Notes and their audio stay available. Mora moves older blind spot records to `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`.
 
 Mora clears drafts, saved positions, favorites and custom titles for deleted clips only in the current library and browser or desktop profile. It keeps drafts that changed during deletion and leaves saved drafts in place if it cannot read local storage.
+
+## Storage
+
+Open Settings in the library to see the size of saved content and Trash. The desktop app also lets you clear temporary import files or remove the English speech model after a lookup or import finishes. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
 
 ## Keyboard shortcuts
 
@@ -78,9 +92,12 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 uv run --with numpy python3 -m unittest scripts/test_ingest_worker.py
 node --check ui/i18n.js
 node --check ui/app.js
+node --test scripts/test*.mjs
 uv run --with playwright playwright install chromium
 uv run --with playwright python3 scripts/verify_e2e.py
 uv run --with playwright python3 scripts/verify_notes.py
+uv run --with playwright --with numpy python3 scripts/verify_transcription.py
+uv run --with playwright python3 scripts/verify_question_sources.py
 ```
 
 ## Project layout
@@ -97,6 +114,4 @@ Mora is licensed under the [GNU General Public License, version 3 only](LICENSE)
 
 Geist and Geist Mono are distributed under the [SIL Open Font License 1.1](ui/fonts/OFL.txt).
 
-### Storage
-
-Open Settings in the library to see the size of saved content and Trash. The desktop app also lets you clear temporary import files or remove the English speech model after a lookup or import finishes. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
+[Dictionary, pronunciation and recording credits](ui/assets/dictionary.txt)
