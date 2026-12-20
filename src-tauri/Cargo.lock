@@ -1666,6 +1666,7 @@ dependencies = [
  "study-host",
  "tauri",
  "tauri-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -14,7 +14,7 @@ Mora assumes learners already know the basics of English pronunciation. A learne
 
 - Show a natural Chinese translation by default in **Deep Understanding**. In **Blind Dictation** and **Extreme Recitation**, reveal the translation only on request for the current segment. Learners can expand phrase correspondences, word senses, literal readings, and relevant cultural context.
 - Cover the complete sentence structure. Keep simple clauses brief and explain how the parts of a complex sentence fit together. Use everyday language before introducing grammatical labels. Vary one part of a worked example to show how the meaning changes.
-- Pair a word's American English audio and phonetic transcription with playback of the original sentence. Explain weak forms, linking, and stress where they help the learner recognize familiar words.
+- Show the US phonetic transcription and offer playback of the original sentence. Explain weak forms, linking, and stress where they help the learner recognize familiar words.
 
 For example, compare *to* pronounced /tuː/ on its own with a possible weak form /tə/ in *I want to go*. A text-only coach can suggest what to listen for. The learner can replay the clip to hear which pronunciation the speaker used.
 
@@ -22,9 +22,9 @@ Phonetic symbols serve as a quick reference beside a word. Standalone phonetics 
 
 ## Looking up words and phrases
 
-Clicking a word opens a short explanation near the word. In “I was running late”, selecting *running* should explain *running late* first. Include the base form *run*, American pronunciation, and phonetic transcription. Further senses, detailed explanations, and follow-up questions open in the side panel.
+Clicking a word opens a short explanation near the word. In “I was running late”, selecting *running* should explain *running late* first. Include the base form *run* and US phonetic transcription. Expand additional senses in the word card and offer follow-up questions directly.
 
-Bundle a text dictionary so basic lookup works offline without a model. Distinguish dictionary senses from an explanation of the word in this particular sentence. For an isolated word, prefer a licensed recording of an American English speaker and fall back to a system American English voice when available. Keep this reference separate from playback of the original speaker.
+Bundle a text dictionary so basic lookup works offline without a model. Distinguish dictionary senses from an explanation of the word in this particular sentence. On request, open the English–Simplified Chinese entry in Cambridge Dictionary in the browser. Pass only the word. Keep the dictionary credits in Settings.
 
 Learners can select any span of visible English text in the lesson to translate it, examine the grammar, ask a follow-up question, or save a [study note](0007-learner-controlled-review.md). Offer playback of the selected words when they correspond to a timed passage in the original recording. An example invented by the coach has no original recording.
 

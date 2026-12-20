@@ -45,7 +45,7 @@ If the input meter stays flat while you speak, stop recording and select your mi
 
 ## Dictionary and optional AI coaching
 
-In Deep Understanding, click a word to see its base form, American pronunciation and meanings offline. Mora uses bundled recordings where available and can use a local US English voice for other words. Select a phrase to replay it when the recording has unambiguous word timings.
+In Deep Understanding, click a word to see its base form, US phonetic transcription and Chinese meanings offline. Choose **Cambridge Dictionary ↗** to open the English–Chinese entry in your browser. The link contains only the lookup word. Choose **Replay segment** to hear the original audio. Select a phrase to replay it when the recording has unambiguous word timings.
 
 Open **Settings → AI coach settings** to choose the teaching language, enter an OpenAI-compatible gateway, model and API key, then enable coaching for this session. Opening Deep Understanding sends the current segment and the next two with nearby text to the gateway. Select English text for translation, grammar or follow-up questions. Questions include the selection, lesson and relevant conversation. Choose **Explain full clip** to request the whole transcript.
 
@@ -119,4 +119,4 @@ Mora is licensed under the [GNU General Public License, version 3 only](LICENSE)
 
 Geist and Geist Mono are distributed under the [SIL Open Font License 1.1](ui/fonts/OFL.txt).
 
-[Dictionary, pronunciation and recording credits](ui/assets/dictionary.txt)
+[Dictionary and phonetic transcription credits](ui/assets/dictionary.txt)

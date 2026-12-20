@@ -5,7 +5,7 @@ import { showStorage } from './storage.js';
 
 import { lessonSelection, selectionWindow, neighborSource, inSentence } from './context.js';
 import { questionPanel } from './questions.js';
-import { attachDictionary, stopWord } from './word-card.js';
+import { attachDictionary } from './word-card.js';
 import { showStudyNotes } from './notes.js';
 import {
   getLocale,
@@ -548,7 +548,6 @@ class AudioEngine {
   }
 
   stopNative(resetOffset = false) {
-    stopWord();
     // A play request may still be resuming the context, fetching or decoding.
     this.playSeq++;
     if (this.source) {
@@ -2745,7 +2744,6 @@ function hideTranslation() {
 
 function renderStageContent() {
   hideTranslation();
-  stopWord();
   const prevChaptersScroll =
     state.stage === 1
       ? document.querySelector('[data-testid="yt-chapters-list"]')?.scrollTop ?? null

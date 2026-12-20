@@ -1,7 +1,5 @@
-import { lookupWord, pronounce, stopWord } from './dictionary.js';
+import { lookupWord } from './dictionary.js';
 import { t } from './i18n.js';
-
-export { stopWord };
 
 const message = key => t('dictionary.' + key);
 
@@ -16,7 +14,7 @@ function clickedWord(event, block) {
   const range = document.createRange();
   if (node?.nodeType !== Node.TEXT_NODE || !block.contains(node)) return null;
   for (const pos of [offset, offset - 1]) {
-    if (pos < 0 || pos >= node.length || !/[a-z'’]/i.test(node.data[pos])) continue;
+    if (pos < 0 || pos >= node.length || !/[a-z'’‑-]/i.test(node.data[pos])) continue;
     range.setStart(node, pos);
     range.setEnd(node, pos + 1);
     const bounds = range.getBoundingClientRect();
@@ -37,8 +35,6 @@ function place(card, bounds) {
 }
 
 export function attachDictionary(root, { el, audio, onQuestion }) {
-  // Let WebView2 enumerate local voices before the first playback request.
-  window.speechSynthesis?.getVoices();
   const card = el('aside', {
     className: 'word-card', popover: 'auto', dataset: { testid: 'word-card' },
     'aria-label': message('senses'),
@@ -47,7 +43,6 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
   let version = 0;
   card.addEventListener('beforetoggle', event => {
     if (event.newState === 'closed') {
-      stopWord();
       version++;
       card.replaceChildren();
     }
@@ -74,20 +69,14 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
     }
     if (current !== version || !block.isConnected || !window.getSelection().isCollapsed) return;
 
-    const { word, lemma, ipa, lemmaIpa, senses, surfaceSenses, phrase, start } = result;
-    const status = el('div', { role: 'status', className: 'muted-note' });
+    const { word, lemma, ipa, lemmaIpa, senses, inflected, surfaceSenses, phrase, start } = result;
     const button = (name, onClick) => el('button', {
       type: 'button', className: 'btn', text: message(name), onClick,
       dataset: { testid: 'word-' + name },
     });
-    const listen = text => {
-      audio.stopAll();
-      pronounce(text, source => { status.textContent = message(source); });
-    };
     const line = (label, text) => el('div', {}, [
       el('span', { className: 'muted-note', text: message(label) + '　' }), text,
     ]);
-    const inflected = lemma && lemma !== word.toLowerCase().replaceAll('’', "'");
     const more = el('div', { hidden: true, className: 'word-more' }, [
       ...senses.slice(1).map(text => el('div', { text })),
       ...(surfaceSenses.length ? [el('strong', { text: word }), ...surfaceSenses.map(text => el('div', { text }))] : []),
@@ -120,13 +109,15 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
       ]));
       card.append(senses.length ? line('senses', senses[0]) : message('missing'), more);
       card.append(el('div', { className: 'section-head-actions' }, [
-        button('play', () => listen(word)),
-        !example ? button('replay', () => {
-          status.textContent = '';
-          audio.replay();
-        }) : null,
+        el('a', {
+          className: 'btn', text: message('cambridge'), dataset: { testid: 'word-cambridge' },
+          onClick: () => audio.stopNative(false),
+          onAuxClick: event => { if (event.button === 1) audio.stopNative(false); },
+          href: result.cambridgeUrl, target: '_blank', rel: 'noopener noreferrer',
+        }),
+        !example ? button('replay', () => audio.replay()) : null,
         expand, question,
-      ]), status);
+      ]));
     }
     card.showPopover();
     place(card, hit.bounds);
