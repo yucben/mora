@@ -1435,7 +1435,7 @@ async function selectClip(clipId, opts = {}) {
     } else if (opts.autoStage) {
       state.stage = opts.autoStage;
     }
-    rememberPosition();
+    if (opts.remember !== false) rememberPosition();
 
     renderAll();
     if (state.stage === 4) void refreshMicInputs();
@@ -2416,7 +2416,8 @@ async function removeFromLibrary(ids) {
     state.coach = { key: null, data: null, loading: false, error: null };
     state.cues = { key: null, data: null, loading: false, error: null };
     state.stage = 1;
-    if (state.clips.length) await selectClip(state.clips[0].id);
+    // An automatic fallback must not overwrite another window's newer position.
+    if (state.clips.length) await selectClip(state.clips[0].id, { remember: false });
   }
 }
 
@@ -2472,8 +2473,9 @@ async function emptyTrash(snapshot) {
   renderStageContent();
   try {
     const items = snapshot.map(({ id, token }) => ({ id, token }));
-    const { ok, deleted } = await api.emptyTrash(items);
     const expected = new Set(items.map(item => item.id));
+    const before = session.snapshotClips(expected);
+    const { ok, deleted } = await api.emptyTrash(items);
     if (!Array.isArray(deleted) || !deleted.every(id => expected.has(id))) {
       throw new Error('Unexpected trash response');
     }
@@ -2481,7 +2483,7 @@ async function emptyTrash(snapshot) {
     if (ids.size !== deleted.length || (ok && ids.size !== expected.size)) {
       throw new Error('Unexpected trash response');
     }
-    session.forgetClips(ids);
+    session.forgetClips(ids, before);
     if (session !== state.session) return;
     // Re-importing the same clip ID must not reuse old segment data.
     for (const cache of [state.passedSegments, state.hintCache, audio.cache]) {

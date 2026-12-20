@@ -55,7 +55,8 @@ test('emptying Trash forgets only deleted clips in the current library', () => {
     session.saveDraft(clip, target, 'this clip');
   }
 
-  current.forgetClips(new Set([clip.id]));
+  const removed = new Set([clip.id]);
+  current.forgetClips(removed, current.snapshotClips(removed));
   for (const session of [current, studySession('library-1')]) {
     assert.equal(session.lastClip([clip]), undefined);
     assert.equal(session.position(clip), null);
@@ -70,6 +71,34 @@ test('emptying Trash forgets only deleted clips in the current library', () => {
   assert.equal(reopened.draft(clip, target), 'this clip');
 });
 
+test('a delayed deletion does not erase another window’s new drafts or resume position', () => {
+  resetStorage();
+  const failed = { ...clip, id: 'not-deleted' };
+  const old = { ...target, text: 'Old wording' };
+  const added = { ...target, text: 'New wording' };
+  const sender = studySession('library-1');
+  sender.remember(clip, target, 2);
+  sender.saveDraft(clip, target, 'old draft');
+  sender.saveDraft(clip, old, 'obsolete draft');
+  sender.saveDraft(failed, target, 'keep this');
+
+  const before = sender.snapshotClips(new Set([clip.id, failed.id]));
+  const other = studySession('library-1');
+  other.remember(clip, target, 2);
+  other.saveDraft(clip, target, 'new draft');
+  other.saveDraft(clip, added, 'new sentence');
+  sender.forgetClips(new Set([clip.id]), before);
+
+  for (const session of [studySession('library-1'), sender]) {
+    assert.equal(session.draft(clip, target), 'new draft');
+    assert.equal(session.draft(clip, added), 'new sentence');
+    assert.equal(session.draft(clip, old), '');
+    assert.equal(session.draft(failed, target), 'keep this');
+    assert.equal(session.lastClip([clip]), clip);
+    assert.deepEqual(session.position(clip), { index: 0, stage: 2 });
+  }
+});
+
 test('blocked storage keeps drafts usable in memory and warns once', () => {
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw Error('blocked'); } });
   let warnings = 0;
@@ -78,7 +107,8 @@ test('blocked storage keeps drafts usable in memory and warns once', () => {
   session.remember(clip, target, 3);
   session.saveDraft(clip, target, 'hello');
   assert.equal(session.draft(clip, target), 'hello');
-  session.forgetClips(new Set([clip.id]));
+  const removed = new Set([clip.id]);
+  session.forgetClips(removed, session.snapshotClips(removed));
   assert.equal(session.draft(clip, target), '');
   assert.equal(warnings, 1);
 });
