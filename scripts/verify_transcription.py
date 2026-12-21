@@ -36,6 +36,11 @@ def convert(ffmpeg, media, wav, offset, trim):
 def recognize(audio, model):
     if "thought" in sys.argv:
         wait_for("extend")
+        if not (root / "retry").exists():
+            def disk_full(*args):
+                (root / "disk-full").touch()
+                raise OSError("out of space")
+            Path.replace = disk_full
         return [iw.WordTok("for", 2.1, 2.4), iw.WordTok("another", 2.4, 2.8),
                 iw.WordTok("meeting.", 2.8, 3.5)]
     return [iw.WordTok("We", 122, 122.5), iw.WordTok("left", 122.5, 123),
@@ -207,9 +212,11 @@ def verify(root, page):
         def group(i, start, end, text):
             return dict(id=i, text=text, original_start_ms=start, original_end_ms=end,
                         padded_start_ms=start, padded_end_ms=end)
+        # The core accepts checkpoints without word timings or proper nouns.
+        del info["words"], info["proper_nouns"]
         create_fictional_clip(clips, dict(
             info, id="thought", title="Meeting", duration_ms=8000, pitch_hz=170,
-            words=[], transcription={"batch_ms": 4000, "completed": [0]},
+            transcription={"batch_ms": 4000, "completed": [0]},
             segments=[group(1, 2000, 3000, "I was running"), group(2, 3000, 4000, "late")],
         ))
         # A resume without a priority must not launch a worker for linked material.
@@ -228,7 +235,13 @@ def verify(root, page):
         item("note-options").click()
         item("new-note-comment").fill("draft across batches")
         item("blindspot-note-input").fill("keep this separate draft")
+        checkpoint = clips / "thought/segments.json"
+        saved_bytes = checkpoint.read_bytes()
         (root / "extend").touch()
+        expect(status).to_be_enabled(timeout=10000)
+        assert (root / "disk-full").exists() and checkpoint.read_bytes() == saved_bytes
+        (root / "retry").touch()
+        status.click()
         expect(status).to_be_hidden(timeout=10000)
         expect(sentence).to_have_text("I was running late for another meeting.")
         expect(item("new-note-comment")).to_have_value("draft across batches")
