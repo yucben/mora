@@ -11,6 +11,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from verify_e2e import CLIP_FIXTURES, SHOT_DIR, UI_DIR, create_fictional_clip
 from verify_notes import session
+from verify_theme import expect_theme
 
 
 CAMBRIDGE = 'https://dictionary.cambridge.org/dictionary/english-chinese-simplified/'
@@ -142,7 +143,10 @@ def main():
             expect(page.locator('.transport-btn.is-playing')).to_have_count(0, timeout=1000)
             expect(sentence).to_have_text('I was running late for an early meeting.')
             page.keyboard.press('Escape')
-            page.locator('#theme').select_option('dark')
+            page.emulate_media(color_scheme='light')
+            expect_theme(page, 'system', 'light')
+            by_id('theme').click()
+            expect_theme(page, 'dark', 'dark')
             page.locator('#locale-toggle').click()
             example = page.locator('[data-study-example]').last
             page.evaluate("""() => {
