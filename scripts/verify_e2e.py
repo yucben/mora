@@ -606,6 +606,10 @@ def verify_library(page, tmp_clips):
             "has_video": False,
         }
         clip["youtube"]["url"] = "https://youtu.be/" + clip["youtube"]["video_id"]
+        if clip_id == second:
+            clip["transcription"] = {"batch_ms": 4000, "completed": [0]}
+            clip["transcript_complete"] = False
+            clip["segments"] = clip["segments"][:1]
         descriptor.write_text(json.dumps(clip), encoding="utf-8")
     before = file.read_bytes()
     page.reload(wait_until="networkidle")
@@ -646,8 +650,17 @@ def verify_library(page, tmp_clips):
     page.keyboard.press("Control+1")
     expect(row).to_contain_text("00:02.8")
     expect(row).to_contain_text("上次学习")
+    # A background worker finishes while another video is open.
+    expect(neighbor).to_contain_text("整片转写 50%")
+    snapshot = tmp_clips / second / "segments.json"
+    completed = json.loads(snapshot.read_text())
+    completed["transcription"]["completed"].append(1)
+    completed["transcript_complete"] = True
+    completed["segments"] = CLIP_FIXTURES[1]["segments"]
+    snapshot.write_text(json.dumps(completed), encoding="utf-8")
     neighbor.click()
     expect(neighbor).to_have_attribute("aria-current", "true")
+    expect(neighbor).to_contain_text("整片转写 100%")
     page.reload(wait_until="networkidle")
     expect(star).to_have_attribute("aria-pressed", "true")
     expect(row).to_contain_text("Morning <practice>")

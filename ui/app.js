@@ -1525,6 +1525,7 @@ async function selectClip(clipId, opts = {}) {
     state.activeClipId = clipId;
     state.clip = data.clip;
     state.progress = clipProgress(data);
+    if (state.clip.transcription) updateTranscriptRow(state.clip, data.progress);
     watchTranscript(opts.transcriptionJob);
     selection.loading = false;
     state.clipWaveformPeaks = Array.isArray(data.waveform_peaks) ? data.waveform_peaks : [];
@@ -2453,6 +2454,13 @@ function renderTranscription() {
   button.textContent = [transcriptionLabel(clip), action].filter(Boolean).join(' · ');
 }
 
+function updateTranscriptRow(clip, progress) {
+  const row = state.clips.find(c => c.id === clip.id);
+  if (row) Object.assign(row, {
+    transcription: clip.transcription, segment_count: clip.segments.length, progress,
+  });
+}
+
 function watchTranscript(job) {
   clearTimeout(transcription?.timer);
   transcription = null;
@@ -2522,10 +2530,7 @@ async function refreshTranscript(watch) {
   Object.assign(clip, data.clip);
   state.segmentIdx = index;
   state.progress = clipProgress(data);
-  const row = state.clips.find(c => c.id === clip.id);
-  if (row) Object.assign(row, {
-    transcription: clip.transcription, segment_count: clip.segments.length, progress: data.progress,
-  });
+  updateTranscriptRow(clip, data.progress);
   if (contextChanged) onTranscriptContextChanged();
   onTranscriptUpdated();
   updateShellHeaderAndTelemetry();
