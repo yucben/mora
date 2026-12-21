@@ -86,6 +86,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
   let busy = false;
   let batch = false;
   let failed = false;
+  let failedDuringLoad;
   let clipId;
   let revision = 0;
 
@@ -93,7 +94,16 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     revision++;
     pending = [];
     batch = failed = false;
+    failedDuringLoad = undefined;
     clipId = state.activeClipId;
+  }
+
+  // Keep higher-priority requests, stopping just before the failed one.
+  function stopBefore(queue, id) {
+    const index = queue.indexOf(id);
+    if (index < 0) return false;
+    queue.length = index;
+    return true;
   }
 
   function prepare(whole = false, transcriptUpdate = false) {
@@ -110,6 +120,8 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
         segments[index].original_end_ms, segment.original_start_ms) !== null) break;
       priority.push(segment.id);
     }
+    const interrupted = !whole && stopBefore(priority, failedDuringLoad);
+    failedDuringLoad = undefined;
     // Background transcription must not silently retry a failed paid call.
     if (transcriptUpdate && (failed || batch)) return render();
     if (whole) batch = true;
@@ -118,7 +130,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     pending = batch
       ? [...new Set([...priority, ...(whole ? segments.map(s => s.id) : pending)])]
       : priority;
-    failed = false;
+    if (!interrupted) failed = false;
     render();
     void pump();
   }
@@ -147,9 +159,12 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
           if (state.stage === 3) update(state.coach.data);
         }
       } catch {
-        // A transcript refresh can replace the queue for the same lesson.
-        // Never retry that failed call until the learner asks us to.
-        if (started === revision && (batch || lessonKey === currentLesson()?.lesson_key)) {
+        if (started !== revision) continue;
+        // Navigation can promote this prefetch before or after its cache lookup finishes.
+        if (state.coach?.loading) failedDuringLoad = id;
+        if (!batch && stopBefore(pending, id)) {
+          failed = true;
+        } else if (batch || failedDuringLoad != null || lessonKey === currentLesson()?.lesson_key) {
           pending = [];
           // Retry the scope the learner requested, even beyond lookahead.
           failed = batch ? 'whole' : 'lookahead';

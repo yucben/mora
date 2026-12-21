@@ -93,3 +93,56 @@ test('a background refresh during an unsuccessful paid call never retries it', a
   await new Promise(setImmediate);
   assert.equal(calls, 2);
 });
+
+for (const [name, wait, next] of [
+  ['failure before lookup finishes still allows the previous sentence', true, 0],
+  ['failure after lookup finishes still allows the previous sentence', false, 0],
+  ['failure before cache lookup finishes waits for retry', true, 1],
+  ['failure after cache lookup finishes waits for retry', false, 1],
+  ['failure during an unrelated lookup leaves the new queue intact', true, 2],
+]) {
+  test('prefetch ' + name, async () => {
+    globalThis.document = { getElementById: () => null };
+    const segments = [0, 1, 2].map(id => ({
+      id, original_start_ms: id * 1000, original_end_ms: id * 1000 + 900,
+    }));
+    const start = next === 0 ? 1 : 0;
+    const data = { coach_enabled: true, lesson_key: String(start), ai_ready: true };
+    const state = { activeClipId: 'fixture', stage: 3, segmentIdx: start, clip: { segments }, coach: { data } };
+    const ids = [];
+    const controller = createCoach({
+      state, currentLesson: () => state.coach.data, update() {},
+      async apiJson(path) {
+        const id = Number(path.split('/').at(-2));
+        ids.push(id);
+        if (ids.length === 1) throw new Error('timeout');
+        return { lesson_key: String(id) };
+      },
+    });
+    controller.prepare();
+    state.segmentIdx = next;
+    state.coach = { loading: true, data: null };
+    if (wait) await new Promise(setImmediate);
+    state.coach = { data: { ...data, lesson_key: String(next), ai_ready: false } };
+    controller.prepare();
+    await new Promise(setImmediate);
+    if (next === 0) {
+      assert.deepEqual(ids, [2, 0, 1]);
+      assert.equal(state.coach.data.ai_ready, true);
+      controller.prepare(false, true);
+      await new Promise(setImmediate);
+      assert.deepEqual(ids, [2, 0, 1]);
+      controller.prepare();
+      await new Promise(setImmediate);
+      assert.deepEqual(ids, [2, 0, 1, 1, 2]);
+    } else if (next === 1) {
+      assert.deepEqual(ids, [1]);
+      controller.prepare();
+      await new Promise(setImmediate);
+      assert.deepEqual(ids, [1, 1, 2]);
+    } else {
+      assert.deepEqual(ids, [1, 2]);
+    }
+    assert.equal(state.coach.data.ai_ready, true);
+  });
+}
