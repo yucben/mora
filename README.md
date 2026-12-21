@@ -6,8 +6,23 @@ Turn a YouTube interview into English dictation practice. Listen to one sentence
 
 ## Install on Windows
 
-1. The preview runs on Windows 10 and 11 (x64). Sign in to GitHub and open [Windows builds](https://github.com/yucben/mora/actions/workflows/windows.yml?query=branch%3Amain). Choose the latest run with a green check. Scroll to **Artifacts**, download **Mora-windows-x64** and unzip it.
-2. This preview is unsigned. [Check the source and SHA-256](docs/windows.md#build), then double-click `Mora_*_x64-setup.exe`. Setup downloads WebView2 if needed. Open **Mora** from the Start menu.
+The preview runs on Windows 10 and 11 (x64) and is unsigned. Copy this prompt into an agent that can install apps on your PC.
+
+```text
+Install and open the Mora Windows x64 preview. Keep my existing study data.
+Go to https://github.com/yucben/mora/actions/workflows/windows.yml
+and find the latest successful run on main. Download and unzip Mora-windows-x64.
+Verify the installer against the included .sha256 file. Install only if it matches.
+Let me handle any GitHub sign-in or Windows security prompts.
+```
+
+<details>
+<summary>Download and install manually</summary>
+
+1. Sign in to GitHub and open [Windows builds](https://github.com/yucben/mora/actions/workflows/windows.yml?query=branch%3Amain). Choose the latest run with a green check. Scroll to **Artifacts**, download **Mora-windows-x64** and unzip it.
+2. [Check the source and SHA-256](docs/windows.md#build), then double-click `Mora_*_x64-setup.exe`. Setup downloads WebView2 if needed. Open **Mora** from the Start menu.
+
+</details>
 
 Mora opens in Chinese. Click **中 / EN** in the top bar to switch to English. You can start without a Mora account. The installer includes the transcription tools. Your first import downloads an English speech model (about 148 MB).
 

@@ -6,8 +6,23 @@
 
 ## 安装 Windows 预览版
 
-1. 预览版适用于 Windows 10 和 11（x64）。登录 GitHub，打开 [Windows 构建列表](https://github.com/yucben/mora/actions/workflows/windows.yml?query=branch%3Amain)。点最近一条带绿色对勾的记录，在页面下方的 **Artifacts** 里下载 **Mora-windows-x64**，解压 ZIP。
-2. 预览版尚未签名。[核对来源和 SHA-256](docs/windows.md#build) 后，双击 `Mora_*_x64-setup.exe`。如果缺少 WebView2，安装程序会联网补齐。装好后，从开始菜单打开 **Mora**。
+预览版适用于 Windows 10 和 11（x64），尚未签名。把下面这段话复制给能操作你电脑的 Agent。
+
+```text
+请帮我安装并打开 Mora 的 Windows x64 预览版，保留已有学习数据。
+在 https://github.com/yucben/mora/actions/workflows/windows.yml
+找到 main 分支最近一次成功的构建，下载并解压 Mora-windows-x64。
+用随附的 .sha256 校验安装包，匹配后再安装。
+遇到 GitHub 登录或 Windows 安全提示时，请让我自己处理。
+```
+
+<details>
+<summary>手动下载安装</summary>
+
+1. 登录 GitHub，打开 [Windows 构建列表](https://github.com/yucben/mora/actions/workflows/windows.yml?query=branch%3Amain)。点最近一条带绿色对勾的记录，在页面下方的 **Artifacts** 里下载 **Mora-windows-x64**，解压 ZIP。
+2. [核对来源和 SHA-256](docs/windows.md#build) 后，双击 `Mora_*_x64-setup.exe`。如果缺少 WebView2，安装程序会联网补齐。装好后，从开始菜单打开 **Mora**。
+
+</details>
 
 Mora 无需注册，安装包自带转写工具。首次导入会联网下载约 148 MB 的英语语音模型。
 
