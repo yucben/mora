@@ -599,6 +599,7 @@ struct UpdateNoteRequest {
 
 #[derive(Serialize)]
 struct NotesResponse {
+    library_key: String,
     notes: Vec<StudyNote>,
 }
 
@@ -748,6 +749,23 @@ pub fn dispatch(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+
+    // A host restart can put another library (including a copy with the same
+    // IDs) behind an open page. Older clients sent these writes without a key.
+    if !body.is_empty() && matches!(route,
+        Route::SetTrashed { .. } | Route::CreateNote { .. } | Route::UpdateNote(_) | Route::DeleteNote(_)
+    ) {
+        #[derive(Deserialize)]
+        struct LibraryCheck {
+            library_key: Option<String>,
+        }
+        let Ok(check) = serde_json::from_slice::<LibraryCheck>(body) else {
+            return HttpResponse::error(400, "Invalid library request");
+        };
+        if check.library_key.is_some_and(|key| key != ctx.store.library_key()) {
+            return HttpResponse::error(409, "study library changed");
+        }
+    }
 
     match route {
         Route::StaticAsset(rel_path) => {
@@ -1024,7 +1042,7 @@ pub fn dispatch(
         Route::Ask { id, seg_id } => crate::coach::respond(ctx, id, seg_id, false, Some(body)),
         Route::SegmentCoach { id, seg_id } => crate::coach::respond(ctx, id, seg_id, *method == HttpMethod::Post, None),
         Route::ListNotes => match ctx.store.list_notes() {
-            Ok(notes) => HttpResponse::json(200, &NotesResponse { notes }),
+            Ok(notes) => HttpResponse::json(200, &NotesResponse { library_key: ctx.store.library_key(), notes }),
             Err(e) => HttpResponse::from_core_error(e),
         },
         Route::CreateNote { id, seg_id } => {
@@ -1413,6 +1431,32 @@ print(json.dumps({
         assert_eq!(fs::read(&path).unwrap(), before);
         fs::remove_dir_all(base_a).unwrap();
         fs::remove_dir_all(base_b).unwrap();
+    }
+
+    #[test]
+    fn stale_page_cannot_move_clips_or_change_notes_in_a_different_library() {
+        let (base, ctx) = setup_fixture("stale-writes");
+        let trash = "/api/trash/sample-clip";
+        let create = "/api/clips/sample-clip/segments/2/notes";
+        let draft = br#"{"selected_text":"so demoralizing"}"#;
+        let created = dispatch(&ctx, &HttpMethod::Post, create, draft, None);
+        let note: serde_json::Value = serde_json::from_slice(&created.body).unwrap();
+        let url = format!("/api/notes/{}", note["id"].as_str().unwrap());
+        let stale = br#"{"library_key":"old","selected_text":"so demoralizing","comment":"other"}"#;
+        for (method, path) in [
+            (HttpMethod::Post, create),
+            (HttpMethod::Post, &url),
+            (HttpMethod::Delete, &url),
+            (HttpMethod::Put, trash),
+        ] {
+            assert_eq!(dispatch(&ctx, &method, path, stale, None).status, 409, "{path}");
+        }
+        let current = serde_json::to_vec(&serde_json::json!({"library_key":ctx.store.library_key()})).unwrap();
+        assert_eq!(dispatch(&ctx, &HttpMethod::Put, trash, &current, None).status, 200);
+        assert_eq!(dispatch(&ctx, &HttpMethod::Delete, trash, stale, None).status, 409);
+        assert_eq!(ctx.store.list_trash().unwrap().len(), 1);
+        assert_eq!(serde_json::to_value(ctx.store.list_notes().unwrap()).unwrap(), serde_json::json!([note]));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1970,7 +2014,9 @@ print(json.dumps({
         assert_eq!(delete(&url).status, 200);
         assert_eq!(get(&audio_url).status, 404);
         assert_eq!(delete(&url).status, 404);
-        assert_eq!(get("/api/notes").body, br#"{"notes":[]}"#);
+        let list: serde_json::Value = serde_json::from_slice(&get("/api/notes").body).unwrap();
+        assert_eq!(list["notes"], serde_json::json!([]));
+        assert_eq!(list["library_key"], ctx.store.library_key());
         fs::remove_dir_all(base).unwrap();
     }
 

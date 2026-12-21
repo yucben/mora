@@ -545,6 +545,15 @@ def verify_library_switch(browser, base_url):
         page.goto(base_url, wait_until="networkidle")
         neighbor = page.get_by_test_id("clip-item-" + second)
         expect(neighbor).to_contain_text("Old library only")
+        # The old page must not modify a new library that reuses clip IDs.
+        with page.expect_response("**/api/trash/" + second) as moved:
+            page.get_by_test_id("trash-" + second).click()
+        assert moved.value.status == 409
+        page.keyboard.press("Control+3")
+        with page.expect_response("**/segments/1/notes") as saved:
+            page.get_by_test_id("save-note-btn").click()
+        assert saved.value.status == 409
+        page.keyboard.press("Control+1")
         page.get_by_test_id("favorite-" + second).click()
         pending = []
         page.route(index, pending.append, times=1)
