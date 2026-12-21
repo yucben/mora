@@ -93,3 +93,32 @@ test('a background refresh during an unsuccessful paid call never retries it', a
   await new Promise(setImmediate);
   assert.equal(calls, 2);
 });
+
+test('navigating into a failed prefetch does not repeat a paid request before retry', async () => {
+  globalThis.document = { getElementById: () => null };
+  const segments = [0, 1, 2].map(id => ({
+    id, original_start_ms: id * 1000, original_end_ms: id * 1000 + 900,
+  }));
+  const data = { coach_enabled: true, lesson_key: 'first', ai_ready: true };
+  const state = { activeClipId: 'fixture', stage: 3, segmentIdx: 0, clip: { segments }, coach: { data } };
+  const ids = [];
+  const controller = createCoach({
+    state, currentLesson: () => state.coach.data, update() {},
+    async apiJson(path) {
+      const id = Number(path.split('/').at(-2));
+      ids.push(id);
+      if (ids.length === 1) throw new Error('timeout');
+      return { lesson_key: id === 1 ? 'second' : 'third' };
+    },
+  });
+  controller.prepare();
+  state.segmentIdx = 1;
+  state.coach.data = { ...data, lesson_key: 'second', ai_ready: false };
+  controller.prepare();
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [1]);
+  controller.prepare();
+  await new Promise(setImmediate);
+  assert.deepEqual(ids, [1, 1, 2]);
+  assert.equal(state.coach.data.ai_ready, true);
+});

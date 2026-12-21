@@ -147,9 +147,9 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
           if (state.stage === 3) update(state.coach.data);
         }
       } catch {
-        // A transcript refresh can replace the queue for the same lesson.
-        // Never retry that failed call until the learner asks us to.
-        if (started === revision && (batch || lessonKey === currentLesson()?.lesson_key)) {
+        // Navigation can promote an in-flight prefetch into the new queue.
+        // Stop if the failed request still belongs to the learner's window.
+        if (started === revision && (batch || pending.includes(id) || lessonKey === currentLesson()?.lesson_key)) {
           pending = [];
           failed = true;
         }
