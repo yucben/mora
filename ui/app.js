@@ -2782,13 +2782,14 @@ function isYtImportRunning() {
   return state.ytImport.job?.status === 'running';
 }
 
-function openCoachSettings() {
+function openCoachSettings({ onReady } = {}) {
   audio.stopAll();
   showCoachSettings(dom.settings, {
     el, apiJson,
     onSave: () => {
       onlineCoach.reset();
       onTranscriptContextChanged();
+      if (onReady) state.coach.ready?.then(onReady);
     },
   });
 }
@@ -4413,8 +4414,18 @@ function renderStage3() {
   });
   root.onQuestion = span => {
     if (!root.isConnected) return;
-    if (!questions.hidden) questions.focusQuestion(span);
-    else if (typeof openCoachSettings === 'function') openCoachSettings();
+    if (!questions.hidden) return questions.focusQuestion(span);
+    openCoachSettings({
+      onReady() {
+        // Saving settings reloads the lesson. Only resume the original word
+        // if its sentence or example still belongs to this mounted panel.
+        if (!root.isConnected || questions.hidden) return;
+        const lesson = currentLesson();
+        if (span.example ? lesson?.examples?.includes(span.sentence) : lesson?.context?.sentence === span.sentence) {
+          questions.focusQuestion(span);
+        }
+      },
+    });
   };
   root.append(contextCard, questions, coachGrid, bsPanel);
   dom.stageViewport.appendChild(root);
