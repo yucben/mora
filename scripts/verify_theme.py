@@ -10,22 +10,16 @@ from verify_e2e import CLIP_FIXTURES, SEG2_TEXT, SHOT_DIR, create_fictional_clip
 from verify_notes import session
 
 
-# WebView2 131 lacks document.activeViewTransition. The desktop CSP also
-# rejects the repeated eval calls Playwright uses in wait_for_function.
-def wait_for_theme(page):
-    expect(page.locator("html:active-view-transition")).to_have_count(0)
-
-
-def wait_for_reveal(page):
-    return page.evaluate_handle("""async () => {
-        while (document.documentElement.matches(':active-view-transition')) {
-            const reveal = document.getAnimations().find(a =>
-                a.effect.pseudoElement === '::view-transition-old(root)');
-            if (reveal) return reveal;
-            await new Promise(requestAnimationFrame);
-        }
-        throw Error("Missing circular theme reveal");
-    }""")
+def expect_theme_icons(page, mode, resolved):
+    # Chromium 131 still reports a bounding box for a hidden SVG group.
+    for name, shown in (("sun", resolved == "dark"), ("moon", resolved == "light"),
+                        ("check", mode == "system"), ("manual", mode != "system")):
+        icon = page.locator(f"#theme-controls .theme-{name}")
+        if shown:
+            expect(icon).not_to_have_css("display", "none")
+            expect(icon).to_be_visible()
+        else:
+            expect(icon).to_have_css("display", "none")
 
 
 def expect_theme(page, mode, resolved):
@@ -33,37 +27,29 @@ def expect_theme(page, mode, resolved):
     expect(root).to_have_attribute("data-theme", resolved)
     expect(root).to_have_attribute("data-theme-mode", mode)
     expect(root).to_have_css("color-scheme", resolved)
+    assert not page.locator("html:active-view-transition").count()
+    expect_theme_icons(page, mode, resolved)
     checked = "true" if resolved == "dark" else "false"
     pressed = "true" if mode == "system" else "false"
     expect(page.get_by_test_id("theme")).to_have_attribute("aria-checked", checked)
     expect(page.get_by_test_id("theme-system")).to_have_attribute("aria-pressed", pressed)
 
 
-def check_theme_reveal(page):
-    wait_for_theme(page)
-    button = page.get_by_test_id("theme")
-    # Sample the background above the switch and in the opposite corner.
-    x, y = button.evaluate("""el => {
-        const rect = el.getBoundingClientRect();
-        return [Math.round(rect.x + rect.width / 2), innerHeight - 4];
+def check_instant_theme(page):
+    # Check inside the click task, before Playwright can wait out an animation.
+    before = page.locator("html").get_attribute("data-theme")
+    target = "dark" if before == "light" else "light"
+    result = page.get_by_test_id("theme").evaluate("""button => {
+        const root = document.documentElement;
+        const background = () => getComputedStyle(document.body).backgroundColor;
+        const previous = background();
+        button.click();
+        return [root.dataset.theme, background() !== previous,
+                root.matches(':active-view-transition'),
+                button.getAnimations({subtree: true}).length];
     }""")
-
-    def pixels():
-        return [page.screenshot(clip=dict(x=u, y=v, width=2, height=2)) for u, v in [(x, 2), (2, y)]]
-
-    before = pixels()
-    button.click()
-    motion = wait_for_reveal(page)
-    motion.evaluate("""reveal => {
-        reveal.pause();
-        reveal.currentTime = reveal.effect.getComputedTiming().activeDuration / 3;
-    }""")
-    during = pixels()
-    motion.evaluate("reveal => reveal.play()")
-    wait_for_theme(page)
-    after = pixels()
-    assert before[0] != after[0] and before[1] != after[1], "Theme did not reach both samples"
-    assert during == [after[0], before[1]], "Expected new theme near switch and old theme in far corner"
+    assert result == [target, True, False, 0], result
+    expect_theme(page, target, target)
 
 
 def check_first_render(page, mode, resolved):
@@ -78,6 +64,7 @@ def check_first_render(page, mode, resolved):
     expect(root).to_have_attribute("data-theme-mode", mode, timeout=1000)
     expect(root).to_have_css("color-scheme", resolved)
     assert not page.locator("html:active-view-transition").count()
+    expect_theme_icons(page, mode, resolved)
     background = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
     pending[0].continue_()
     page.wait_for_load_state("networkidle")
@@ -93,43 +80,37 @@ def check_preference(page):
     dark = check_first_render(page, "system", "dark")
     page.emulate_media(color_scheme="light")
     expect_theme(page, "system", "light")
-    wait_for_theme(page)
 
     # Pin the current color and resume following without changing the palette.
     system.press("Enter")
-    assert not page.locator("html:active-view-transition").count()
     expect_theme(page, "light", "light")
     expect(system).to_be_focused()
     page.keyboard.press("Space")
-    assert not page.locator("html:active-view-transition").count()
     expect_theme(page, "system", "light")
 
     theme.press("Enter")
     expect_theme(page, "dark", "dark")
     expect(theme).to_be_focused()
-    # Relabel the controls while following the system is queued, then pin dark again.
+    # Relabel the controls while following the system, then pin dark again.
     theme.evaluate("""el => {
         document.getElementById('theme-system').click();
         document.getElementById('locale-toggle').click();
         el.click();
     }""")
-    wait_for_theme(page)
     expect_theme(page, "dark", "dark")
     page.locator("#locale-toggle").click()
     assert page.evaluate("localStorage.getItem('mora.theme')") == "dark"
     assert check_first_render(page, "dark", "dark") == dark
-    # Reverse before snapshot capture and again while the reveal is visible.
-    theme.evaluate("el => { el.click(); el.click(); }")
-    wait_for_theme(page)
+    # Two presses in the same task must each update the current theme.
+    assert theme.evaluate("""el => {
+        el.click();
+        const first = el.getAttribute('aria-checked');
+        el.click();
+        return [first, el.getAttribute('aria-checked')];
+    }""") == ["false", "true"]
     expect_theme(page, "dark", "dark")
-    theme.click()
-    wait_for_reveal(page)
-    theme.click(force=True)  # Don't let Playwright wait out an overlay that blocks clicks.
-    wait_for_theme(page)
-    expect_theme(page, "dark", "dark")
-    for color in ("light", "dark"):
-        check_theme_reveal(page)
-        expect_theme(page, color, color)
+    check_instant_theme(page)
+    check_instant_theme(page)
     theme.press("Space")
     page.emulate_media(color_scheme="dark")
     expect_theme(page, "light", "light")
@@ -146,7 +127,6 @@ def check_storage_blocked(page):
     page.emulate_media(color_scheme="light", reduced_motion="reduce")
     check_first_render(page, "system", "light")
     page.locator("#theme").click()
-    assert not page.locator("html:active-view-transition").count()
     assert page.locator("#theme-controls").evaluate("el => el.getAnimations({subtree: true}).length") == 0
     expect_theme(page, "dark", "dark")
     expect(page.locator(".clip-row")).to_be_visible()
@@ -166,7 +146,7 @@ MEASURE = """(el, kind) => {
     };
     const pixel = () => [...ctx.getImageData(0, 0, 1, 1).data];
     const css = getComputedStyle(el);
-    const outside = ['outline', 'fill', 'outer-border'].includes(kind);
+    const outside = ['outline', 'fill'].includes(kind);
     const stack = [];
     for (let node = outside ? el.parentElement : el; node; node = node.parentElement) {
         const style = getComputedStyle(node);
@@ -177,10 +157,14 @@ MEASURE = """(el, kind) => {
     stack.forEach(paint);
     const bg = pixel();
     if (bg[3] !== 255) throw Error('No opaque background');
-    let ink = kind === 'stroke' ? css.stroke : css.color;
+    let ink = css.color;
+    if (kind === 'symbol') {
+        if (css.fill === 'none' || css.stroke !== 'none') throw Error('Expected a solid theme icon');
+        ink = css.fill;
+    }
     if (kind === 'placeholder') {
         ink = getComputedStyle(el, '::placeholder').color;
-    } else if (kind === 'border' || kind === 'outer-border') {
+    } else if (kind === 'border') {
         if (!parseFloat(css.borderTopWidth)) throw Error('Missing border');
         ink = css.borderTopColor;
     } else if (kind === 'outline') {
@@ -217,7 +201,6 @@ def capture(page, report, scene, *samples):
     for theme in ("light", "dark"):
         page.emulate_media(color_scheme=theme)
         expect_theme(page, "system", theme)
-        wait_for_theme(page)
         page.screenshot(path=SHOT_DIR / f"theme-{scene}-{theme}.png", animations="disabled")
         for sample in samples:
             selector, kind = (sample, "text") if isinstance(sample, str) else sample
@@ -272,7 +255,7 @@ def check_scenes(page, report):
     expect(controls.get_by_role("switch")).to_have_accessible_name("深色模式")
     expect(controls.get_by_role("button")).to_have_accessible_name("跟随系统")
     capture(page, report, "library",
-            ("#theme-system svg", "stroke"), ("#theme", "outline"), ("#theme", "outer-border"),
+            ("#theme-system svg", "symbol"), ("#theme", "outline"), ("#theme svg", "symbol"),
             ".clip-row-title", ".clip-row-source", ".stage-tab.is-active .stage-label",
             "#waveform-time", ("#play-toggle-btn", "icon"), ("#play-toggle-btn", "fill"), "#speed-pill")
 
