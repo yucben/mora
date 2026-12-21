@@ -669,6 +669,21 @@ def verify_library(page, tmp_clips):
     expect(star).to_have_attribute("aria-pressed", "true")
     expect(row).to_have_attribute("aria-current", "true")
     assert file.read_bytes() == before
+
+    # Restoring a clip should not replace a newer selection made while the
+    # refreshed index is still in flight.
+    page.get_by_test_id("trash-" + second).click()
+    restore = page.get_by_test_id("restore-" + second)
+    expect(restore).to_be_visible()
+    pending = []
+    page.route("**/api/clips", pending.append, times=1)
+    with page.expect_request("**/api/clips"):
+        restore.click()
+    with page.expect_response("**/api/clips/" + first):
+        row.click()
+    pending.pop().continue_()
+    expect(neighbor).to_be_visible()
+    expect(row).to_have_attribute("aria-current", "true")
     resume.click()
     expect(page.get_by_test_id("segment-counter")).to_have_text("02/04")
     expect(page.get_by_test_id("dictation-input")).to_have_value("library draft")
@@ -1303,8 +1318,17 @@ def verify_empty_trash(page, base_url, clip_id):
     page.keyboard.press("Control+2")
     page.get_by_test_id("dictation-input").fill("draft in Trash")
     page.keyboard.press("Control+1")
+    # Removing the active clip must not cancel an in-flight selection of another.
+    other = CLIP_FIXTURES[1]["id"]
+    detail = base_url + "/api/clips/" + other
+    pending = []
+    page.route(detail, pending.append, times=1)
+    with page.expect_request(detail):
+        page.get_by_test_id("clip-item-" + other).click()
     page.get_by_test_id("trash-" + clip_id).click()
     expect(restore).to_be_visible()
+    pending.pop().continue_()
+    expect(page.get_by_test_id("clip-item-" + other)).to_have_attribute("aria-current", "true")
     before = page.request.get(trash).json()
     assert [item["id"] for item in before] == [clip_id]
 

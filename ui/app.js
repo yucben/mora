@@ -2845,12 +2845,13 @@ async function removeFromLibrary(ids) {
     state.stage = 1;
     // An automatic fallback must not overwrite another window's newer position.
     const fallback = state.clips.find(matchesLibrary) || state.clips[0];
-    if (fallback) await selectClip(fallback.id, { remember: false });
+    if (fallback && !state.selection?.loading) await selectClip(fallback.id, { remember: false });
   }
 }
 
 async function changeTrash(id, trashed) {
   if (trashActionDisabled()) return;
+  const selection = state.selection;
   state.trashBusy = true;
   let committed = false;
   try {
@@ -2865,7 +2866,7 @@ async function changeTrash(id, trashed) {
       if (!list.clips?.some(c => c.id === id)) throw new Error('Clip unavailable');
       state.clips = list.clips;
       state.clipLoadState = 'ready';
-      if (state.stage === 1) {
+      if (state.stage === 1 && state.selection === selection) {
         await selectClip(id);
         // Preserve the open error or the user's newer selection.
         if (state.activeClipId !== id) return;
