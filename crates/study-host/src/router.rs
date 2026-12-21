@@ -2226,6 +2226,8 @@ if args.cmd == "import":
     started_flag = os.path.join(gate_dir, "started.flag")
     release_flag = os.path.join(gate_dir, "release.flag")
 
+    # Native diagnostics may use the system encoding before the UTF-8 protocol resumes.
+    sys.stderr.buffer.write(b"warning: \xff\n")
     print('PROGRESS:{"stage":"transcribing","progress_pct":55}', file=sys.stderr, flush=True)
     with open(started_flag, "w", encoding="utf-8") as f:
         f.write("ok")

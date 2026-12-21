@@ -697,10 +697,12 @@ fn spawn_progress_stderr_reader<R: Read + Send + 'static>(
             return tail;
         };
         let buf_reader = BufReader::new(reader);
-        for line_res in buf_reader.lines() {
+        // A non-UTF-8 diagnostic must not close the pipe on subsequent progress writes.
+        for line_res in buf_reader.split(b'\n') {
             let Ok(line) = line_res else {
                 break;
             };
+            let line = String::from_utf8_lossy(&line);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
