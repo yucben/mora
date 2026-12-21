@@ -210,6 +210,27 @@ class DownloadRecovery(unittest.TestCase):
                 download(self.root, self.base)
             self.assertEqual(self.manifest_requests, count)
 
+    def test_localized_playlist_reset_is_network_error_after_retries(self):
+        from yt_dlp.networking.exceptions import TransportError
+
+        def reset(*args):
+            raise TransportError(cause=ConnectionResetError(
+                "[WinError 10054] 远程主机强迫关闭了一个现有的连接。"))
+
+        with mock.patch.object(yt_dlp.YoutubeDL, "urlopen", side_effect=reset) as request:
+            with self.assertRaisesRegex(iw.MediaError, "network error"):
+                download(self.root, self.base)
+        self.assertEqual(request.call_count, 3)
+        for cause, expected in (
+            (ConnectionResetError("连接已重置"), "network error"),
+            (TimeoutError("超时"), "timeout"),
+            (OSError(errno.ETIMEDOUT, "超时"), "timeout"),
+            (OSError(errno.ENOSPC, "空间不足"), "disk full"),
+            (ConnectionResetError("HTTP 503"), "HTTP 503"),
+        ):
+            wrapped = TransportError("连接异常", cause=cause)
+            self.assertEqual(iw._media_error_detail(wrapped), expected)
+
     def finish_import(self):
         self.requests.clear()
         self.signature = "PRIVATE2"
@@ -309,6 +330,32 @@ class DownloadRecovery(unittest.TestCase):
         os.link(other, cache)
         self.finish([0, 1, 2, 3])
         self.assertTrue(cache.samefile(other))
+
+    def test_discard_rechecks_file_and_ownership(self):
+        for n, case in enumerate(("unmarked", "wrong-key", "truncated", "linked", "replaced", "lost-owner")):
+            with self.subTest(case=case):
+                cache = iw._FragmentCache(self.root, f"{n:064x}")
+                cache.restore({"dest_stream": io.BytesIO()}, 1)
+                cache.append(b"data", 1)
+                cache.close()
+                path = cache.path
+                if case == "unmarked":
+                    path.write_bytes(b"NOT MEDIA")
+                elif case == "wrong-key":
+                    path.write_bytes(b"Mora HLS v1\n" + bytes.fromhex("f" * 64))
+                elif case == "truncated":
+                    path.write_bytes(path.read_bytes()[:42])
+                elif case == "linked":
+                    os.link(path, self.root / "other")
+                elif case == "replaced":
+                    original = self.root / "original"
+                    path.rename(original)
+                    path.write_bytes(original.read_bytes())
+                elif case == "lost-owner":
+                    (self.root / ".owner").unlink()
+                expected = path.read_bytes()
+                cache.discard()
+                self.assertEqual(path.read_bytes(), expected)
 
     def test_unmarked_scratch_root_disables_resume_only(self):
         (self.root / ".owner").unlink()

@@ -631,41 +631,45 @@ def _http_status_from_text(text: str) -> int | None:
     return code if 100 <= code <= 599 else None
 
 
-def _find_http_status(error: BaseException) -> int | None:
-    seen: set[int] = set()
-    cur: BaseException | None = error
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        code = getattr(cur, "code", None)
-        if isinstance(code, int) and 100 <= code <= 599:
-            return code
-        found = _http_status_from_text(str(cur))
-        if found is not None:
-            return found
-        cur = cur.__cause__ or cur.__context__
-    return None
-
-
 def _media_error_detail(error: BaseException | str | None) -> str:
     """Return only an actionable error type and HTTP status, never URLs or hosts."""
     if error is None:
         return "unknown error"
-    status = _http_status_from_text(error) if isinstance(error, str) else _find_http_status(error)
-    if status is not None:
-        return f"HTTP {status}"
-    lowered = str(error).lower()
-    if isinstance(error, TimeoutError) or "timed out" in lowered or "timeout" in lowered:
+    # yt-dlp wraps platform exceptions in TransportError.cause. Windows
+    # localizes the message, so retain the exception types and numeric codes.
+    chain = []
+    seen = set()
+    while isinstance(error, (str, BaseException)) and id(error) not in seen:
+        seen.add(id(error))
+        chain.append(error)
+        code = getattr(error, "code", None)
+        if isinstance(code, int) and 100 <= code <= 599:
+            return f"HTTP {code}"
+        status = _http_status_from_text(str(error))
+        if status is not None:
+            return f"HTTP {status}"
+        if isinstance(error, str):
+            break
+        error = (getattr(error, "cause", None) or error.__cause__
+                 or (error.reason if isinstance(error, urllib.error.URLError) else None)
+                 or error.__context__)
+    lowered = " ".join(map(str, chain)).lower()
+    codes = {getattr(e, attr, None) for e in chain for attr in ("errno", "winerror")}
+    if (any(isinstance(e, TimeoutError) for e in chain) or codes & {errno.ETIMEDOUT, 10060}
+            or "timed out" in lowered or "timeout" in lowered or "[winerror 10060]" in lowered):
         return "timeout"
     if any(x in lowered for x in ("private video", "video unavailable", "video is unavailable")):
         return "video unavailable"
     if "sign in to confirm" in lowered:
         return "forbidden"
-    if (getattr(error, "errno", None) == errno.ENOSPC
+    if (errno.ENOSPC in codes
             or any(x in lowered for x in ("no space left on device", "disk full", "[winerror 112]"))):
         return "disk full"
-    if isinstance(error, PermissionError) or "permission denied" in lowered or "access is denied" in lowered:
+    if any(isinstance(e, PermissionError) for e in chain) or "permission denied" in lowered or "access is denied" in lowered:
         return "permission denied"
-    if (isinstance(error, (ConnectionError, urllib.error.URLError, http.client.HTTPException))
+    if (any(isinstance(e, (ConnectionError, urllib.error.URLError, http.client.HTTPException)) for e in chain)
+            or codes & {errno.ENETUNREACH, errno.EHOSTUNREACH, 10051, 10053, 10054, 10061, 10065}
+            or re.search(r"\[winerror (?:10051|10053|10054|10061|10065)\]", lowered)
             or re.search(r"\b\d+ bytes read, \d+ more expected\b", lowered)
             or any(x in lowered for x in ("remote end closed connection", "connection reset",
                                           "connection refused", "network is unreachable",
@@ -927,8 +931,7 @@ def _regular_cache_path(path: Path, *, directory: bool = False) -> os.stat_resul
     return meta
 
 
-def _resume_root() -> Path | None:
-    root = Path(os.getenv("MORA_IMPORT_TEMP", ""))
+def _owned_resume_root(root: Path) -> Path | None:
     if not root.is_absolute():
         return None
     try:
@@ -940,6 +943,10 @@ def _resume_root() -> Path | None:
     except OSError:
         pass
     return None
+
+
+def _resume_root() -> Path | None:
+    return _owned_resume_root(Path(os.getenv("MORA_IMPORT_TEMP", "")))
 
 
 def _fragment_identity(url: str) -> Any:
@@ -984,6 +991,7 @@ class _FragmentCache:
     def __init__(self, root: Path, key: str):
         self.path = root / ("resume-" + key) / "fragments.bin"
         self.key = bytes.fromhex(key)
+        self.header = b"Mora HLS v1\n" + self.key
         self.count = 0
         self.file = None
         self.identity = None
@@ -994,7 +1002,7 @@ class _FragmentCache:
         return digest.digest()
 
     def restore(self, ctx: dict, total: int) -> None:
-        header = b"Mora HLS v1\n" + self.key
+        header = self.header
         try:
             self.path.parent.mkdir(mode=0o700, exist_ok=True)
             _regular_cache_path(self.path.parent, directory=True)
@@ -1059,10 +1067,16 @@ class _FragmentCache:
 
     def discard(self) -> None:
         self.close()
-        if self.identity is None:
+        if self.identity is None or _owned_resume_root(self.path.parent.parent) is None:
             return
         try:
             _regular_cache_path(self.path.parent, directory=True)
+            if not os.path.samestat(self.identity, _regular_cache_path(self.path)):
+                return
+            with self.path.open("rb") as current:
+                if (not os.path.samestat(self.identity, os.fstat(current.fileno()))
+                        or current.read(len(self.header)) != self.header):
+                    return
             if os.path.samestat(self.identity, _regular_cache_path(self.path)):
                 self.path.unlink()
                 self.path.parent.rmdir()

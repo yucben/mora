@@ -138,6 +138,20 @@ pub(crate) fn fragment_file(dir: &Path) -> Option<PathBuf> {
     resume_dir(name).then(|| dir.join("fragments.bin"))
 }
 
+/// Count and remove only files the worker would accept for this cache key.
+pub(crate) fn verified_fragments(dir: &Path, handle: &mut fs::File) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut header = [0; 44];
+    if !single_link(handle)?
+        || handle.read_exact(&mut header).is_err()
+        || !header.starts_with(b"Mora HLS v1\n")
+    {
+        return Ok(false);
+    }
+    let key: String = header[12..].iter().map(|b| format!("{b:02x}")).collect();
+    Ok(dir.file_name().and_then(|n| n.to_str()) == Some(&format!("resume-{key}")))
+}
+
 pub(crate) fn reclaim(root: &Path, desktop: bool) -> std::io::Result<()> {
     clean(
         root,
@@ -150,7 +164,6 @@ pub(crate) fn reclaim(root: &Path, desktop: bool) -> std::io::Result<()> {
 }
 
 fn remove_fragments(dir: &Path, file: &Path, cleanup: Cleanup) -> std::io::Result<()> {
-    use std::io::Read;
     #[cfg(windows)]
     let Some(guard) = crate::storage::pin(dir)?
     else {
@@ -162,17 +175,8 @@ fn remove_fragments(dir: &Path, file: &Path, cleanup: Cleanup) -> std::io::Resul
             if matches!(cleanup, Cleanup::DesktopStartup | Cleanup::WebImport) && age < RESUME_TTL {
                 return Ok(());
             }
-            // Verify the worker header before deleting anything with this name.
-            let mut handle = crate::storage::open_for_removal(file)?;
-            let mut header = [0; 44];
-            if !single_link(&handle)?
-                || handle.read_exact(&mut header).is_err()
-                || !header.starts_with(b"Mora HLS v1\n")
-            {
-                return Ok(());
-            }
-            let key: String = header[12..].iter().map(|b| format!("{b:02x}")).collect();
-            if dir.file_name().and_then(|n| n.to_str()) != Some(&format!("resume-{key}")) {
+            let mut handle = crate::storage::open_regular(file, true)?;
+            if !verified_fragments(dir, &mut handle)? {
                 return Ok(());
             }
             crate::storage::remove_open(file, handle)?;
