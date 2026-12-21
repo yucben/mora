@@ -38,7 +38,7 @@ jobs:
       - name: Freeze the CPU worker
         run: ./packaging/worker/build.ps1
       - name: Test the import code with the bundled dependencies
-        run: ./packaging/worker/.venv/Scripts/python.exe -m unittest scripts/test_ingest_worker.py
+        run: ./packaging/worker/.venv/Scripts/python.exe -m unittest scripts/test_ingest_worker.py scripts/test_download_recovery.py
       - name: Build current-user installer
         run: |
           cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 > $null

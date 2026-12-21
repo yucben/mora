@@ -402,6 +402,62 @@ if __name__ == "__main__":
     os.chmod(dest_path, 0o755)
 
 
+def verify_youtube_errors(browser, base_url: str) -> None:
+    # Keep intentional HTTP failures separate from the main page's error checks.
+    page = browser.new_page(viewport={"width": 1024, "height": 700})
+    page.goto(base_url, wait_until="networkidle")
+    page.get_by_test_id("toggle-import-btn").click()
+    probe = page.get_by_test_id("yt-probe-btn")
+    error = page.get_by_test_id("yt-import-error")
+    submit = page.get_by_test_id("yt-import-submit-btn")
+    toggle = page.get_by_test_id("locale-toggle")
+    url = page.get_by_test_id("yt-url-input")
+    link = "https://youtu.be/fictclip002"
+    url.fill(link)
+    raw = "stderr: /tmp/mock-worker https://example.invalid/" + "x" * 200
+    page.route("**/api/import/probe", lambda r: r.fulfill(
+        status=502, json={"error": raw, "error_code": "forbidden"}), times=1)
+    probe.click()
+    expect(error).to_have_text("视频解析失败。YouTube 限制了访问。请稍后重试或换一个公开视频。")
+    expect(url).to_have_value(link)
+    expect(probe).to_be_enabled()
+    expect(submit).to_have_count(0)
+    toggle.click()
+    expect(error).to_have_text("Could not load the video details. YouTube restricted access. Try again later or choose a public video.")
+    toggle.click()
+
+    page.route("**/api/import/probe", lambda r: r.fulfill(
+        status=409, json={"error": "video in Trash"}), times=1)
+    probe.click()
+    expect(error).to_contain_text("回收站")
+    expect(submit).to_have_count(0)
+
+    page.route("**/api/import/probe", lambda r: r.fulfill(
+        json={"video_id": "fictclip002", "title": "Demo", "duration_sec": 90}), times=1)
+    probe.click()
+    page.route("**/api/import/clip", lambda r: r.fulfill(
+        json={"status": "error", "error": raw, "error_code": "network"}), times=1)
+    submit.click()
+    expect(error).to_have_text("导入失败，已保留本次输入。连接中断。请检查网络后重试。")
+    expect(submit).to_have_text("重试导入")
+    toggle.click()
+    expect(error).to_have_text("Import failed. Your import settings are unchanged. Connection lost. Check your network and try again.")
+    page.route("**/api/import/clip", lambda r: r.fulfill(
+        status=503, json={"error": raw, "error_code": "service"}), times=1)
+    submit.click()
+    expect(error).to_have_text("Import failed. Your import settings are unchanged. Service temporarily unavailable. Try again later.")
+    toggle.click()
+    expect(error).to_have_text("导入失败，已保留本次输入。服务暂时不可用。请稍后重试。")
+    toggle.click()
+    page.route("**/api/import/clip", lambda r: r.fulfill(
+        status=503, json={"error": raw, "error_code": raw}), times=1)
+    submit.click()
+    expect(error).to_have_text("Import failed. Your import settings are unchanged. Try again later or choose another video.")
+    expect(submit).to_be_enabled()
+    expect(url).to_have_value(link)
+    page.close()
+
+
 def verify_changed_youtube_url(page) -> None:
     url = page.get_by_test_id("yt-url-input")
     probe = page.get_by_test_id("yt-probe-btn")
@@ -420,7 +476,8 @@ def verify_changed_youtube_url(page) -> None:
     url.fill(original)
     probe.click()
     submit.click()
-    expect(error).to_contain_text("Simulated failure")
+    expect(error).to_have_text("导入失败，已保留本次输入。请稍后重试或换一个视频。")
+    expect(submit).to_have_text("重试导入")
     url.fill(replacement)
     expect(url).to_be_focused()
     expect(submit).to_have_count(0)
@@ -496,7 +553,8 @@ def verify_model_download(page, tmp_dir: Path) -> None:
     expect(stage).to_contain_text("语音模型并缓存到本机")
     check_progress(49, "12-zh-model-49-1280.png")
 
-    expect(error).to_contain_text("Connection timed out")
+    expect(error).to_contain_text("等待超时。请稍后重试。")
+    expect(error).not_to_contain_text("Connection timed out")
     expect(error).to_contain_text("已保留本次输入")
     expect(error).to_be_in_viewport(ratio=1)
     expect(progress).to_have_count(0)
@@ -508,6 +566,9 @@ def verify_model_download(page, tmp_dir: Path) -> None:
     page.set_viewport_size({"width": 1024, "height": 700})
     toggle.click()
     expect(error).to_contain_text("Your import settings are unchanged")
+    expect(error).to_contain_text("The request timed out. Try again later.")
+    expect(error).not_to_contain_text("Connection timed out")
+    expect(page.get_by_test_id("yt-keep-video")).to_be_checked()
     expect(error).to_be_in_viewport(ratio=1)
     expect(submit).to_have_text("Retry Import")
     expect(submit).to_be_in_viewport(ratio=1)
@@ -1891,6 +1952,7 @@ def main() -> None:
             page.keyboard.press("Enter")
             page.wait_for_selector('[data-testid="yt-url-input"]', timeout=2000)
 
+            verify_youtube_errors(browser, base_url)
             verify_changed_youtube_url(page)
             page.locator('[data-testid="yt-probe-btn"]').click()
             page.wait_for_selector('[data-testid="yt-chapters-list"]', timeout=4000)

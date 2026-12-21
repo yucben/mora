@@ -1762,6 +1762,28 @@ class TestMediaErrorSanitization(unittest.TestCase):
         "?expire=9999&sig=TOPSECRET&ip=198.51.100.7"
     )
 
+    def test_worker_preserves_only_known_error_categories(self):
+        for message, category in (
+            ("Remote end closed connection without response", "network error"),
+            ("Video unavailable", "video unavailable"),
+            ("Private video", "video unavailable"),
+            ("Sign in to confirm", "forbidden"),
+            ("[Errno 28] No space left on device", "disk full"),
+            ("[WinError 112] disk", "disk full"),
+            ("Permission denied", "permission denied"),
+            ("Unknown download failure", "download error"),
+        ):
+            text = f"{message} {self.SENSITIVE_URL}"
+            self.assertEqual(iw._media_error_detail(text), category)
+            self.assertEqual(iw._media_error_detail(RuntimeError(text)), category)
+
+    def test_multiline_conversion_failure_keeps_stage_on_last_line(self):
+        result = types.SimpleNamespace(returncode=1, stderr="first\r\nsecond\n")
+        with mock.patch.object(iw.subprocess, "run", return_value=result):
+            with self.assertRaises(iw.MediaError) as error:
+                iw._run_ffmpeg_to_wav("ffmpeg", Path("a"), Path("b"), 0, None)
+        self.assertEqual(str(error.exception), "ffmpeg conversion failed (exit 1): first second")
+
     def test_hls_http_error_hides_signed_url_and_ip_keeps_status(self) -> None:
         err = urllib.error.HTTPError(
             self.SENSITIVE_URL, 403, "Forbidden", {}, None

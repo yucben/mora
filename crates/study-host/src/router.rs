@@ -221,7 +221,7 @@ impl HttpResponse {
             ImportError::WorkerFailed(_) => 502,
             ImportError::Timeout(_) => 504,
         };
-        Self::error(status, err.to_string())
+        Self::json(status, &serde_json::json!({ "error": err.to_string(), "error_code": err.code() }))
     }
 }
 
@@ -2237,6 +2237,69 @@ if args.cmd == "import":
     }
 
     #[test]
+    fn desktop_probe_uses_desktop_data_and_keeps_error_when_log_unwritable() {
+        let (base, ctx) = setup_fixture("desktop-probe-log");
+        let root = base.join("data");
+        let worker = prepare_test_worker(&base, "#!/usr/bin/env python3\nimport sys\nsys.exit('video unavailable')");
+        let ctx = AppContext::with_import_config(
+            ctx.store.clips_root().to_path_buf(),
+            ctx.ui_dir,
+            ImportConfig {
+                worker_cmd: Some(worker),
+                desktop_data: Some(root.clone()),
+                ..ImportConfig::default()
+            },
+        );
+        let probe = || dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/probe",
+            br#"{"url":"https://youtu.be/failprobe"}"#,
+            None,
+        );
+        let failure = probe();
+        assert_eq!(failure.status, 502);
+        assert!(!ctx.store.clips_root().join("import-errors.log").exists());
+        let log = root.join("import-errors.log");
+        assert!(log.is_file());
+        fs::remove_file(&log).unwrap();
+        fs::create_dir(&log).unwrap();
+        assert_eq!(probe(), failure);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn import_failure_records_only_stage_and_reason_with_http_status() {
+        let (base, ctx) = setup_import_fixture("import-log", r#"#!/usr/bin/env python3
+import os, sys
+assert os.environ["MORA_IMPORT_TEMP"].startswith(sys.argv[sys.argv.index("--clips-dir") + 1])
+print('PROGRESS:{"stage":"downloading","progress_pct":23}', file=sys.stderr)
+sys.exit("ERROR: Media download failed: HTTP Error 403: Forbidden https://secret /home/user --token=secret")
+"#);
+        let start = dispatch(
+            &ctx,
+            &HttpMethod::Post,
+            "/api/import/clip",
+            br#"{"url":"https://youtu.be/secret-video","title":"Secret Title"}"#,
+            None,
+        );
+        assert_eq!(start.status, 202);
+        let snapshot: serde_json::Value = serde_json::from_slice(&start.body).unwrap();
+        assert!(snapshot.get("error_code").is_none());
+        let job = poll_job_until_terminal(&ctx, snapshot["job_id"].as_str().unwrap());
+        assert_eq!(job["error_code"], "forbidden", "{job}");
+        assert_eq!(job["stage"], "failed");
+        let log = fs::read(ctx.store.clips_root().join("import-errors.log")).unwrap();
+        let mut record: serde_json::Value = serde_json::from_slice(&log).unwrap();
+        assert!(record.as_object_mut().unwrap().remove("unix_seconds").unwrap().is_u64());
+        assert_eq!(record, serde_json::json!({
+            "stage": "downloading", "reason": "forbidden", "http_status": 403
+        }));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn import_enforces_concurrency_cap_streams_progress_and_reports_errors() {
         let mock_worker = r#"#!/usr/bin/env python3
 import argparse
@@ -2350,6 +2413,13 @@ if args.cmd == "import":
         assert_eq!(probe_err.status, 502);
         let pev: serde_json::Value = serde_json::from_slice(&probe_err.body).unwrap();
         assert!(pev["error"].as_str().unwrap().contains("video unavailable"));
+        assert_eq!(pev["error_code"], "unavailable");
+        let log = ctx.store.clips_root().join("import-errors.log");
+        let probe_record: serde_json::Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+        assert_eq!(probe_record["stage"], "probe");
+        assert_eq!(probe_record["reason"], "unavailable");
+        assert!(probe_record["unix_seconds"].as_u64().unwrap() > 0);
+        assert_eq!(probe_record.as_object().unwrap().len(), 3);
 
         let (timeout_base, timeout_ctx) = setup_import_fixture_with_timeouts(
             "import-hangprobe",
@@ -2427,6 +2497,8 @@ if args.cmd == "import":
             None,
         );
         assert_eq!(other_clip.status, 429);
+        let busy: serde_json::Value = serde_json::from_slice(&other_clip.body).unwrap();
+        assert_eq!(busy["error_code"], "busy");
 
         // Release worker and verify clean completion
         fs::write(&release_flag, "go").unwrap();
@@ -2448,6 +2520,7 @@ if args.cmd == "import":
         let failed = poll_job_until_terminal(&ctx, &fail_id);
         assert_eq!(failed["status"], "error");
         assert_eq!(failed["stage"], "failed");
+        assert_eq!(failed["error_code"], "unknown");
         assert!(failed["error"]
             .as_str()
             .unwrap()
@@ -2535,6 +2608,10 @@ sys.exit("reached end of recording")
         let done = poll_job_until_terminal(&ctx, &job_id);
         assert_eq!(done["status"], "error");
         assert!(done["error"].as_str().unwrap().contains("timed out"));
+        assert_eq!(done["error_code"], "timeout");
+        let log = fs::read(ctx.store.clips_root().join("import-errors.log")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&log).unwrap();
+        assert_eq!(record["reason"], "timeout");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "import timeout leaked worker descendants or pipe handles: {:?}",

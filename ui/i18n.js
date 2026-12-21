@@ -233,8 +233,20 @@ const MESSAGES = {
     'stage1.ytStage.failed': '导入失败',
     'stage1.ytErrEmptyUrl': '请输入 YouTube 视频链接',
     'stage1.ytErrInvalidUrl': '链接格式无效：请输入有效的 YouTube 链接（youtube.com / youtu.be）',
-    'stage1.ytErrProbeFailed': '视频解析失败：{error}',
-    'stage1.ytErrImportFailed': '导入失败，已保留本次输入。{error}',
+    'stage1.ytErrProbeFailed': '视频解析失败。{reason}',
+    'stage1.ytErrImportFailed': '导入失败，已保留本次输入。{reason}',
+    'stage1.ytFailure.timeout': '等待超时。请稍后重试。',
+    'stage1.ytFailure.network': '连接中断。请检查网络后重试。',
+    'stage1.ytFailure.service': '服务暂时不可用。请稍后重试。',
+    'stage1.ytFailure.forbidden': 'YouTube 限制了访问。请稍后重试或换一个公开视频。',
+    'stage1.ytFailure.unavailable': '视频无法播放。请检查链接或换一个视频。',
+    'stage1.ytFailure.rate_limit': '请求过于频繁。请稍后重试。',
+    'stage1.ytFailure.model': '语音模型未就绪。请检查网络后重试。',
+    'stage1.ytFailure.no_speech': '未识别到语音。请换一个人声清晰的视频。',
+    'stage1.ytFailure.conversion': '无法处理音频。请换一个视频重试。',
+    'stage1.ytFailure.storage': '无法保存文件。请检查可用空间和写入权限后重试。',
+    'stage1.ytFailure.busy': '另一项任务正在进行。请稍后重试。',
+    'stage1.ytFailure.unknown': '请稍后重试或换一个视频。',
 
     // Stage 2: Blind Dictation
     'stage2.badgeBlind': '盲听',
@@ -650,8 +662,20 @@ const MESSAGES = {
     'stage1.ytStage.failed': 'Import failed',
     'stage1.ytErrEmptyUrl': 'Enter a YouTube video URL',
     'stage1.ytErrInvalidUrl': 'Invalid URL: enter a valid YouTube link (youtube.com / youtu.be)',
-    'stage1.ytErrProbeFailed': 'Failed to probe video: {error}',
-    'stage1.ytErrImportFailed': 'Import failed. Your import settings are unchanged. {error}',
+    'stage1.ytErrProbeFailed': 'Could not load the video details. {reason}',
+    'stage1.ytErrImportFailed': 'Import failed. Your import settings are unchanged. {reason}',
+    'stage1.ytFailure.timeout': 'The request timed out. Try again later.',
+    'stage1.ytFailure.network': 'Connection lost. Check your network and try again.',
+    'stage1.ytFailure.service': 'Service temporarily unavailable. Try again later.',
+    'stage1.ytFailure.forbidden': 'YouTube restricted access. Try again later or choose a public video.',
+    'stage1.ytFailure.unavailable': 'Video unavailable. Check the link or choose another video.',
+    'stage1.ytFailure.rate_limit': 'Too many requests. Try again later.',
+    'stage1.ytFailure.model': 'The speech model is unavailable. Check your network and try again.',
+    'stage1.ytFailure.no_speech': 'No speech detected. Choose a video with clear speech.',
+    'stage1.ytFailure.conversion': 'Could not process the audio. Try another video.',
+    'stage1.ytFailure.storage': 'Could not save files. Check free space and write permissions, then try again.',
+    'stage1.ytFailure.busy': 'Another task is running. Try again shortly.',
+    'stage1.ytFailure.unknown': 'Try again later or choose another video.',
 
     // Stage 2: Blind Dictation
     'stage2.badgeBlind': 'BLIND',
@@ -999,6 +1023,12 @@ export function translateClipKind(rawKind) {
     lecture: '讲座',
   };
   return map[norm] || rawKind || '';
+}
+
+export function translateImportError({ key, code }) {
+  if (code === undefined) return t(key);
+  const reason = `stage1.ytFailure.${code}`;
+  return t(key, { reason: t(Object.hasOwn(MESSAGES.en, reason) ? reason : 'stage1.ytFailure.unknown') });
 }
 
 export function translateImportStage(rawStage) {

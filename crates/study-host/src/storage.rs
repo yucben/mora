@@ -98,6 +98,11 @@ pub(crate) fn usage(store: &ClipStore, desktop: Option<&Path>) -> io::Result<Usa
         for entry in fs::read_dir(clips)? {
             let path = entry?.path();
             let Some(m) = metadata(&path)? else { continue };
+            if (m.is_file() && path.file_name().is_some_and(|n| n == crate::import_log::FILE_NAME))
+                || (m.is_dir() && scratch::is_web_cache(&path))
+            {
+                continue;
+            }
             if m.is_dir() && metadata(&path.join(".mora-trashed-v1"))?.is_some_and(|m| m.is_dir()) {
                 usage.trash += bytes(&path)?;
             } else {
@@ -194,7 +199,7 @@ fn remove_open(path: &Path, handle: fs::File) -> io::Result<()> {
 // Keep each existing parent open without FILE_SHARE_DELETE while cleaning.
 // A missing directory is skipped, never rediscovered through a changed path.
 #[cfg(windows)]
-fn pin(path: &Path) -> io::Result<Option<fs::File>> {
+pub(crate) fn pin(path: &Path) -> io::Result<Option<fs::File>> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::*;
     let dir = fs::OpenOptions::new().read(true)
@@ -274,6 +279,15 @@ mod tests {
         let cache = root.join("ingest-old-12345678");
         fs::create_dir(&cache).unwrap();
         fs::write(cache.join("temp"), b"tmp").unwrap();
+        let resume = root.join(format!("resume-{}", "1".repeat(64)));
+        fs::create_dir(&resume).unwrap();
+        fs::write(resume.join("fragments.bin"), b"Mora HLS v1\ncache").unwrap();
+        let web_root = scratch::web_cache(&clips).unwrap();
+        fs::write(clips.join("import-errors.log"), b"diagnostics").unwrap();
+        let web_active = web_root.join("ingest-active");
+        fs::create_dir(&web_active).unwrap();
+        scratch::web_cache(&clips).unwrap();
+        assert!(web_active.is_dir());
         fs::write(root.join("other"), b"other").unwrap();
         #[cfg(unix)]
         {
@@ -295,13 +309,14 @@ mod tests {
         });
         let overview = dispatch(&ctx, &HttpMethod::Get, "/api/storage", b"", None);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&overview.body).unwrap(),
-            serde_json::json!({"learning":16, "trash":4, "cache":7, "model":4}));
+            serde_json::json!({"learning":16, "trash":4, "cache":24, "model":4}));
         let delete = |body| dispatch(&ctx, &HttpMethod::Delete, "/api/storage", body, None).status;
         assert_eq!(delete(br#""../clips""#), 400);
         assert_eq!(delete(br#""trash""#), 400);
         assert_eq!(delete(br#""model""#), 409);
         assert_eq!(delete(br#""cache""#), 200);
         assert!(!cache.exists());
+        assert!(!resume.exists() && web_active.is_dir());
         assert!(!part.exists() && foreign.exists());
         assert!(root.join("other").is_file());
         for path in &saved {

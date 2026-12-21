@@ -20,6 +20,7 @@ import {
   translateDiffTier,
   translateClipKind,
   translateImportStage,
+  translateImportError,
   translateCoachProvider,
   translateAcceptedNote,
   translateAutoBlindspotNote,
@@ -85,7 +86,7 @@ const state = {
     kind: 'podcast',
     submitting: false,
     autoSelect: false,
-    error: null, // { key, params } | null
+    error: null, // { key, code? } | null
     job: null, // { job_id, clip_id, status, stage, progress_pct, clip, error }
     pollTimer: null,
     pollErrorCount: 0,
@@ -278,25 +279,6 @@ function normalizeYoutubeUrl(raw) {
   }
 }
 
-function extractErrorDetail(err) {
-  const msg = String(err?.message || err || '').trim();
-  const jsonIdx = msg.indexOf('{');
-  if (jsonIdx !== -1) {
-    try {
-      const parsed = JSON.parse(msg.slice(jsonIdx));
-      if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
-        return parsed.error.trim();
-      }
-      if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
-        return parsed.message.trim();
-      }
-    } catch {
-      // fall back to raw message
-    }
-  }
-  return msg;
-}
-
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -356,6 +338,12 @@ async function apiJson(url, options = {}) {
   }
   const resp = await fetch(url, { ...options, headers });
   if (!resp.ok) {
+    if (url.startsWith('/api/import/')) {
+      // Read the code before truncation. Never put worker output into a UI error.
+      const err = new Error(`HTTP ${resp.status}: import`);
+      err.importFailure = await resp.json().catch(() => null);
+      throw err;
+    }
     let detail = '';
     try {
       const text = await resp.text();
@@ -3524,7 +3512,7 @@ function buildYoutubeImportPanel() {
         className: 'import-error',
         role: 'alert',
         dataset: { testid: 'yt-import-error' },
-        text: t(yt.error.key, yt.error.params || null),
+        text: translateImportError(yt.error),
       })
     );
   }
@@ -3779,6 +3767,16 @@ function youtubeTitle(title) {
   return String(title || '').trim().slice(0, 120).replace(/[\uD800-\uDBFF]$/, '');
 }
 
+function youtubeFailure(key, failure) {
+  const detail = failure?.error ?? failure?.message;
+  if (detail === 'video in Trash') return { key: 'stage1.ytInTrash' };
+  if (detail === 'video no longer saved') return { key: 'stage1.ytMissing' };
+
+  // Older hosts only report a message. Keep known timeouts actionable.
+  const code = failure?.error_code ?? (/timed out/i.test(detail) ? 'timeout' : 'unknown');
+  return { key, code };
+}
+
 async function handleYoutubeProbe() {
   const yt = state.ytImport;
   if (yt.probing || yt.submitting || isYtImportRunning()) return;
@@ -3822,10 +3820,7 @@ async function handleYoutubeProbe() {
     if (seq !== yt.probeSeq) return;
     yt.probing = false;
     yt.probe = null;
-    const detail = extractErrorDetail(err);
-    yt.error = detail === 'video in Trash'
-      ? { key: 'stage1.ytInTrash' }
-      : { key: 'stage1.ytErrProbeFailed', params: { error: detail } };
+    yt.error = youtubeFailure('stage1.ytErrProbeFailed', err.importFailure);
     if (state.stage === 1) {
       renderStageContent();
     }
@@ -3912,12 +3907,9 @@ function finalizeYoutubeImportError(job, fallbackErr = null) {
   yt.job = job || null;
   yt.open = true;
 
-  const detail = String(job?.error || fallbackErr || '').trim();
-  if (detail === 'video in Trash' || detail === 'video no longer saved') {
+  yt.error = youtubeFailure('stage1.ytErrImportFailed', job || fallbackErr);
+  if (yt.error.key === 'stage1.ytInTrash' || yt.error.key === 'stage1.ytMissing') {
     yt.probe = null;
-    yt.error = { key: detail === 'video in Trash' ? 'stage1.ytInTrash' : 'stage1.ytMissing' };
-  } else {
-    yt.error = { key: 'stage1.ytErrImportFailed', params: { error: detail } };
   }
 
   if (state.stage === 1) {
@@ -3927,7 +3919,7 @@ function finalizeYoutubeImportError(job, fallbackErr = null) {
     dom.stageViewport.querySelector('.import-error')?.scrollIntoView({ block: 'nearest' });
   } else {
     setStatus(
-      t(yt.error.key, yt.error.params),
+      translateImportError(yt.error),
       'error',
       4800
     );
@@ -3972,7 +3964,7 @@ async function pollYoutubeImportJob(jobId) {
       scheduleYoutubeImportPoll(jobId);
       return;
     }
-    finalizeYoutubeImportError(null, extractErrorDetail(err));
+    finalizeYoutubeImportError(null, err.importFailure);
   }
 }
 
@@ -4026,7 +4018,7 @@ async function handleYoutubeImportSubmit(url) {
       scheduleYoutubeImportPoll(job.job_id);
     }
   } catch (err) {
-    finalizeYoutubeImportError(null, extractErrorDetail(err));
+    finalizeYoutubeImportError(null, err.importFailure);
   }
 }
 
