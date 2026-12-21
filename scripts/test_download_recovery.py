@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import wave
 from unittest import mock
 
 import yt_dlp
@@ -26,7 +27,7 @@ PARTS = [b"init" * 50, b"one" * 2000, b"two" * 3000, b"three" * 4000]
 OWNER = b"com.yucben.mora worker scratch v1\n"
 
 
-def download(root: Path, base: str) -> bytes:
+def download(root: Path, base: str, mode: str = "download") -> bytes:
     """Replace only YouTube lookup and routing, keeping the native downloader."""
     original_open = yt_dlp.YoutubeDL.urlopen
 
@@ -40,14 +41,30 @@ def download(root: Path, base: str) -> bytes:
         assert request.url.startswith(base + "/")
         return original_open(ydl, request)
 
+    info = {
+        "id": "fictclip001", "title": "Synthetic", "duration": 30,
+        "extractor": "Local", "extractor_key": "Local",
+        "formats": [{"format_id": "234", "ext": "m4a", "protocol": "m3u8_native",
+                     "vcodec": "none", "acodec": "aac", "url": base + "/index.m3u8"}],
+    }
+
     def lookup(ydl, *args, **kwargs):
         ydl.params.update(cachedir=False, proxy="", fixup="never")
-        return ydl.process_ie_result({
-            "id": "fictclip001", "title": "Synthetic", "duration": 30,
-            "extractor": "Local", "extractor_key": "Local",
-            "formats": [{"format_id": "234", "ext": "m4a", "protocol": "m3u8_native",
-                         "vcodec": "none", "acodec": "aac", "url": base + "/index.m3u8"}],
-        }, download=True)
+        return ydl.process_ie_result(info, download=True)
+
+    def convert(ffmpeg, media, wav, offset, trim):
+        assert media.read_bytes() == b"".join(PARTS)
+        with wave.open(str(wav), "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(bytes(32000 * (10 if mode == "short" else 30)))
+
+    def prepare_model(progress):
+        if mode == "model-failure":
+            raise iw.MediaError("Model unavailable")
+        if mode == "pause-model":
+            (root / "paused").touch()
+            time.sleep(30)
+        return "model"
 
     with (
         tempfile.TemporaryDirectory(dir=root, ignore_cleanup_errors=True) as staging,
@@ -55,7 +72,25 @@ def download(root: Path, base: str) -> bytes:
         mock.patch.object(yt_dlp.YoutubeDL, "extract_info", lookup),
         mock.patch.object(yt_dlp.YoutubeDL, "urlopen", open_local),
     ):
-        return iw._download_source("https://youtu.be/fictclip001", "234", Path(staging)).read_bytes()
+        if mode == "download":
+            return iw._download_source("https://youtu.be/fictclip001", "234", Path(staging)).read_bytes()
+        with (
+            mock.patch.object(tempfile, "tempdir", staging),
+            mock.patch.object(iw, "_extract_youtube_info", return_value=info),
+            mock.patch.object(iw, "_cached_thumbnail", return_value=None),
+            mock.patch.object(iw, "resolve_ffmpeg_exe", return_value="synthetic"),
+            mock.patch.object(iw, "_run_ffmpeg_to_wav", convert),
+            mock.patch.object(iw, "packaged_model_requested", return_value=True),
+            mock.patch.object(iw, "ensure_base_en_model", prepare_model),
+            mock.patch.object(iw, "transcribe_recording", return_value=([iw.WordTok("Test.", 1, 2)], [])),
+            mock.patch.object(iw, "segment_words_strategy_d", return_value=[
+                iw.ClipSegment(1, 1000, 2000, 900, 2100, "Test.")]),
+        ):
+            iw.cmd_import(iw.build_parser().parse_args([
+                "import", "--url", "https://youtu.be/fictclip001", "--video-id=fictclip001",
+                "--title", "Example", "--clip-id", "example", "--clips-dir", str(root / "clips"),
+            ]))
+        return (root / "clips" / "example" / "audio.wav").read_bytes()
 
 
 class DownloadRecovery(unittest.TestCase):
@@ -66,6 +101,8 @@ class DownloadRecovery(unittest.TestCase):
         (self.root / ".owner").write_bytes(OWNER)
         self.requests = []
         self.failures = []
+        self.manifest_requests = 0
+        self.manifest_failures = []
         self.revision = "A"
         self.signature = "PRIVATE1"
         self.waiting = threading.Event()
@@ -77,6 +114,17 @@ class DownloadRecovery(unittest.TestCase):
 
             def do_GET(handler):
                 if handler.path == "/index.m3u8":
+                    self.manifest_requests += 1
+                    if self.manifest_failures:
+                        failure = self.manifest_failures.pop()
+                        if failure == "short":
+                            handler.send_response(200)
+                            handler.send_header("Content-Length", "320")
+                            handler.end_headers()
+                            handler.wfile.write(b"x" * 20)
+                        else:
+                            handler.send_error(failure)
+                        return
                     def url(n):
                         if n == 0:
                             return (f"https://cdn.googlevideo.com/videoplayback?id=asset&itag=234"
@@ -118,7 +166,7 @@ class DownloadRecovery(unittest.TestCase):
         self.assertEqual(download(self.root, self.base), b"".join(PARTS))
         self.assertEqual(self.requests, requested)
 
-    def fail(self):
+    def fail_download(self):
         self.failures = [503] * 5
         with self.assertRaisesRegex(iw.MediaError, "HTTP 503"):
             download(self.root, self.base)
@@ -128,9 +176,82 @@ class DownloadRecovery(unittest.TestCase):
         return cache
 
     def test_limited_retries_then_resume_after_new_signature(self):
-        cache = self.fail()
+        cache = self.fail_download()
+        self.assertEqual(self.manifest_requests, 1)
         self.finish([2, 3])
         self.assertFalse(cache.exists())
+
+    def test_incomplete_read_reports_network_error(self):
+        from yt_dlp.networking.exceptions import IncompleteRead
+        original = yt_dlp.YoutubeDL.urlopen
+        attempts = []
+
+        def short_read(ydl, request):
+            if request.url == self.base + "/2":
+                attempts.append(request.url)
+                raise IncompleteRead(20, 300)
+            return original(ydl, request)
+
+        with mock.patch.object(yt_dlp.YoutubeDL, "urlopen", short_read):
+            with self.assertRaisesRegex(iw.MediaError, "network error"):
+                download(self.root, self.base)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(self.manifest_requests, 1)
+        self.finish([2, 3])
+
+    def test_playlist_retry_is_limited_to_transient_errors(self):
+        self.manifest_failures = ["short", 503]
+        self.finish([0, 1, 2, 3])
+        self.assertEqual(self.manifest_requests, 3)
+        for failure, expected, count in (("short", "network error", 3), (403, "HTTP 403", 1)):
+            self.manifest_requests = 0
+            self.manifest_failures = [failure] * 5
+            with self.assertRaisesRegex(iw.MediaError, expected):
+                download(self.root, self.base)
+            self.assertEqual(self.manifest_requests, count)
+
+    def finish_import(self):
+        self.requests.clear()
+        self.signature = "PRIVATE2"
+        self.assertTrue(download(self.root, self.base, "publish").startswith(b"RIFF"))
+        self.assertEqual(self.requests, [])
+        self.assertFalse(list(self.root.glob("resume-*/fragments.bin")))
+
+    def test_complete_download_survives_model_failure_until_publication(self):
+        with self.assertRaisesRegex(iw.MediaError, "Model unavailable"):
+            download(self.root, self.base, "model-failure")
+        self.finish_import()
+
+    def test_complete_download_survives_worker_kill(self):
+        proc = subprocess.Popen([sys.executable, "-B", __file__, "download", str(self.root),
+                                 self.base, "pause-model"])
+        try:
+            deadline = time.monotonic() + 15
+            while not (self.root / "paused").exists():
+                self.assertIsNone(proc.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+        self.finish_import()
+
+    def test_short_media_is_not_reused(self):
+        with self.assertRaisesRegex(iw.MediaError, "shorter"):
+            download(self.root, self.base, "short")
+        self.finish([0, 1, 2, 3])
+
+    def test_decoding_corrupt_media_discards_held_download(self):
+        cache = iw._FragmentCache(self.root, "b" * 64)
+        cache.restore({"dest_stream": io.BytesIO()}, 1)
+        cache.append(b"damaged", 1)
+        cache.close()
+        result = subprocess.CompletedProcess([], 1, stderr="Invalid data found when processing input")
+        with iw._hold_until_publication(), mock.patch.object(iw.subprocess, "run", return_value=result):
+            iw._held_downloads.get().append(cache)
+            with self.assertRaisesRegex(iw.MediaError, "ffmpeg conversion failed"):
+                iw._run_ffmpeg_to_wav("synthetic", Path("source"), Path("audio"), 0, None)
+        self.assertFalse(cache.path.exists())
 
     def test_single_transient_error_does_not_restart_media(self):
         for error in (403, 503, "disconnect"):
@@ -159,30 +280,30 @@ class DownloadRecovery(unittest.TestCase):
         self.finish([2, 3])
 
     def test_new_media_revision_starts_over(self):
-        self.fail()
+        self.fail_download()
         self.revision = "B"
         self.finish([0, 1, 2, 3])
 
     def test_torn_last_record_is_fetched_again(self):
-        cache = self.fail()
+        cache = self.fail_download()
         cache.write_bytes(cache.read_bytes()[:-3])
         self.finish([1, 2, 3])
 
     def test_corrupted_record_is_fetched_again(self):
-        cache = self.fail()
+        cache = self.fail_download()
         contents = bytearray(cache.read_bytes())
         contents[-1] ^= 1
         cache.write_bytes(contents)
         self.finish([1, 2, 3])
 
     def test_stale_cache_starts_over(self):
-        cache = self.fail()
+        cache = self.fail_download()
         old = time.time() - 8 * 86400
         os.utime(cache, (old, old))
         self.finish([0, 1, 2, 3])
 
     def test_unsafe_file_is_not_used_or_deleted(self):
-        cache = self.fail()
+        cache = self.fail_download()
         other = self.root / "unrelated"
         cache.rename(other)
         os.link(other, cache)
@@ -225,6 +346,6 @@ class DownloadRecovery(unittest.TestCase):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["download"]:
-        download(Path(sys.argv[2]), sys.argv[3])
+        download(Path(sys.argv[2]), *sys.argv[3:])
     else:
         unittest.main()

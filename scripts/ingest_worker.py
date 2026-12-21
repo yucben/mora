@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import errno
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -664,6 +666,7 @@ def _media_error_detail(error: BaseException | str | None) -> str:
     if isinstance(error, PermissionError) or "permission denied" in lowered or "access is denied" in lowered:
         return "permission denied"
     if (isinstance(error, (ConnectionError, urllib.error.URLError, http.client.HTTPException))
+            or re.search(r"\b\d+ bytes read, \d+ more expected\b", lowered)
             or any(x in lowered for x in ("remote end closed connection", "connection reset",
                                           "connection refused", "network is unreachable",
                                           "name resolution", "failed to resolve", "incomplete read"))):
@@ -823,6 +826,10 @@ def _run_ffmpeg_to_wav(
     )
     if res.returncode != 0:
         err_msg = " ".join((res.stderr or res.stdout or "").splitlines()).strip()
+        if any(detail in err_msg.lower() for detail in (
+            "invalid data found when processing input", "corrupt input packet", "error while decoding stream",
+        )):
+            _discard_held_downloads()
         raise MediaError(f"ffmpeg conversion failed (exit {res.returncode}): {err_msg}")
 
 
@@ -1071,19 +1078,56 @@ class _FragmentCache:
             self.file = None
 
 
-def _resuming_downloader(root: Path, keep_video: bool):
+_held_downloads: ContextVar[list[_FragmentCache] | None] = ContextVar("held_downloads", default=None)
+
+
+@contextmanager
+def _hold_until_publication():
+    # A successful HTTP transfer is not yet a durable library entry. Hold all
+    # downloaded tracks across conversion, model preparation and the first batch.
+    token = _held_downloads.set([])
+    try:
+        yield
+    finally:
+        _held_downloads.reset(token)
+
+
+def _discard_held_downloads() -> None:
+    for cache in _held_downloads.get() or ():
+        cache.discard()
+
+
+def _resuming_downloader(root: Path | None, keep_video: bool):
     from yt_dlp import YoutubeDL
     from yt_dlp.downloader import get_suitable_downloader
     from yt_dlp.downloader.hls import HlsFD
+    from yt_dlp.networking.exceptions import HTTPError, TransportError
 
     class ResumingHls(HlsFD):
+        def real_download(self, filename, info_dict):
+            # Native retries start *after* the playlist has been read. Never
+            # retry the entire download when just one fragment fails.
+            self.playlist_ready = False
+            for attempt in range(3):
+                try:
+                    return super().real_download(filename, info_dict)
+                except (HTTPError, TransportError) as exc:
+                    if self.playlist_ready or attempt == 2:
+                        raise
+                    if isinstance(exc, HTTPError):
+                        if exc.status not in (408, 500, 502, 503, 504):
+                            raise
+                        exc.close()
+                    time.sleep(0.5 * (attempt + 1))
+
         def _prepare_and_start_frag_download(self, ctx, info_dict):
             # Start the progress counter after parsing the fresh playlist.
+            self.playlist_ready = True
             self._prepare_frag_download(ctx)
 
         def download_and_append_fragments(self, ctx, fragments, info_dict, **kwargs):
             key = _resume_key(info_dict, fragments, keep_video)
-            cache = _FragmentCache(root, key) if key and not kwargs else None
+            cache = _FragmentCache(root, key) if root and key and not kwargs else None
             try:
                 if cache:
                     cache.restore(ctx, len(fragments))
@@ -1096,7 +1140,11 @@ def _resuming_downloader(root: Path, keep_video: bool):
                     cache.close()
                 ctx["dest_stream"].close()
             if success and cache:
-                cache.discard()
+                held = _held_downloads.get()
+                if held is None:
+                    cache.discard()
+                else:
+                    held.append(cache)
             return success
 
     class ResumingYoutubeDL(YoutubeDL):
@@ -1144,8 +1192,10 @@ def _download_source(url: str, fmt_id: str, tmp_dir: Path, keep_video: bool = Fa
     if keep_video:
         opts.update(merge_output_format="mp4", ffmpeg_location=resolve_ffmpeg_exe())
     try:
-        root = _resume_root()
-        downloader = _resuming_downloader(root, keep_video) if root else yt_dlp.YoutubeDL
+        try:
+            downloader = _resuming_downloader(_resume_root(), keep_video)
+        except ImportError:
+            downloader = yt_dlp.YoutubeDL
         with downloader(opts) as ydl:
             if ydl.download([url]):
                 raise MediaError("Media download failed")
@@ -1994,6 +2044,7 @@ def write_clip_atomic(
             raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}") from exc
         raise
 
+    _discard_held_downloads()
     return {
         "id": clip_id,
         "title": clean_title,
@@ -2290,7 +2341,7 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
 
     emit_progress("downloading", 15)
     scratch = _resume_root() if is_packaged_app() else None
-    with tempfile.TemporaryDirectory(
+    with _hold_until_publication(), tempfile.TemporaryDirectory(
         prefix=f"ingest-{clip_id}-", dir=scratch, ignore_cleanup_errors=True
     ) as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -2317,6 +2368,7 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
 
         duration_ms = verify_wav_16k_mono(wav_path)
         if youtube and duration_ms + 1000 < float(vid_dur_raw) * 1000:
+            _discard_held_downloads()
             raise MediaError("Downloaded audio is shorter than the source")
 
         model_path: str | None = None

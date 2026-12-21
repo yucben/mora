@@ -102,7 +102,7 @@ Mora clears drafts, saved positions, favorites and custom titles for deleted cli
 
 ### Storage
 
-Open Settings in the library to see the size of saved content and Trash. The desktop app also lets you clear temporary import files or remove the English speech model after a lookup or import finishes. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
+Open Settings in the library to see the size of saved content, temporary files and Trash. Both versions let you clear the download cache after a lookup or import finishes. The desktop app also lets you remove the English speech model. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
 
 ## Appearance
 

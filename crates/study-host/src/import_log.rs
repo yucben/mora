@@ -1,8 +1,8 @@
 //! Import diagnostics stay in the library. Only these typed fields can reach disk.
-use crate::scratch::ordinary;
+use crate::scratch::{ordinary, single_link};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -185,24 +185,6 @@ impl Failure {
         file.seek(SeekFrom::End(0))?;
         file.write_all(&line)
     }
-}
-
-#[cfg(unix)]
-fn single_link(file: &File) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(file.metadata()?.nlink() == 1)
-}
-
-#[cfg(windows)]
-fn single_link(file: &File) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the verified handle stays open, and info is a writable Win32 output buffer.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info.nNumberOfLinks == 1)
 }
 
 #[cfg(test)]

@@ -20,6 +20,26 @@ pub(crate) fn ordinary(m: &fs::Metadata) -> bool {
     !m.is_symlink()
 }
 
+#[cfg(unix)]
+pub(crate) fn single_link(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() == 1)
+}
+
+#[cfg(windows)]
+pub(crate) fn single_link(file: &fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the verified handle stays open, and info is a writable Win32 output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks == 1)
+}
+
 fn owned(root: &Path) -> bool {
     let marker = root.join(".owner");
     root.symlink_metadata()
@@ -35,6 +55,7 @@ enum Cleanup {
     DesktopStartup,
     WebImport,
     ClearCache,
+    ClearWebCache,
 }
 
 /// An interrupted initialization must never lock the user out of saved lessons.
@@ -112,33 +133,49 @@ pub(crate) fn is_web_cache(path: &Path) -> bool {
     ) && owned(path)
 }
 
-pub(crate) fn reclaim(root: &Path) -> std::io::Result<()> {
-    clean(root, Cleanup::ClearCache)
+pub(crate) fn fragment_file(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
+    resume_dir(name).then(|| dir.join("fragments.bin"))
 }
 
-fn remove_fragments(dir: &Path, cleanup: Cleanup) -> std::io::Result<()> {
+pub(crate) fn reclaim(root: &Path, desktop: bool) -> std::io::Result<()> {
+    clean(
+        root,
+        if desktop {
+            Cleanup::ClearCache
+        } else {
+            Cleanup::ClearWebCache
+        },
+    )
+}
+
+fn remove_fragments(dir: &Path, file: &Path, cleanup: Cleanup) -> std::io::Result<()> {
     use std::io::Read;
     #[cfg(windows)]
     let Some(guard) = crate::storage::pin(dir)?
     else {
         return Ok(());
     };
-    let file = dir.join("fragments.bin");
     match file.symlink_metadata() {
         Ok(m) if ordinary(&m) && m.is_file() => {
             let age = m.modified()?.elapsed().unwrap_or_default();
-            if cleanup != Cleanup::ClearCache && age < RESUME_TTL {
+            if matches!(cleanup, Cleanup::DesktopStartup | Cleanup::WebImport) && age < RESUME_TTL {
                 return Ok(());
             }
             // Verify the worker header before deleting anything with this name.
-            let mut magic = [0; 12];
-            if m.len() < 12
-                || fs::File::open(&file)?.read_exact(&mut magic).is_err()
-                || &magic != b"Mora HLS v1\n"
+            let mut handle = crate::storage::open_for_removal(file)?;
+            let mut header = [0; 44];
+            if !single_link(&handle)?
+                || handle.read_exact(&mut header).is_err()
+                || !header.starts_with(b"Mora HLS v1\n")
             {
                 return Ok(());
             }
-            fs::remove_file(file)?;
+            let key: String = header[12..].iter().map(|b| format!("{b:02x}")).collect();
+            if dir.file_name().and_then(|n| n.to_str()) != Some(&format!("resume-{key}")) {
+                return Ok(());
+            }
+            crate::storage::remove_open(file, handle)?;
         }
         Ok(_) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -155,12 +192,9 @@ fn clean(root: &Path, cleanup: Cleanup) -> std::io::Result<()> {
     // Keep trying other entries if Windows is still terminating a worker.
     let mut result = Ok(());
     for dir in staging(root)? {
-        let removed = if dir
-            .file_name()
-            .is_some_and(|n| resume_dir(&n.to_string_lossy()))
-        {
-            remove_fragments(&dir, cleanup)
-        } else if cleanup != Cleanup::WebImport {
+        let removed = if let Some(file) = fragment_file(&dir) {
+            remove_fragments(&dir, &file, cleanup)
+        } else if matches!(cleanup, Cleanup::DesktopStartup | Cleanup::ClearCache) {
             fs::remove_dir_all(dir)
         } else {
             continue;
@@ -192,7 +226,9 @@ mod tests {
             let dir = root.join(format!("resume-{key}"));
             fs::create_dir(&dir).unwrap();
             let file = dir.join("fragments.bin");
-            fs::write(&file, b"Mora HLS v1\ncached bytes").unwrap();
+            let mut data = b"Mora HLS v1\n".to_vec();
+            data.extend([u8::from_str_radix(&key[..2], 16).unwrap_or(0); 32]);
+            fs::write(&file, data).unwrap();
             file
         };
         let retry = cache(&"a".repeat(64));
@@ -212,10 +248,16 @@ mod tests {
             vec![retry.parent().unwrap().to_owned()]
         );
         let unrelated = cache(&"3".repeat(64));
-        fs::write(&unrelated, b"Unrelated personal data").unwrap();
-        reclaim(&root).unwrap();
+        fs::copy(&retry, &unrelated).unwrap();
+        fs::write(retry.parent().unwrap().join("keep"), b"unrelated").unwrap();
+        let linked = cache(&"b".repeat(64));
+        let alias = library.join("alias");
+        fs::hard_link(&linked, &alias).unwrap();
+        reclaim(&root, true).unwrap();
+        assert!(linked.is_file() && alias.is_file());
         assert!(!retry.exists());
         assert!(unrelated.is_file());
+        assert!(retry.parent().unwrap().join("keep").is_file());
         assert!(other.is_file());
         fs::remove_dir_all(library).unwrap();
     }

@@ -269,8 +269,10 @@ impl ImportManager {
     }
 
     pub(crate) fn clean_storage(&self, target: crate::storage::Target) -> Result<(), ImportError> {
-        let data = self.config.desktop_data.as_deref().ok_or_else(||
-            ImportError::BadRequest("Only desktop downloads can be managed".into()))?;
+        let desktop = self.config.desktop_data.as_deref();
+        if desktop.is_none() && matches!(target, crate::storage::Target::Model) {
+            return Err(ImportError::BadRequest("Only desktop models can be managed".into()));
+        }
         let busy = || ImportError::Busy("Wait for the current import or lookup to finish".into());
         // Hold both gates through cleanup so a worker cannot start mid-delete.
         let _probe = self.probe_slot.try_lock().map_err(|_| busy())?;
@@ -278,7 +280,8 @@ impl ImportManager {
         if jobs.values().any(|job| job.status == ImportJobStatus::Running) {
             return Err(busy());
         }
-        crate::storage::clean(data, target).map_err(|_| ImportError::Conflict("Storage changed or unavailable".into()))
+        crate::storage::clean(desktop.unwrap_or(self.store.clips_root()), target, desktop.is_some())
+            .map_err(|_| ImportError::Conflict("Storage changed or unavailable".into()))
     }
 
     pub fn get_job(&self, job_id: &str) -> Option<ImportJobSnapshot> {
