@@ -9,6 +9,9 @@ from playwright.sync_api import expect, sync_playwright
 from verify_e2e import CLIP_FIXTURES, SEG2_TEXT, SHOT_DIR, create_fictional_clip
 from verify_notes import session
 
+# WebView2 131 supports View Transitions but lacks document.activeViewTransition.
+THEME_SETTLED = "!document.documentElement.matches(':active-view-transition')"
+
 
 def expect_theme(page, mode, resolved):
     root = page.locator("html")
@@ -22,7 +25,7 @@ def expect_theme(page, mode, resolved):
 
 
 def check_theme_reveal(page):
-    page.wait_for_function("!document.activeViewTransition")
+    page.wait_for_function(THEME_SETTLED)
     button = page.get_by_test_id("theme")
     # Sample the background above the switch and in the opposite corner.
     x, y = button.evaluate("""el => {
@@ -35,21 +38,17 @@ def check_theme_reveal(page):
 
     before = pixels()
     button.click()
-    motions = page.evaluate_handle("""async () => {
-        const transition = document.activeViewTransition;
-        if (!transition) throw Error("Theme changed without a transition");
-        await transition.ready;
-        const motions = document.getAnimations().filter(a =>
-            a.effect.pseudoElement?.startsWith('::view-transition'));
-        for (const motion of motions) {
-            motion.pause();
-            motion.currentTime = motion.effect.getComputedTiming().activeDuration / 3;
-        }
-        return motions;
-    }""")
+    motion = page.wait_for_function("""() => {
+        const reveal = document.getAnimations().find(a =>
+            a.effect.pseudoElement === '::view-transition-old(root)');
+        if (!reveal) return false;
+        reveal.pause();
+        reveal.currentTime = reveal.effect.getComputedTiming().activeDuration / 3;
+        return reveal;
+    }""", timeout=3000)
     during = pixels()
-    motions.evaluate("items => items.forEach(a => a.play())")
-    page.wait_for_function("!document.activeViewTransition")
+    motion.evaluate("reveal => reveal.play()")
+    page.wait_for_function(THEME_SETTLED)
     after = pixels()
     assert before[0] != after[0] and before[1] != after[1], "Theme did not reach both samples"
     assert during == [after[0], before[1]], "Expected new theme near switch and old theme in far corner"
@@ -66,7 +65,7 @@ def check_first_render(page, mode, resolved):
     expect(root).to_have_attribute("data-theme", resolved, timeout=1000)
     expect(root).to_have_attribute("data-theme-mode", mode, timeout=1000)
     expect(root).to_have_css("color-scheme", resolved)
-    assert page.evaluate("!document.activeViewTransition")
+    assert page.evaluate(THEME_SETTLED)
     background = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
     pending[0].continue_()
     page.wait_for_load_state("networkidle")
@@ -82,15 +81,15 @@ def check_preference(page):
     dark = check_first_render(page, "system", "dark")
     page.emulate_media(color_scheme="light")
     expect_theme(page, "system", "light")
-    page.wait_for_function("!document.activeViewTransition")
+    page.wait_for_function(THEME_SETTLED)
 
     # Pin the current color and resume following without changing the palette.
     system.press("Enter")
-    assert page.evaluate("!document.activeViewTransition")
+    assert page.evaluate(THEME_SETTLED)
     expect_theme(page, "light", "light")
     expect(system).to_be_focused()
     page.keyboard.press("Space")
-    assert page.evaluate("!document.activeViewTransition")
+    assert page.evaluate(THEME_SETTLED)
     expect_theme(page, "system", "light")
 
     theme.press("Enter")
@@ -102,19 +101,20 @@ def check_preference(page):
         document.getElementById('locale-toggle').click();
         el.click();
     }""")
-    page.wait_for_function("!document.activeViewTransition")
+    page.wait_for_function(THEME_SETTLED)
     expect_theme(page, "dark", "dark")
     page.locator("#locale-toggle").click()
     assert page.evaluate("localStorage.getItem('mora.theme')") == "dark"
     assert check_first_render(page, "dark", "dark") == dark
     # Reverse before snapshot capture and again while the reveal is visible.
     theme.evaluate("el => { el.click(); el.click(); }")
-    page.wait_for_function("!document.activeViewTransition")
+    page.wait_for_function(THEME_SETTLED)
     expect_theme(page, "dark", "dark")
     theme.click()
-    page.evaluate("document.activeViewTransition.ready")
+    page.wait_for_function("""document.getAnimations().some(a =>
+        a.effect.pseudoElement === '::view-transition-old(root)')""", timeout=3000)
     theme.click(force=True)  # Don't let Playwright wait out an overlay that blocks clicks.
-    page.wait_for_function("!document.activeViewTransition")
+    page.wait_for_function(THEME_SETTLED)
     expect_theme(page, "dark", "dark")
     for color in ("light", "dark"):
         check_theme_reveal(page)
@@ -135,7 +135,7 @@ def check_storage_blocked(page):
     page.emulate_media(color_scheme="light", reduced_motion="reduce")
     check_first_render(page, "system", "light")
     page.locator("#theme").click()
-    assert page.evaluate("!document.activeViewTransition")
+    assert page.evaluate(THEME_SETTLED)
     assert page.locator("#theme-controls").evaluate("el => el.getAnimations({subtree: true}).length") == 0
     expect_theme(page, "dark", "dark")
     expect(page.locator(".clip-row")).to_be_visible()
@@ -206,7 +206,7 @@ def capture(page, report, scene, *samples):
     for theme in ("light", "dark"):
         page.emulate_media(color_scheme=theme)
         expect_theme(page, "system", theme)
-        page.wait_for_function("!document.activeViewTransition")
+        page.wait_for_function(THEME_SETTLED)
         page.screenshot(path=SHOT_DIR / f"theme-{scene}-{theme}.png", animations="disabled")
         for sample in samples:
             selector, kind = (sample, "text") if isinstance(sample, str) else sample
