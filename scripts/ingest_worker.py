@@ -1990,7 +1990,7 @@ def transcribe_source(
             published = True
             wav_path = target / "audio.wav"
         else:
-            detail["words"].extend(
+            detail.setdefault("words", []).extend(
                 {"text": w.text, "start_ms": round(w.start * 1000), "end_ms": round(w.end * 1000)}
                 for w in words
             )
@@ -1998,7 +1998,7 @@ def transcribe_source(
             detail["segments"].extend(asdict(s) for s in segments)
             detail["segments"].sort(key=lambda s: s["original_start_ms"])
             nouns = extract_proper_nouns(segments, detail["title"], detail["youtube"]["channel"])
-            detail["proper_nouns"] = sorted(set(detail["proper_nouns"]).union(nouns))
+            detail["proper_nouns"] = sorted(set(detail.get("proper_nouns", [])).union(nouns))
             _publish_snapshot(target, detail)
         emit_progress("transcribing", percent, published_batches=len(finished))
 
