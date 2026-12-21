@@ -133,9 +133,16 @@ def verify(driver, clips, gateway):
             by_id("save-note-btn").click()
         note = saved.value.json()
         assert note["explanations"] == [LESSON["meaning"]]
+        # An interrupted full clip must retry beyond the automatic lookahead.
+        gateway.echo = True
         by_id("coach-whole").click()
         wait_calls(page, calls, 5)
         assert [c["sentence"] for c in calls] == texts
+        expect(by_id("coach-retry")).to_be_visible()
+        gateway.echo = False
+        by_id("coach-retry").click()
+        wait_calls(page, calls, 6)
+        assert calls[-1]["sentence"] == texts[-1]
         question = {
             "lesson_key": request.get(coach).json()["lesson_key"],
             "question": "Explain the example.",
