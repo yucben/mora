@@ -1257,6 +1257,58 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         ctx.close()
 
 
+def verify_playback_speed(browser, base_url):
+    page = browser.new_page()
+    try:
+        page.goto(base_url, wait_until="networkidle")
+        page.keyboard.press("Control+4")
+        page.evaluate("""() => {
+            window.starts = [];
+            const decode = AudioContext.prototype.decodeAudioData;
+            AudioContext.prototype.decodeAudioData = async function(raw) {
+                const buffer = await decode.call(this, raw);
+                window.decoded = true;
+                return buffer;
+            };
+            const start = AudioBufferSourceNode.prototype.start;
+            AudioBufferSourceNode.prototype.start = function(when, offset) {
+                starts.push({duration: this.buffer.duration, offset});
+                return start.call(this, when, offset);
+            };
+        }""")
+        chorus = page.get_by_test_id("chorusing-toggle")
+        pending = []
+        url = "**/audio.wav?speed=1.0"
+        page.route(url, pending.append, times=2)
+        with page.expect_request(url):
+            chorus.click()
+        chorus.click()
+        pending[0].fulfill(response=pending[0].fetch())
+        page.wait_for_function("window.decoded")
+        assert page.evaluate("starts.length") == 0, "Playback started after disabling chorusing"
+        with page.expect_request(url):
+            chorus.click()
+        page.keyboard.press("Control+-")
+        pending[1].fulfill(response=pending[1].fetch())
+        page.wait_for_function("starts.length > 0")
+        first = page.evaluate("starts[0]")
+        assert first["duration"] > 2.8, first  # First sentence at 0.9x
+        page.wait_for_function("parseFloat(document.querySelector('#waveform-time').textContent.slice(3)) >= 0.4")
+        page.keyboard.press("Control+Space")
+        page.keyboard.press("Control+-")
+        page.keyboard.press("Control+-")
+        page.keyboard.press("Control+Space")
+        page.wait_for_function("starts.length >= 2")
+        resumed = page.evaluate("starts[1]")
+        assert resumed["offset"] >= 0.49, resumed  # 0.4s at 0.9x, resumed at 0.7x
+        page.keyboard.press("Control+=")
+        page.wait_for_function("starts.length >= 3")
+        expect(page.locator("#chorusing-label")).to_contain_text("跟读空隙")
+        assert len(page.evaluate("starts")) == 3
+    finally:
+        page.close()
+
+
 def verify_trash_during_playback(page, clip_id):
     # Hold a real, playable response until the clip has left the library.
     page.evaluate("""() => {
@@ -1457,6 +1509,7 @@ def main() -> None:
             clear_study_session(page)
             verify_microphone(page, base_url)
             verify_microphone_input(browser, base_url, console_errors, page_errors)
+            verify_playback_speed(browser, base_url)
 
             clear_study_session(page)
             # 1. Default startup in ZH mode (Stage 1 Select Clip + Mora Brand & Fonts check)

@@ -493,11 +493,11 @@ class AudioEngine {
     this.source = null;
     this.selfSource = null;
     this.isPlaying = false;
+    this.playPending = false;
     this.startedAtCtxTime = 0;
     this.startOffsetSec = 0;
     this.pausedOffsetSec = 0;
     this.playSeq = 0;
-    this.onNaturalEnded = null;
   }
 
   ensureContext() {
@@ -571,6 +571,7 @@ class AudioEngine {
       this.pausedOffsetSec = this.getCurrentTime();
     }
     this.isPlaying = false;
+    this.playPending = false;
     if (resetOffset) {
       this.passage = null;
       this.passagePeaks = null;
@@ -628,11 +629,18 @@ class AudioEngine {
     return Math.max(0, Math.min(dur, this.startOffsetSec + elapsed));
   }
 
-  async playFrom(offsetSec = 0, onEnded = null) {
+  get wantsPlayback() {
+    return this.isPlaying || this.playPending;
+  }
+
+  async playFrom(offsetSec = 0) {
     const seg = currentSegment();
     if (!state.activeClipId || !seg) return;
     this.stopSelf();
     this.stopNative(false);
+    this.pausedOffsetSec = offsetSec;
+    this.playPending = true;
+    syncTransportUi();
     const seq = this.playSeq;
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
@@ -646,6 +654,11 @@ class AudioEngine {
       if (seq !== this.playSeq) return;
       setStatus(t('status.audioError', { error: err.message }), 'error');
       return;
+    } finally {
+      if (seq === this.playSeq) {
+        this.playPending = false;
+        syncTransportUi();
+      }
     }
     if (seq !== this.playSeq || !buffer || dom.notesDialog.open || dom.settings.open) return;
 
@@ -659,7 +672,6 @@ class AudioEngine {
     this.pausedOffsetSec = clamped;
     this.startedAtCtxTime = ctx.currentTime;
     this.isPlaying = true;
-    this.onNaturalEnded = onEnded;
 
     src.onended = () => {
       if (this.source !== src) return;
@@ -667,52 +679,43 @@ class AudioEngine {
       this.isPlaying = false;
       this.pausedOffsetSec = buffer.duration;
       syncTransportUi();
-      const cb = this.onNaturalEnded;
-      this.onNaturalEnded = null;
-      if (typeof cb === 'function') cb();
+      onChorusingAudioEnd();
     };
 
     src.start(0, clamped);
     syncTransportUi();
-    return true;
-  }
-
-  pause() {
-    if (!this.isPlaying) return;
-    this.stopNative(false);
   }
 
   async togglePlayPause() {
-    if (this.isPlaying) {
+    if (this.wantsPlayback) {
       cancelChorusingTimer();
-      this.pause();
+      this.stopNative();
       return;
     }
     const dur = this.getDuration();
     const resumeAt = this.pausedOffsetSec >= dur - 0.06 ? 0 : this.pausedOffsetSec;
-    await this.playFrom(resumeAt, state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null);
+    await this.playFrom(resumeAt);
   }
 
   async replay(passage = null) {
     cancelChorusingTimer();
     this.passage = passage;
-    const onEnd = state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null;
     if (state.stage === 4 && state.chorusing.enabled) {
       state.chorusing.phase = 'playing';
       updateChorusingUi();
     }
-    await this.playFrom(0, onEnd);
+    await this.playFrom(0);
   }
 
   async rewind(deltaSec = 1.5) {
     const next = Math.max(0, this.getCurrentTime() - deltaSec);
-    await this.playFrom(next, state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null);
+    await this.playFrom(next);
   }
 
   async seekRatio(ratio) {
     const clampedRatio = Math.max(0, Math.min(1, ratio));
     const dur = this.getDuration();
-    await this.playFrom(clampedRatio * dur, state.stage === 4 && state.chorusing.enabled ? onChorusingAudioEnd : null);
+    await this.playFrom(clampedRatio * dur);
   }
 
   async playSelf(buffer) {
@@ -1805,23 +1808,17 @@ async function setSpeed(nextSpeed) {
   );
   if (Math.abs(snapped - state.speed) < 0.001) return;
 
-  const wasPlaying = audio.isPlaying;
-  const oldDur = audio.getDuration();
-  const ratio = oldDur > 0 ? audio.getCurrentTime() / oldDur : 0;
-
+  const resume = audio.wantsPlayback;
+  // Keep the same point in the original audio, including while a new buffer loads.
+  const offset = audio.getCurrentTime() * state.speed / snapped;
+  audio.pausedOffsetSec = offset;
   state.speed = snapped;
   audio.activeKey = null;
   audio.activeBuffer = null;
   updateShellHeaderAndTelemetry();
   setStatus(t('status.speedSet', { speed: state.speed.toFixed(1) }), 'info', 1400);
 
-  if (wasPlaying) {
-    if (!await audio.playFrom(0)) return;
-    const newDur = audio.getDuration();
-    if (ratio > 0.02 && ratio < 0.96 && newDur > 0) {
-      await audio.playFrom(ratio * newDur);
-    }
-  }
+  if (resume) await audio.playFrom(offset);
 }
 
 function stepSpeed(delta) {
@@ -2115,7 +2112,7 @@ function onChorusingAudioEnd() {
     }
     state.chorusing.phase = 'playing';
     updateChorusingUi();
-    audio.playFrom(0, onChorusingAudioEnd);
+    audio.playFrom(0);
   }, gapMs);
 }
 
@@ -2123,13 +2120,13 @@ async function toggleChorusing() {
   if (state.stage !== 4) return;
   if (state.chorusing.enabled) {
     stopChorusing();
-    audio.pause();
+    audio.stopNative();
     return;
   }
   state.chorusing.enabled = true;
   state.chorusing.phase = 'playing';
   updateChorusingUi();
-  await audio.playFrom(0, onChorusingAudioEnd);
+  await audio.playFrom(0);
 }
 
 async function toggleRecording() {
@@ -2421,8 +2418,8 @@ function handleLocaleToggle() {
 }
 
 function syncTransportUi() {
-  dom.playToggleBtn.setAttribute('aria-label', audio.isPlaying ? t('waveform.pause') : t('waveform.play'));
-  dom.playToggleBtn.classList.toggle('is-playing', audio.isPlaying);
+  dom.playToggleBtn.setAttribute('aria-label', audio.wantsPlayback ? t('waveform.pause') : t('waveform.play'));
+  dom.playToggleBtn.classList.toggle('is-playing', audio.wantsPlayback);
 }
 
 // Transcription follows the active source independently of the import panel.
