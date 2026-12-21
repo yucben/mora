@@ -1,67 +1,87 @@
 # Mora
 
-[简体中文](README.zh-CN.md)
+[简体中文 · 从安装到听写第一句](README.zh-CN.md) · [Windows preview](#install-on-windows) · [Already installed? Start here](#practice-your-first-sentence)
 
-Practice English with short clips. Listen without seeing the transcript, type what you hear, review missed words and weak forms, then record yourself and compare your timing with the original.
+Turn a YouTube interview into English dictation practice. Listen to one sentence at a time, type what you hear and see which words you missed. Then record yourself and compare your timing with the speaker’s.
 
-Use the bilingual interface in the Windows desktop app or in a browser with the local Rust server. The import worker transcribes audio on your CPU with Whisper. Once a clip is saved, you can practice offline.
+## Install on Windows
 
-![Mora highlighting weak forms and contractions in a practice sentence](docs/mora-deep.png)
+1. The preview runs on Windows 10 and 11 (x64). Sign in to GitHub and open [Windows builds](https://github.com/yucben/mora/actions/workflows/windows.yml?query=branch%3Amain). Choose the latest run with a green check. Scroll to **Artifacts**, download **Mora-windows-x64** and unzip it.
+2. This preview is unsigned. [Check the source and SHA-256](docs/windows.md#build), then double-click `Mora_*_x64-setup.exe`. Setup downloads WebView2 if needed. Open **Mora** from the Start menu.
 
-## Windows 10/11 x64 preview
+Mora opens in Chinese. Click **中 / EN** in the top bar to switch to English. You can start without a Mora account. The installer includes the transcription tools. Your first import downloads an English speech model (about 148 MB).
 
-1. Sign in to GitHub to download a test build. Open [Windows desktop builds](https://github.com/yucben/mora/actions/workflows/windows.yml), choose a successful run from the project branch and download **Mora-windows-x64** under **Artifacts**. Extract the ZIP.
-2. Double-click the unsigned `Mora_*_x64-setup.exe` installer. Check the build source and the included SHA-256 before running it. Setup installs WebView2 if needed. The installer includes Python, FFmpeg and the transcription runtime.
-3. Open **Mora** from Start. No Mora account is required. Choose **+ Import YouTube**, paste a link you have permission to use and select **Probe**. The first import downloads the English speech model from Hugging Face (about 141 MiB). If it fails, reconnect and select **Retry Import**.
-4. Open saved clips offline. Grant microphone access when you want to record. Back up `%LOCALAPPDATA%\com.yucben.mora\clips` before uninstalling. The separate `models` folder holds the model cache.
+## Practice your first sentence
 
-[Build and test the Windows installer](docs/windows.md)
+1. **Import a video.** Pick a short English video you have permission to use, ideally with one clear speaker. Click **+ Import YouTube**, paste the link and click **Probe**. When the title appears, click **Save to Library**.
+2. **Listen and type.** As soon as the first sentences are ready, click **Start Blind Dictation**. The first sentence plays with the text hidden. Press `Tab` to replay it. Type what you hear and press `Enter` to grade your answer.
+3. **Listen for the missing word.** In the example below, `+for` marks a missed word. Press `Tab` and listen for the quiet *for* between *Thanks* and *meeting*. Add it and press `Enter` to check again.
+4. **Mark your progress.** Check **Segment complete** above the player. Press `Alt+Right` to move to the next sentence and `Tab` to play it.
 
-## Run from source on Linux or WSL
+<details>
+<summary>Where is Save to Library? See the import screen</summary>
 
-Use Linux or WSL with a current stable Rust toolchain, Python 3.10+, and [uv](https://docs.astral.sh/uv/). From the repository root, run
+After **Probe** finds the video, look below the title on the right. Mora saves the full audio and transcript. Check **Also save video** to keep an MP4 as well.
 
-```bash
-cargo build --workspace --release --locked
-./target/release/study-host
-```
+![Example import showing Probe beside the link and Save to Library below the video title](docs/mora-import-en.png)
 
-1. Open [Mora](http://127.0.0.1:4173) in your browser. The library starts empty.
-2. Choose **+ 导入 YouTube** or **+ Import YouTube** and paste a link to a video you have permission to use.
-3. Select **Probe**, then **Save to Library**. Mora saves the full audio and transcript. Check **Also save video** to keep a local MP4. A timestamped link to the same video opens the saved material. Restore videos from **Trash** to use them again. The first run downloads worker dependencies and the `base.en` model.
-4. Select the clip and press `Ctrl+2` to start dictation. Press `Tab` to replay a segment and `Enter` to check your answer. Use `Ctrl+3` for explanations and `Ctrl+4` for recitation. Allow microphone access when you record.
+</details>
 
-Start when the first segments appear. Transcription continues in the background. Under **Practice range**, choose a chapter or enter start and end times. To jump to minute 50, enter `50:00` and choose **Continue from start time**. Mora finishes the current batch, then prioritizes the requested passage. Each range keeps its own position and draft.
+![Typing “Thanks meeting me at the harbor studio.” scores 88%. Mora highlights the missing “for” between “Thanks” and “meeting”.](docs/mora-dictation-en.png)
 
-Check **Segment complete** above the player when you finish a segment. Clear the check to undo it. Blind Dictation, Deep Understanding and Extreme Recitation each have their own marks. Overlapping clips cut from the same source share those marks. Each segment counts once per stage. Include `clips/.mora-progress-v1.json` in your backup.
+## Get more out of each sentence
 
-In **Select** (`Ctrl+1`), search the Study Library by title, channel or source. Star a clip to find it under **Favorites only**. Open **Details** to rename it, or choose **Resume** to return to its last practice stage and sentence.
+- **Listen with hints.** In **Blind**, hold `Alt` and tap `H` for more clues. Release `Alt` to hide them. Press `Alt+U` to show or hide the full sentence.
+- **Look up a word or save a phrase.** In **Deep** (`Ctrl+3`), click a word for its phonetic transcription and Chinese meanings. Select a phrase and press `Ctrl+S`, or press it with nothing selected to save the whole sentence. Replay it later from **Study Notes** in the top bar.
+- **Compare your voice with the speaker’s.** In **Recite** (`Ctrl+4`), press `Alt+R` and allow microphone access. Say the line, then press `Alt+R` again to stop. Play your recording with `Alt+M` and the original with `Tab`. Listen for pauses and stressed words.
+
+## Pick up where you left off
+
+Go to **Select** (`Ctrl+1`), find the video and click **Resume** to return to your last sentence and stage. Saved material works offline. Blind, Deep and Recite track progress separately.
+
+### Imports and longer videos
+
+Mora transcribes on your CPU while you practice the first sentences. If the initial model download stops, check your connection to Hugging Face and click **Retry Import**. Importing the same video again, even with a timestamp, lets you open the saved copy. If it’s in **Trash**, restore it first.
+
+Under **Practice range**, choose a chapter or enter start and end times. To jump to minute 50, enter `50:00` and choose **Continue from start time**. Mora finishes the current batch, then prioritizes the requested passage. Each range keeps its own position and draft.
+
+### Library and progress
+
+In **Select** (`Ctrl+1`), search the Study Library by title, channel or source. Star a clip to find it under **Favorites only**. Open **Details** to rename it.
 
 Mora reopens your last clip, segment and stage with hints hidden and the microphone off. Your position, dictation drafts, favorites and custom titles live in local storage for the current browser or desktop profile and library directory. Clearing site data, changing the site address or moving the library can prevent recovery.
 
-The browser version stores clips, transcripts and study notes under `data/clips/`. The entire `data/` directory is ignored by Git. Set `STUDY_UV_BIN` to choose a specific uv executable or `WHISPER_MODEL_DIR` to use an existing faster-whisper model directory.
+Clear **Segment complete** to undo a mark. Overlapping clips cut from the same source share those marks. Each segment counts once per stage. Include `clips/.mora-progress-v1.json` in your backup.
+
+### Recording tips
+
+Press `Alt+C` in **Recite** to loop the sentence with a gap for your turn. Use `Alt+0` through `Alt+3` to go from reading the full text to speaking from memory.
 
 If the input meter stays flat while you speak, stop recording and select your microphone in Recite. Press `Alt+R` to try again. Mora remembers your choice and leaves the system default unchanged. If the microphone goes offline, reconnect it or choose another input. Mora skips fluency scoring for silent recordings.
 
 ## Dictionary and optional AI coaching
 
-In Deep Understanding, click a word to see its base form, US phonetic transcription and Chinese meanings offline. Choose **Cambridge Dictionary ↗** to open the English–Chinese entry in your browser. The link contains only the lookup word. Choose **Replay segment** to hear the original audio. Select a phrase to replay it when the recording has unambiguous word timings.
+In **Deep**, click a word to look it up offline. Entries include the base form, US phonetic transcription and Chinese meanings. Choose **Cambridge Dictionary ↗** to open the English–Chinese entry in your browser. The link contains only the lookup word. Choose **Replay segment** to hear the original audio. Select a phrase to replay it when the recording has unambiguous word timings.
 
-Open **Settings → AI coach settings** to choose the teaching language, enter an OpenAI-compatible gateway, model and API key, then enable coaching for this session. Opening Deep Understanding sends the current segment and the next two with nearby text to the gateway. Select English text for translation, grammar or follow-up questions. Questions include the selection, lesson and relevant conversation. Choose **Explain full clip** to request the whole transcript.
+Open **Settings → AI coach settings** to choose the teaching language, enter an OpenAI-compatible gateway, model and API key, then enable coaching for this session. Opening **Deep** sends the current segment and the next two with nearby text to the gateway. Select English text for translation, grammar or follow-up questions. Questions include the selection, lesson and relevant conversation. Choose **Explain full clip** to request the whole transcript.
 
-In Blind Dictation and Extreme Recitation, **Show translation** reveals the translation for ten seconds. If coaching is on and no translation is available locally, Mora requests a lesson for that sentence. Gateway fees may apply. Disabling coaching or quitting the host clears the key. Saved lessons remain available offline.
+In **Blind** and **Recite**, **Show translation** reveals the translation for ten seconds. If coaching is on and no translation is available locally, Mora requests a lesson for that sentence. Gateway fees may apply. Disabling coaching or quitting the host clears the key. Saved lessons remain available offline.
 
 ## Study Notes
 
-In Deep Understanding (`Ctrl+3`), select an expression in the active segment and press `Ctrl+S`. With no selection, the same shortcut saves the sentence. Choose which translations, explanations and replies to save. Notes from recordings include the source, playback position and sentence audio. Generated examples are text only.
+In **Deep** (`Ctrl+3`), select an expression in the active segment and press `Ctrl+S`. With no selection, the same shortcut saves the sentence. Choose which translations, explanations and replies to save. Notes from recordings include the source, playback position and sentence audio. Generated examples are text only.
 
 Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Mora keeps note audio in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio.
+
+## Local data
+
+Before uninstalling, back up the entire `clips` folder, including hidden files. On Windows it’s in `%LOCALAPPDATA%\com.yucben.mora\clips`, next to the `models` cache. The browser version uses `data/clips/`.
 
 Open **Trash** in **Select** to restore a clip. Choosing **Empty Trash** and confirming permanently deletes the clips in Trash. Your Study Notes and their audio stay available. Mora moves older blind spot records to `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`.
 
 Mora clears drafts, saved positions, favorites and custom titles for deleted clips only in the current library and browser or desktop profile. It keeps drafts that changed during deletion and leaves saved drafts in place if it cannot read local storage.
 
-## Storage
+### Storage
 
 Open Settings in the library to see the size of saved content and Trash. The desktop app also lets you clear temporary import files or remove the English speech model after a lookup or import finishes. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
 
@@ -69,23 +89,42 @@ Open Settings in the library to see the size of saved content and Trash. The des
 
 Mora follows your system theme by default. Click the sun in the top bar to switch to dark mode, or the moon to switch back to light mode. Click the monitor icon to follow the system again. Click it once more to keep the current theme. Mora remembers your choice on this device. Switching themes keeps your audio playing and your dictation draft in place.
 
+Use **Aa** to choose small, default or large text and **中 / EN** to switch languages.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |
 | Command palette | `Ctrl+K` |
 | Switch stage (Select / Blind / Deep / Recite) | `Ctrl+1` / `2` / `3` / `4` |
-| Replay active segment (focus-safe inside input) | `Tab` |
+| Replay active segment | `Tab` |
 | Play / pause | `Ctrl+Space` |
-| Previous / next segment (auto re-hides Spoiler Guard) | `Alt+Left` / `Alt+Right` |
+| Previous / next segment | `Alt+Left` / `Alt+Right` |
 | Rewind 1.5s | `Alt+[` |
 | Playback speed (pitch-preserved 0.7x to 1.3x) | `Ctrl+-` / `Ctrl+=` |
-| Ephemeral 4-step hint peek (release to hide) | Hold `Alt` (step via `Alt+H` or `Alt+1..4`) |
-| Soft-gate unlock current segment text | `Alt+U` |
+| Show hints while holding Alt | Hold `Alt` (step via `Alt+H` or `Alt+1..4`) |
+| Show or hide the transcript in Blind | `Alt+U` |
 | Grade dictation / advance to next segment | `Enter` / `Ctrl+Enter` |
-| Recall cue level L0 to L3 (Stage 4) | `Alt+0` / `1` / `2` / `3` |
-| Toggle Chorusing proportional loop (Stage 4) | `Alt+C` |
-| Record / instant self-playback (Stage 4) | `Alt+R` / `Alt+M` |
+| Choose how much text to show in Recite | `Alt+0` / `1` / `2` / `3` |
+| Loop the sentence in Recite | `Alt+C` |
+| Record or stop / replay your recording in Recite | `Alt+R` / `Alt+M` |
+
+## Run from source on Linux or WSL
+
+On Linux or WSL, install Git, [stable Rust](https://rustup.rs/), Python 3.10+ and [uv](https://docs.astral.sh/uv/). Then run these commands in a terminal.
+
+```bash
+git clone https://github.com/yucben/mora.git
+cd mora
+cargo build --workspace --release --locked
+./target/release/study-host
+```
+
+Leave the terminal open and visit [Mora](http://127.0.0.1:4173) in your browser. Click **中 / EN** to switch to English and [practice your first sentence](#practice-your-first-sentence). The first import downloads worker dependencies and the Whisper `base.en` model. Press `Ctrl+C` in the terminal to stop the server.
+
+The entire `data/` directory is ignored by Git. Set `STUDY_UV_BIN` to choose a specific uv executable or `WHISPER_MODEL_DIR` to use an existing faster-whisper model directory.
+
+[Build and test the Windows installer](docs/windows.md)
 
 ## Verification
 
