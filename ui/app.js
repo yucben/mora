@@ -5892,12 +5892,16 @@ function bindShellEvents() {
   }
 
   // Keep the current selection when switching themes in the middle of a draft.
-  dom.themeControls.addEventListener('mousedown', (event) => event.preventDefault());
-  dom.theme.addEventListener('click', () => {
-    window.moraTheme.set(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  dom.themeControls.addEventListener('mousedown', (event) => {
+    if (document.activeElement.matches('input, textarea, [contenteditable]')) event.preventDefault();
   });
-  dom.themeSystem.addEventListener('click', () => {
+  dom.theme.addEventListener('click', (event) => {
+    window.moraTheme.set(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    if (event.detail > 0) restoreStudyFocus(dom.theme);
+  });
+  dom.themeSystem.addEventListener('click', (event) => {
     window.moraTheme.set(window.moraTheme.mode === 'system' ? document.documentElement.dataset.theme : 'system');
+    if (event.detail > 0) restoreStudyFocus(dom.themeSystem);
   });
   window.addEventListener('themechange', syncThemeControls);
   refreshWaveColors();
