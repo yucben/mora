@@ -151,7 +151,8 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
         // Never retry that failed call until the learner asks us to.
         if (started === revision && (batch || lessonKey === currentLesson()?.lesson_key)) {
           pending = [];
-          failed = true;
+          // Retry the scope the learner requested, even beyond lookahead.
+          failed = batch ? 'whole' : 'lookahead';
         }
       }
     }
@@ -179,7 +180,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     if (data.coach_enabled) {
       if (failed) {
         status = label('生成中断，已保留离线内容', 'Generation stopped. Offline lessons are available.');
-        actions.prepend(button('retry', label('重试', 'Retry'), () => prepare()));
+        actions.prepend(button('retry', label('重试', 'Retry'), () => prepare(failed === 'whole')));
       } else if (batch) {
         status = label('正在准备整片精解', 'Preparing the full clip');
       } else if (!data.ai_ready) {
