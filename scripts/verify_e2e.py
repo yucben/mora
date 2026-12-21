@@ -716,6 +716,34 @@ def verify_draft_after_list_failure(browser, base_url: str) -> None:
         page.close()
 
 
+def verify_grade_order(browser, base_url):
+    page = browser.new_page()
+    try:
+        page.goto(base_url, wait_until="networkidle")
+        page.keyboard.press("Control+2")
+        field = page.get_by_test_id("dictation-input")
+        verdict = page.get_by_test_id("diff-verdict")
+        pending = []
+        page.route("**/grade", pending.append, times=1)
+        answer = CLIP_FIXTURES[0]["segments"][0]["text"]
+        field.fill(answer.replace(" for ", " "))
+        with page.expect_request("**/grade"):
+            field.press("Enter")
+        earlier = pending[0].fetch()
+        assert earlier.ok and not earlier.json()["report"]["passed"]
+        field.fill(answer)
+        field.press("Enter")
+        expect(verdict).to_contain_text("100%")
+        with page.expect_event("requestfinished", predicate=lambda req: req.url.endswith("/grade")):
+            pending[0].fulfill(response=earlier)
+        page.evaluate("new Promise(resolve => requestAnimationFrame(resolve))")
+        expect(verdict).to_contain_text("100%")
+        field.press("Enter")
+        expect(field).to_have_value("")
+    finally:
+        page.close()
+
+
 def verify_progress(browser, base_url: str) -> None:
     page = browser.new_page(viewport={"width": 1024, "height": 768})
     try:
@@ -1451,6 +1479,7 @@ def main() -> None:
 
             verify_library_switch(browser, base_url)
             verify_library(page, tmp_clips)
+            verify_grade_order(browser, base_url)
             verify_progress(browser, base_url)
             verify_draft_after_list_failure(browser, base_url)
             verify_slice_during_import(page, base_url)

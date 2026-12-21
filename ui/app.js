@@ -1946,6 +1946,8 @@ function toggleDictationMode() {
   }
 }
 
+let gradeRequest = 0;
+
 async function submitDictationGrade() {
   const seg = currentSegment();
   if (!state.activeClipId || !seg) return;
@@ -1970,9 +1972,12 @@ async function submitDictationGrade() {
     return;
   }
 
+  const request = ++gradeRequest;
+  const isCurrent = () => request === gradeRequest && input.isConnected &&
+    segKey() === key && sameRange(range, state.practiceRange);
   try {
     const data = await api.gradeSegment(state.activeClipId, seg.id, hypothesis);
-    if (segKey() !== key || !sameRange(range, state.practiceRange)) return;
+    if (!isCurrent()) return;
     const report = data.report || {};
     state.lastGrade = { key, hypothesis, report };
     if (report.passed) {
@@ -1995,6 +2000,7 @@ async function submitDictationGrade() {
     }
     renderStage2Diff();
   } catch (err) {
+    if (!isCurrent()) return;
     setStatus(t('status.gradeFailed', { error: err.message }), 'error');
   }
 }
