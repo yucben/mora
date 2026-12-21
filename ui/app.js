@@ -157,7 +157,9 @@ const state = {
 // ============================================================================
 const dom = {
   clipBadge: document.querySelector('[data-testid="active-clip-badge"]'),
+  themeControls: document.getElementById('theme-controls'),
   theme: document.getElementById('theme'),
+  themeSystem: document.getElementById('theme-system'),
   readingSize: document.getElementById('reading-size'),
   progress: document.getElementById('study-progress'),
   completion: document.getElementById('segment-complete'),
@@ -2268,6 +2270,15 @@ function setCueLevel(level) {
 // ============================================================================
 // Rendering: Static Shell Header, Bilingual Hot-Switch & Footer Telemetry
 // ============================================================================
+function syncThemeControls() {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const system = window.moraTheme.mode === 'system';
+  dom.theme.setAttribute('aria-checked', String(dark));
+  dom.theme.title = t(dark ? 'theme.toLight' : 'theme.toDark');
+  dom.themeSystem.setAttribute('aria-pressed', String(system));
+  dom.themeSystem.title = t(system ? 'theme.pin' : 'theme.system');
+}
+
 function applyStaticI18n() {
   const locale = getLocale();
   const isBilingual = locale === 'zh' && getLabelStyle() === 'bilingual';
@@ -2275,11 +2286,10 @@ function applyStaticI18n() {
   document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
   document.title = t('app.title');
 
-  dom.theme.setAttribute('aria-label', t('topbar.theme'));
-  dom.theme.title = t('topbar.theme');
-  for (const option of dom.theme.options) {
-    option.textContent = t('theme.' + option.value);
-  }
+  dom.themeControls.setAttribute('aria-label', t('topbar.theme'));
+  dom.theme.setAttribute('aria-label', t('theme.dark'));
+  dom.themeSystem.setAttribute('aria-label', t('theme.system'));
+  syncThemeControls();
 
   dom.readingSize.setAttribute('aria-label', t('topbar.readingSize'));
   dom.readingSize.title = t('topbar.readingSize');
@@ -5881,16 +5891,15 @@ function bindShellEvents() {
     window.addEventListener('resize', () => autoResizeTextarea(document.getElementById('dictation-input')));
   }
 
-  dom.theme.value = window.moraTheme.mode;
-  // Arrow keys change a collapsed native select one option at a time.
-  let navigatingTheme = false;
-  dom.theme.addEventListener('keydown', () => { navigatingTheme = true; });
-  dom.theme.addEventListener('keyup', () => { navigatingTheme = false; });
-  dom.theme.addEventListener('blur', () => { navigatingTheme = false; });
-  dom.theme.addEventListener('change', () => {
-    window.moraTheme.set(dom.theme.value);
-    if (!navigatingTheme) restoreStudyFocus(dom.theme);
+  // Keep the current selection when switching themes in the middle of a draft.
+  dom.themeControls.addEventListener('mousedown', (event) => event.preventDefault());
+  dom.theme.addEventListener('click', () => {
+    window.moraTheme.set(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   });
+  dom.themeSystem.addEventListener('click', () => {
+    window.moraTheme.set(window.moraTheme.mode === 'system' ? document.documentElement.dataset.theme : 'system');
+  });
+  window.addEventListener('themechange', syncThemeControls);
   refreshWaveColors();
   window.addEventListener('themechange', refreshWaveColors);
   window.matchMedia('(forced-colors: active)').addEventListener('change', refreshWaveColors);

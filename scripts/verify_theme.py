@@ -11,9 +11,14 @@ from verify_notes import session
 
 
 def expect_theme(page, mode, resolved):
-    expect(page.locator("html")).to_have_attribute("data-theme", resolved)
-    expect(page.locator("html")).to_have_css("color-scheme", resolved)
-    expect(page.locator("select#theme")).to_have_value(mode)
+    root = page.locator("html")
+    expect(root).to_have_attribute("data-theme", resolved)
+    expect(root).to_have_attribute("data-theme-mode", mode)
+    expect(root).to_have_css("color-scheme", resolved)
+    checked = "true" if resolved == "dark" else "false"
+    pressed = "true" if mode == "system" else "false"
+    expect(page.get_by_test_id("theme")).to_have_attribute("aria-checked", checked)
+    expect(page.get_by_test_id("theme-system")).to_have_attribute("aria-pressed", pressed)
 
 
 def check_first_render(page, mode, resolved):
@@ -25,6 +30,7 @@ def check_first_render(page, mode, resolved):
     expect(page.locator("body")).to_be_visible()
     root = page.locator("html")
     expect(root).to_have_attribute("data-theme", resolved, timeout=1000)
+    expect(root).to_have_attribute("data-theme-mode", mode, timeout=1000)
     expect(root).to_have_css("color-scheme", resolved)
     background = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
     pending[0].continue_()
@@ -36,23 +42,29 @@ def check_first_render(page, mode, resolved):
 
 def check_preference(page):
     theme = page.locator("#theme")
+    system = page.locator("#theme-system")
     page.emulate_media(color_scheme="dark")
     dark = check_first_render(page, "system", "dark")
     page.emulate_media(color_scheme="light")
     expect_theme(page, "system", "light")
-    theme.focus()
-    page.keyboard.press("ArrowDown")
+
+    # Pin the current color and resume following without changing the palette.
+    system.press("Enter")
     expect_theme(page, "light", "light")
-    page.keyboard.press("ArrowDown")
+    expect(system).to_be_focused()
+    page.keyboard.press("Space")
+    expect_theme(page, "system", "light")
+
+    theme.press("Enter")
     expect_theme(page, "dark", "dark")
     expect(theme).to_be_focused()
     assert page.evaluate("localStorage.getItem('mora.theme')") == "dark"
     assert check_first_render(page, "dark", "dark") == dark
-    theme.select_option("light")
+    theme.press("Space")
     page.emulate_media(color_scheme="dark")
     expect_theme(page, "light", "light")
     assert check_first_render(page, "light", "light") != dark
-    theme.select_option("system")
+    system.click()
     expect_theme(page, "system", "dark")
     assert check_first_render(page, "system", "dark") == dark
 
@@ -61,9 +73,10 @@ def check_storage_blocked(page):
     page.add_init_script("""Object.defineProperty(window, 'localStorage', {
         get() { throw new DOMException("Blocked", "SecurityError"); }
     })""")
-    page.emulate_media(color_scheme="light")
+    page.emulate_media(color_scheme="light", reduced_motion="reduce")
     check_first_render(page, "system", "light")
-    page.locator("#theme").select_option("dark")
+    page.locator("#theme").click()
+    assert page.locator("#theme-controls").evaluate("el => el.getAnimations({subtree: true}).length") == 0
     expect_theme(page, "dark", "dark")
     expect(page.locator(".clip-row")).to_be_visible()
 
@@ -78,7 +91,7 @@ MEASURE = """(el, kind) => {
     };
     const pixel = () => [...ctx.getImageData(0, 0, 1, 1).data];
     const css = getComputedStyle(el);
-    const outside = kind === 'outline' || kind === 'fill';
+    const outside = ['outline', 'fill', 'outer-border'].includes(kind);
     const stack = [];
     for (let node = outside ? el.parentElement : el; node; node = node.parentElement) {
         const style = getComputedStyle(node);
@@ -89,10 +102,10 @@ MEASURE = """(el, kind) => {
     stack.forEach(paint);
     const bg = pixel();
     if (bg[3] !== 255) throw Error('No opaque background');
-    let ink = css.color;
+    let ink = kind === 'stroke' ? css.stroke : css.color;
     if (kind === 'placeholder') {
         ink = getComputedStyle(el, '::placeholder').color;
-    } else if (kind === 'border') {
+    } else if (kind === 'border' || kind === 'outer-border') {
         if (!parseFloat(css.borderTopWidth)) throw Error('Missing border');
         ink = css.borderTopColor;
     } else if (kind === 'outline') {
@@ -150,25 +163,22 @@ def check_playback(page):
     editor.evaluate("el => el.setSelectionRange(8, 13)")
     play = page.locator("#play-toggle-btn")
     timer = page.locator("#waveform-time")
-    play.click()
+    editor.press("Control+Space")
     expect(play).to_have_accessible_name("暂停")
     page.wait_for_function("document.querySelector('#waveform-time').textContent >= '00:00.3'")
     before = timer.inner_text()
-    theme = page.locator("#theme")
-    theme.focus()
-    theme.select_option("light")
-    expect_theme(page, "light", "light")
-    expect(editor).to_be_focused()
-    expect(editor).to_have_value(draft)
-    assert editor.evaluate("el => [el.selectionStart, el.selectionEnd]") == [8, 13]
+    for control, mode, color in [("#theme", "light", "light"), ("#theme-system", "system", "dark")]:
+        page.locator(control).click()
+        expect_theme(page, mode, color)
+        expect(editor).to_be_focused()
+        expect(editor).to_have_value(draft)
+        assert editor.evaluate("el => [el.selectionStart, el.selectionEnd]") == [8, 13]
     after = timer.inner_text()
     assert after >= before, (before, after)
     expect(timer).not_to_have_text(after, timeout=1500)
     expect(play).to_have_accessible_name("暂停")
     play.click()
     page.mouse.move(0, 0)
-    theme.select_option("system")
-    expect_theme(page, "system", "dark")
     editor.press("End")
     editor.press("Enter")
     expect(page.get_by_test_id("diff-verdict")).to_be_visible()
@@ -176,10 +186,14 @@ def check_playback(page):
 
 def check_scenes(page, report):
     page.locator("#reading-size").press("Shift+Tab")
+    expect(page.locator("#theme-system")).to_be_focused()
+    page.keyboard.press("Shift+Tab")
     expect(page.locator("#theme")).to_be_focused()
-    expect(page.locator("#theme")).to_have_accessible_name("主题")
+    controls = page.get_by_role("group", name="主题")
+    expect(controls.get_by_role("switch")).to_have_accessible_name("深色模式")
+    expect(controls.get_by_role("button")).to_have_accessible_name("跟随系统")
     capture(page, report, "library",
-            "#theme", ("#theme", "outline"), ("#theme", "border"),
+            ("#theme-system svg", "stroke"), ("#theme", "outline"), ("#theme", "outer-border"),
             ".clip-row-title", ".clip-row-source", ".stage-tab.is-active .stage-label",
             "#waveform-time", ("#play-toggle-btn", "icon"), ("#play-toggle-btn", "fill"), "#speed-pill")
 
@@ -208,7 +222,9 @@ def check_scenes(page, report):
             ('[data-testid="envelope-native-canvas"]', "wave"))
     page.set_viewport_size({"width": 1024, "height": 700})
     page.locator("#locale-toggle").click()
-    expect(page.locator("#theme")).to_have_accessible_name("Theme")
+    controls = page.get_by_role("group", name="Theme")
+    expect(controls.get_by_role("switch")).to_have_accessible_name("Dark mode")
+    expect(controls.get_by_role("button")).to_have_accessible_name("Follow system")
     page.keyboard.press("Control+k")
     capture(page, report, "palette-en", ".palette-item.is-active .palette-item-label", ".palette-item-group")
 

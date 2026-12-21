@@ -18,6 +18,7 @@ import psutil
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 from verify_dictionary import CAMBRIDGE, click_word
 from verify_e2e import CLIP_FIXTURES, ROOT, create_fictional_clip
+from verify_theme import expect_theme
 
 
 def close_window(pid):
@@ -144,6 +145,7 @@ def exercise(playwright, exe, profile, restart):
             launch = "Restart" if restart else "First launch"
             print(f"{launch} to interactive library {time.monotonic() - start:.3f}s")
             assert page.evaluate("isSecureContext && !!navigator.mediaDevices")
+            page.emulate_media(color_scheme="light")
             if not restart:
                 test("start-blind-btn").click()
                 expect(test("waveform-time")).to_have_text(re.compile(r"^00:0(?:0\.[1-9]|[1-9]\.)"), timeout=8000)
@@ -152,10 +154,9 @@ def exercise(playwright, exe, profile, restart):
                 field.fill(CLIP_FIXTURES[0]["segments"][0]["text"])
                 field.press("Enter")
                 expect(test("diff-verdict")).to_be_visible()
-                test("theme").select_option("dark")
-            expect(test("theme")).to_have_value("dark")
-            expect(page.locator("html")).to_have_attribute("data-theme", "dark")
-            assert page.evaluate("getComputedStyle(document.documentElement).colorScheme === 'dark'")
+                expect_theme(page, "system", "light")
+                test("theme").click()
+            expect_theme(page, "dark", "dark")
             print(f"{launch} dark theme verified")
             test("stage-tab-3").click()
             if not restart:

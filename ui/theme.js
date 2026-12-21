@@ -13,7 +13,8 @@
 
   function apply() {
     const theme = mode === 'system' ? (system.matches ? 'dark' : 'light') : mode;
-    if (root.dataset.theme === theme) return;
+    if (root.dataset.theme === theme && root.dataset.themeMode === mode) return;
+    root.dataset.themeMode = mode;
     root.dataset.theme = theme;
     window.dispatchEvent(new Event('themechange'));
   }
