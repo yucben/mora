@@ -86,6 +86,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
   let busy = false;
   let batch = false;
   let failed = false;
+  let failedDuringLoad;
   let clipId;
   let revision = 0;
 
@@ -93,6 +94,7 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
     revision++;
     pending = [];
     batch = failed = false;
+    failedDuringLoad = undefined;
     clipId = state.activeClipId;
   }
 
@@ -110,6 +112,11 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
         segments[index].original_end_ms, segment.original_start_ms) !== null) break;
       priority.push(segment.id);
     }
+    // Consume a failure from the cache lookup gap only once. A later
+    // explicit retry or navigation to an unrelated window must still work.
+    const interrupted = priority.includes(failedDuringLoad);
+    failedDuringLoad = undefined;
+    if (interrupted && !whole) return render();
     // Background transcription must not silently retry a failed paid call.
     if (transcriptUpdate && (failed || batch)) return render();
     if (whole) batch = true;
@@ -147,9 +154,10 @@ export function createCoach({ state, el, apiJson, currentLesson, openSettings, u
           if (state.stage === 3) update(state.coach.data);
         }
       } catch {
-        // Navigation can promote an in-flight prefetch into the new queue.
-        // Stop if the failed request still belongs to the learner's window.
-        if (started === revision && (batch || pending.includes(id) || lessonKey === currentLesson()?.lesson_key)) {
+        if (started !== revision) continue;
+        // Navigation can promote this prefetch before or after its cache lookup finishes.
+        if (state.coach?.loading) failedDuringLoad = id;
+        if (batch || failedDuringLoad != null || pending.includes(id) || lessonKey === currentLesson()?.lesson_key) {
           pending = [];
           failed = true;
         }
