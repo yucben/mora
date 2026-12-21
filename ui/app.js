@@ -2854,12 +2854,13 @@ async function removeFromLibrary(ids) {
     state.stage = 1;
     // An automatic fallback must not overwrite another window's newer position.
     const fallback = state.clips.find(matchesLibrary) || state.clips[0];
-    if (fallback) await selectClip(fallback.id, { remember: false });
+    if (fallback && !state.selection?.loading) await selectClip(fallback.id, { remember: false });
   }
 }
 
 async function changeTrash(id, trashed) {
   if (trashActionDisabled()) return;
+  const selection = state.selection;
   state.trashBusy = true;
   let committed = false;
   try {
@@ -2870,11 +2871,25 @@ async function changeTrash(id, trashed) {
       await removeFromLibrary(new Set([id]));
     } else {
       state.trash = state.trash.filter(c => c.id !== id);
+      // A detail load or progress write can update a row while the index is in flight.
+      const before = new Map(state.clips.map(row => [
+        row.id, { row, progress: row.progress, transcription: row.transcription },
+      ]));
       const list = await api.listClips();
       if (!list.clips?.some(c => c.id === id)) throw new Error('Clip unavailable');
+      for (const item of list.clips) {
+        const saved = before.get(item.id);
+        if (!saved) continue;
+        const { row, progress, transcription } = saved;
+        if (row.progress !== progress) item.progress = row.progress;
+        if (row.transcription !== transcription) {
+          item.transcription = row.transcription;
+          item.segment_count = row.segment_count;
+        }
+      }
       state.clips = list.clips;
       state.clipLoadState = 'ready';
-      if (state.stage === 1) {
+      if (state.stage === 1 && state.selection === selection) {
         await selectClip(id);
         // Preserve the open error or the user's newer selection.
         if (state.activeClipId !== id) return;
