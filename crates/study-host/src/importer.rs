@@ -4,6 +4,8 @@
 //! outside `study-host` and `study-core` by spawning short-lived, killable worker
 //! subprocesses and tracking job progress in memory without holding locks across I/O.
 
+pub use crate::import_log::ErrorCode;
+use crate::import_log::Failure;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -116,6 +118,10 @@ impl Default for ImportConfig {
 }
 
 impl ImportConfig {
+    fn log_root<'a>(&'a self, store: &'a ClipStore) -> &'a Path {
+        self.desktop_data.as_deref().unwrap_or(store.clips_root())
+    }
+
     pub fn from_worker_settings(worker_script: PathBuf, worker_cmd: Option<PathBuf>) -> Self {
         Self {
             worker_script,
@@ -177,6 +183,8 @@ pub struct ImportJobSnapshot {
     pub published_batches: usize,
     pub clip: Option<ClipMeta>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +209,17 @@ impl fmt::Display for ImportError {
 }
 
 impl std::error::Error for ImportError {}
+
+impl ImportError {
+    pub(crate) fn code(&self) -> ErrorCode {
+        match self {
+            Self::Busy(_) => ErrorCode::Busy,
+            Self::Timeout(_) => ErrorCode::Timeout,
+            Self::WorkerFailed(msg) => Failure::classify("probe", msg).reason,
+            _ => ErrorCode::Unknown,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum ImportScope {
@@ -250,8 +269,10 @@ impl ImportManager {
     }
 
     pub(crate) fn clean_storage(&self, target: crate::storage::Target) -> Result<(), ImportError> {
-        let data = self.config.desktop_data.as_deref().ok_or_else(||
-            ImportError::BadRequest("Only desktop downloads can be managed".into()))?;
+        let desktop = self.config.desktop_data.as_deref();
+        if desktop.is_none() && matches!(target, crate::storage::Target::Model) {
+            return Err(ImportError::BadRequest("Only desktop models can be managed".into()));
+        }
         let busy = || ImportError::Busy("Wait for the current import or lookup to finish".into());
         // Hold both gates through cleanup so a worker cannot start mid-delete.
         let _probe = self.probe_slot.try_lock().map_err(|_| busy())?;
@@ -259,7 +280,8 @@ impl ImportManager {
         if jobs.values().any(|job| job.status == ImportJobStatus::Running) {
             return Err(busy());
         }
-        crate::storage::clean(data, target).map_err(|_| ImportError::Conflict("Storage changed or unavailable".into()))
+        crate::storage::clean(desktop.unwrap_or(self.store.clips_root()), target, desktop.is_some())
+            .map_err(|_| ImportError::Conflict("Storage changed or unavailable".into()))
     }
 
     pub fn get_job(&self, job_id: &str) -> Option<ImportJobSnapshot> {
@@ -275,6 +297,14 @@ impl ImportManager {
     }
 
     pub fn probe_url(&self, raw_url: &str) -> Result<ProbeResult, ImportError> {
+        self.try_probe_url(raw_url).inspect_err(|err| {
+            if let ImportError::WorkerFailed(msg) | ImportError::Timeout(msg) = err {
+                Failure::classify("probe", msg).record(self.config.log_root(&self.store));
+            }
+        })
+    }
+
+    fn try_probe_url(&self, raw_url: &str) -> Result<ProbeResult, ImportError> {
         let url = validate_youtube_url(raw_url).map_err(ImportError::BadRequest)?;
         if let Some(meta) = self.saved_video(&extract_video_slug(&url))? {
             if let Some(source) = meta.youtube {
@@ -372,6 +402,7 @@ impl ImportManager {
                     published_batches: 0,
                     clip: Some(clip),
                     error: None,
+                    error_code: None,
                 });
             }
         }
@@ -393,7 +424,7 @@ impl ImportManager {
             return Ok(ImportJobSnapshot {
                 job_id: String::new(), clip_id: id.to_string(), status: ImportJobStatus::Done,
                 stage: "ready".into(), progress_pct: 100, published_batches: 0,
-                clip: Some(clip.to_meta(0)), error: None,
+                clip: Some(clip.to_meta(0)), error: None, error_code: None,
             });
         }
         if let Some(ms) = priority_ms {
@@ -447,6 +478,7 @@ impl ImportManager {
                 published_batches: 0,
                 clip: None,
                 error: None,
+                error_code: None,
             };
             jobs.insert(job_id, snapshot.clone());
             snapshot
@@ -465,7 +497,7 @@ impl ImportManager {
 
         if let Err(e) = spawn_result {
             let msg = format!("failed to launch import worker thread: {e}");
-            mark_job_error(&self.jobs, &initial.job_id, msg.clone());
+            mark_job_error(&self.jobs, &initial.job_id, self.config.log_root(&self.store), msg.clone());
             return Err(ImportError::WorkerFailed(msg));
         }
 
@@ -480,26 +512,31 @@ fn run_import_job(
     req: ValidatedImportRequest,
     job_id: String,
 ) {
+    let fail = |message| mark_job_error(&jobs, &job_id, config.log_root(&store), message);
     if let Err(e) = fs::create_dir_all(store.clips_root()) {
-        mark_job_error(
-            &jobs,
-            &job_id,
-            format!("failed to prepare clips directory: {e}"),
-        );
+        fail(format!("failed to prepare clips directory: {e}"));
         return;
     }
 
     // Serialize checkpoint writers even if two desktop windows restart together.
     let path = store.clips_root().join(format!(".transcribing-{}.lock", req.clip_id));
     let Ok(lock) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path) else {
-        mark_job_error(&jobs, &job_id, "Cannot open transcription lock".into());
+        fail("Cannot open transcription lock".into());
         return;
     };
     if lock.try_lock().is_err() {
-        mark_job_error(&jobs, &job_id, "Video is already being transcribed".into());
+        fail("Video is already being transcribed".into());
         return;
     }
     let mut cmd = build_import_command(&config, &req, store.clips_root());
+    if config.desktop_data.is_none() {
+        cmd.env_remove("MORA_IMPORT_TEMP");
+        if !req.resume && matches!(req.scope, ImportScope::Whole { .. }) {
+            if let Some(dir) = crate::scratch::web_cache(store.clips_root()) {
+                cmd.env("MORA_IMPORT_TEMP", dir);
+            }
+        }
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -507,11 +544,7 @@ fn run_import_job(
     let mut worker = match WorkerProcess::spawn(&mut cmd) {
         Ok(worker) => worker,
         Err(e) => {
-            mark_job_error(
-                &jobs,
-                &job_id,
-                format!("failed to spawn import worker: {e}"),
-            );
+            fail(format!("failed to spawn import worker: {e}"));
             return;
         }
     };
@@ -534,14 +567,10 @@ fn run_import_job(
                     let _ = worker.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
-                    mark_job_error(
-                        &jobs,
-                        &job_id,
-                        format!(
-                            "import timed out after {}s",
-                            config.import_timeout.as_secs()
-                        ),
-                    );
+                    fail(format!(
+                        "import timed out after {}s",
+                        config.import_timeout.as_secs()
+                    ));
                     return;
                 }
                 thread::sleep(POLL_INTERVAL);
@@ -551,11 +580,7 @@ fn run_import_job(
                 let _ = worker.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                mark_job_error(
-                    &jobs,
-                    &job_id,
-                    format!("failed while waiting for import worker: {e}"),
-                );
+                fail(format!("failed while waiting for import worker: {e}"));
                 return;
             }
         }
@@ -572,7 +597,7 @@ fn run_import_job(
             .find(|line| !line.is_empty())
             .cloned()
             .unwrap_or_else(|| format!("import worker exited with status {exit_status}"));
-        mark_job_error(&jobs, &job_id, msg);
+        fail(msg);
         return;
     }
 
@@ -580,28 +605,20 @@ fn run_import_job(
     let meta: ClipMeta = match serde_json::from_str(stdout_text.trim()) {
         Ok(m) => m,
         Err(e) => {
-            mark_job_error(
-                &jobs,
-                &job_id,
-                format!(
-                    "invalid import output from worker: {}",
-                    sanitize_text(&e.to_string(), MAX_ERROR_CHARS)
-                ),
-            );
+            fail(format!(
+                "invalid import output from worker: {}",
+                sanitize_text(&e.to_string(), MAX_ERROR_CHARS)
+            ));
             return;
         }
     };
 
     if meta.id != req.clip_id {
-        mark_job_error(
-            &jobs,
-            &job_id,
-            format!(
-                "worker returned clip id '{}' instead of expected '{}'",
-                meta.id.as_str(),
-                req.clip_id.as_str()
-            ),
-        );
+        fail(format!(
+            "worker returned clip id '{}' instead of expected '{}'",
+            meta.id.as_str(),
+            req.clip_id.as_str()
+        ));
         return;
     }
 
@@ -621,26 +638,18 @@ fn run_import_job(
         Ok(())
     });
     if let Err(e) = integrity {
-        mark_job_error(
-            &jobs,
-            &job_id,
-            format!(
-                "imported clip failed integrity check: {}",
-                sanitize_text(&e.to_string(), MAX_ERROR_CHARS)
-            ),
-        );
+        fail(format!(
+            "imported clip failed integrity check: {}",
+            sanitize_text(&e.to_string(), MAX_ERROR_CHARS)
+        ));
         return;
     }
 
     if !store.clip_dir(&req.clip_id).join("audio.wav").is_file() {
-        mark_job_error(
-            &jobs,
-            &job_id,
-            format!(
-                "imported clip '{}' is missing audio.wav",
-                req.clip_id.as_str()
-            ),
-        );
+        fail(format!(
+            "imported clip '{}' is missing audio.wav",
+            req.clip_id.as_str()
+        ));
         return;
     }
 
@@ -657,14 +666,23 @@ fn run_import_job(
 fn mark_job_error(
     jobs: &Arc<Mutex<HashMap<String, ImportJobSnapshot>>>,
     job_id: &str,
+    log_root: &Path,
     message: String,
 ) {
+    // Capture the last worker stage before publishing "failed". Keep I/O outside the jobs lock.
+    let failure = {
+        let map = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(job) = map.get(job_id) else { return };
+        Failure::classify(&job.stage, &message)
+    };
+    failure.record(log_root);
     let clean = sanitize_text(&message, MAX_ERROR_CHARS);
     let mut map = jobs.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(job) = map.get_mut(job_id) {
         job.status = ImportJobStatus::Error;
         job.stage = "failed".to_string();
         job.error = Some(clean);
+        job.error_code = Some(failure.reason);
     }
 }
 
@@ -776,7 +794,7 @@ fn build_probe_command(config: &ImportConfig, url: &str) -> Command {
         cmd
     } else {
         let mut cmd = Command::new(resolve_uv_bin());
-        cmd.args(["run", "--with", "yt-dlp", "python3"])
+        cmd.args(["run", "--with", "yt-dlp==2026.12.12", "python3"])
             .arg(&config.worker_script)
             .args(["probe", "--url", url]);
         cmd
@@ -793,7 +811,7 @@ fn build_import_command(
     } else {
         let mut cmd = Command::new(resolve_uv_bin());
         cmd.args([
-            "run", "--with", "yt-dlp", "--with", "imageio-ffmpeg",
+            "run", "--with", "yt-dlp==2026.12.12", "--with", "imageio-ffmpeg",
             "--with", "faster-whisper", "--with", "numpy", "python3",
         ])
         .arg(&config.worker_script);
@@ -1081,7 +1099,7 @@ mod tests {
         drop(probe);
         manager.jobs.lock().unwrap().insert("id".into(), ImportJobSnapshot {
             job_id: "id".into(), clip_id: "clip".into(), status: ImportJobStatus::Running,
-            stage: "starting".into(), progress_pct: 5, published_batches: 0, clip: None, error: None,
+            stage: "starting".into(), progress_pct: 5, published_batches: 0, clip: None, error: None, error_code: None,
         });
         assert!(matches!(clean(), Err(ImportError::Busy(_))));
     }
@@ -1306,7 +1324,7 @@ mod tests {
             vec![
                 "run",
                 "--with",
-                "yt-dlp",
+                "yt-dlp==2026.12.12",
                 "python3",
                 "./scripts/ingest_worker.py",
                 "probe",
@@ -1325,7 +1343,7 @@ mod tests {
             vec![
                 "run",
                 "--with",
-                "yt-dlp",
+                "yt-dlp==2026.12.12",
                 "--with",
                 "imageio-ffmpeg",
                 "--with",

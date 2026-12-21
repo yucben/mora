@@ -56,6 +56,8 @@ Go to **Select** (`Ctrl+1`), find the video and click **Resume** to return to yo
 
 ### Imports and longer videos
 
+Mora retries interrupted downloads automatically. If the download still fails, click **Retry Import**. After restarting Mora, import the same link again. For supported segmented videos, Mora reuses verified parts cached within the last seven days. Changing the video version or download options starts a fresh download. Clearing the temporary cache also removes saved download parts.
+
 Mora transcribes on your CPU while you practice the first sentences. If the initial model download stops, check your connection to Hugging Face and click **Retry Import**. Importing the same video again, even with a timestamp, lets you open the saved copy. If it’s in **Trash**, restore it first.
 
 Under **Practice range**, choose a chapter or enter start and end times. To jump to minute 50, enter `50:00` and choose **Continue from start time**. Mora finishes the current batch, then prioritizes the requested passage. Each range keeps its own position and draft.
@@ -90,6 +92,8 @@ Open **Study Notes** in the top bar to replay the sentence, add a comment or cha
 
 ## Local data
 
+If imports keep failing, check the local error log at `%LOCALAPPDATA%\com.yucben.mora\import-errors.log` on Windows or `data/clips/import-errors.log` when running from source. The log stores only the time, stage, failure category and HTTP status when available. It uses up to 64 KiB.
+
 Before uninstalling, back up the entire `clips` folder, including hidden files. On Windows it’s in `%LOCALAPPDATA%\com.yucben.mora\clips`, next to the `models` cache. The browser version uses `data/clips/`.
 
 Open **Trash** in **Select** to restore a clip. Choosing **Empty Trash** and confirming permanently deletes the clips in Trash. Your Study Notes and their audio stay available. Mora moves older blind spot records to `clips/.legacy-blindspots/<archive>/<id>/blindspots.md`.
@@ -98,7 +102,7 @@ Mora clears drafts, saved positions, favorites and custom titles for deleted cli
 
 ### Storage
 
-Open Settings in the library to see the size of saved content and Trash. The desktop app also lets you clear temporary import files or remove the English speech model after a lookup or import finishes. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
+Open Settings in the library to see the size of saved content, temporary files and Trash. Both versions let you clear the download cache after a lookup or import finishes. The desktop app also lets you remove the English speech model. Removing the model means downloading about 148 MB again on the next transcription. Saved media, progress, notes, note audio and explanations stay available. Emptying Trash requires a separate confirmation. The browser host leaves external model management to its environment.
 
 ## Appearance
 

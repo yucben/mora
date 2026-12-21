@@ -98,6 +98,11 @@ pub(crate) fn usage(store: &ClipStore, desktop: Option<&Path>) -> io::Result<Usa
         for entry in fs::read_dir(clips)? {
             let path = entry?.path();
             let Some(m) = metadata(&path)? else { continue };
+            if (m.is_file() && path.file_name().is_some_and(|n| n == crate::import_log::FILE_NAME))
+                || (m.is_dir() && scratch::is_web_cache(&path))
+            {
+                continue;
+            }
             if m.is_dir() && metadata(&path.join(".mora-trashed-v1"))?.is_some_and(|m| m.is_dir()) {
                 usage.trash += bytes(&path)?;
             } else {
@@ -105,44 +110,65 @@ pub(crate) fn usage(store: &ClipStore, desktop: Option<&Path>) -> io::Result<Usa
             }
         }
     }
-    if let Some(data) = desktop {
-        let mut cache = 0;
-        for root in scratch::roots(data) {
-            for dir in scratch::staging(&root)? {
+    let mut cache = 0;
+    for root in scratch::roots(desktop.unwrap_or(clips)) {
+        for dir in scratch::staging(&root)? {
+            if let Some(file) = scratch::fragment_file(&dir) {
+                // The worker may publish or discard the file while Settings is open.
+                let Ok(mut handle) = open_regular(&file, false) else { continue };
+                if scratch::verified_fragments(&dir, &mut handle)? {
+                    cache += handle.metadata()?.len();
+                }
+            } else if desktop.is_some() {
                 cache += bytes(&dir)?;
             }
         }
+    }
+    if let Some(data) = desktop {
         let files = downloads(data)?;
         for part in files.parts {
             cache += bytes(&part)?;
         }
-        usage.cache = Some(cache);
         let mut model = 0;
         for (file, _) in files.model {
             model += bytes(&file)?;
         }
         usage.model = Some(model);
     }
+    usage.cache = Some(cache);
     Ok(usage)
+}
+
+pub(crate) fn open_regular(path: &Path, _for_removal: bool) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if _for_removal {
+            options.access_mode(FILE_GENERIC_READ | DELETE).share_mode(0);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let m = file.metadata()?;
+    if !ordinary(&m) || !m.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
 }
 
 fn remove_verified(files: &[(PathBuf, &str)]) -> io::Result<()> {
     let mut handles = Vec::new();
     for (path, expected) in files {
         let mut hash = Sha256::new();
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::*;
-            options.access_mode(FILE_GENERIC_READ | DELETE)
-                .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut file = options.open(path)?;
-        if !ordinary(&file.metadata()?) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let mut file = open_regular(path, true)?;
         let mut buf = [0; 65536];
         loop {
             let n = io::Read::read(&mut file, &mut buf)?;
@@ -164,7 +190,7 @@ fn remove_verified(files: &[(PathBuf, &str)]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn remove_open(_path: &Path, handle: fs::File) -> io::Result<()> {
+pub(crate) fn remove_open(_path: &Path, handle: fs::File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::*;
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -181,7 +207,7 @@ fn remove_open(_path: &Path, handle: fs::File) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn remove_open(path: &Path, handle: fs::File) -> io::Result<()> {
+pub(crate) fn remove_open(path: &Path, handle: fs::File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let opened = handle.metadata()?;
     let current = path.symlink_metadata()?;
@@ -194,7 +220,7 @@ fn remove_open(path: &Path, handle: fs::File) -> io::Result<()> {
 // Keep each existing parent open without FILE_SHARE_DELETE while cleaning.
 // A missing directory is skipped, never rediscovered through a changed path.
 #[cfg(windows)]
-fn pin(path: &Path) -> io::Result<Option<fs::File>> {
+pub(crate) fn pin(path: &Path) -> io::Result<Option<fs::File>> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::*;
     let dir = fs::OpenOptions::new().read(true)
@@ -214,7 +240,7 @@ fn pin(path: &Path) -> io::Result<Option<fs::File>> {
     }
 }
 
-pub(crate) fn clean(data: &Path, target: Target) -> io::Result<()> {
+pub(crate) fn clean(data: &Path, target: Target, desktop: bool) -> io::Result<()> {
     #[cfg(windows)]
     let Some(_data) = pin(data)? else { return Ok(()) };
     if matches!(target, Target::Cache) {
@@ -224,9 +250,10 @@ pub(crate) fn clean(data: &Path, target: Target) -> io::Result<()> {
             }
             #[cfg(windows)]
             let Some(_scratch) = pin(&root)? else { continue };
-            scratch::reclaim(&root)?;
+            scratch::reclaim(&root, desktop)?;
         }
     }
+    if !desktop { return Ok(()); }
     #[cfg(windows)]
     let Some(_models) = pin(&data.join("models"))? else { return Ok(()) };
     #[cfg(windows)]
@@ -274,6 +301,30 @@ mod tests {
         let cache = root.join("ingest-old-12345678");
         fs::create_dir(&cache).unwrap();
         fs::write(cache.join("temp"), b"tmp").unwrap();
+        let resume = root.join(format!("resume-{}", "1".repeat(64)));
+        fs::create_dir(&resume).unwrap();
+        let mut header = b"Mora HLS v1\n".to_vec();
+        header.extend([0x11; 32]);
+        fs::write(resume.join("fragments.bin"), &header).unwrap();
+        let web_root = scratch::web_cache(&clips).unwrap();
+        let web_resume = web_root.join(resume.file_name().unwrap());
+        fs::create_dir(&web_resume).unwrap();
+        fs::write(web_resume.join("fragments.bin"), &header).unwrap();
+        let mismatched = web_root.join(format!("resume-{}", "2".repeat(64)));
+        fs::create_dir(&mismatched).unwrap();
+        let mismatched = mismatched.join("fragments.bin");
+        fs::write(&mismatched, &header).unwrap();
+        let linked = web_root.join(format!("resume-{}", "3".repeat(64)));
+        fs::create_dir(&linked).unwrap();
+        let linked = linked.join("fragments.bin");
+        header[12..].fill(0x33);
+        fs::write(&linked, &header).unwrap();
+        fs::hard_link(&linked, data.join("not-cache")).unwrap();
+        fs::write(clips.join("import-errors.log"), b"diagnostics").unwrap();
+        let web_active = web_root.join("ingest-active");
+        fs::create_dir(&web_active).unwrap();
+        scratch::web_cache(&clips).unwrap();
+        assert!(web_active.is_dir());
         fs::write(root.join("other"), b"other").unwrap();
         #[cfg(unix)]
         {
@@ -289,19 +340,27 @@ mod tests {
         let custom = model.join("model.bin");
         fs::write(&custom, b"mine").unwrap();
         let browser = AppContext::new(clips.clone(), data.join("ui"));
-        assert_eq!(dispatch(&browser, &HttpMethod::Delete, "/api/storage", br#""cache""#, None).status, 400);
+        let web_overview = dispatch(&browser, &HttpMethod::Get, "/api/storage", b"", None);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&web_overview.body).unwrap(),
+            serde_json::json!({"learning":16, "trash":4, "cache":44, "model":null}));
+        assert_eq!(dispatch(&browser, &HttpMethod::Delete, "/api/storage", br#""model""#, None).status, 400);
+        assert_eq!(dispatch(&browser, &HttpMethod::Delete, "/api/storage", br#""cache""#, None).status, 200);
+        assert!(!web_resume.exists() && resume.exists() && web_active.is_dir());
+        assert!(mismatched.exists() && linked.exists());
+        assert_eq!(usage(&browser.store, None).unwrap().cache, Some(0));
         let ctx = AppContext::with_import_config(clips, data.join("ui"), ImportConfig {
             desktop_data: Some(data.clone()), ..ImportConfig::default()
         });
         let overview = dispatch(&ctx, &HttpMethod::Get, "/api/storage", b"", None);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&overview.body).unwrap(),
-            serde_json::json!({"learning":16, "trash":4, "cache":7, "model":4}));
+            serde_json::json!({"learning":16, "trash":4, "cache":51, "model":4}));
         let delete = |body| dispatch(&ctx, &HttpMethod::Delete, "/api/storage", body, None).status;
         assert_eq!(delete(br#""../clips""#), 400);
         assert_eq!(delete(br#""trash""#), 400);
         assert_eq!(delete(br#""model""#), 409);
         assert_eq!(delete(br#""cache""#), 200);
         assert!(!cache.exists());
+        assert!(!resume.exists() && web_active.is_dir());
         assert!(!part.exists() && foreign.exists());
         assert!(root.join("other").is_file());
         for path in &saved {

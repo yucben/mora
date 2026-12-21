@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import errno
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -629,48 +631,49 @@ def _http_status_from_text(text: str) -> int | None:
     return code if 100 <= code <= 599 else None
 
 
-def _find_http_status(error: BaseException) -> int | None:
-    seen: set[int] = set()
-    cur: BaseException | None = error
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        code = getattr(cur, "code", None)
-        if isinstance(code, int) and 100 <= code <= 599:
-            return code
-        found = _http_status_from_text(str(cur))
-        if found is not None:
-            return found
-        cur = cur.__cause__ or cur.__context__
-    return None
-
-
 def _media_error_detail(error: BaseException | str | None) -> str:
     """Return only an actionable error type and HTTP status, never URLs or hosts."""
     if error is None:
         return "unknown error"
-    if isinstance(error, str):
-        status = _http_status_from_text(error)
+    # yt-dlp wraps platform exceptions in TransportError.cause. Windows
+    # localizes the message, so retain the exception types and numeric codes.
+    chain = []
+    seen = set()
+    while isinstance(error, (str, BaseException)) and id(error) not in seen:
+        seen.add(id(error))
+        chain.append(error)
+        code = getattr(error, "code", None)
+        if isinstance(code, int) and 100 <= code <= 599:
+            return f"HTTP {code}"
+        status = _http_status_from_text(str(error))
         if status is not None:
             return f"HTTP {status}"
-        lowered = error.lower()
-        if "timed out" in lowered or "timeout" in lowered:
-            return "timeout"
-        return "download error"
-
-    status = _find_http_status(error)
-    if status is not None:
-        return f"HTTP {status}"
-    if isinstance(error, TimeoutError):
+        if isinstance(error, str):
+            break
+        error = (getattr(error, "cause", None) or error.__cause__
+                 or (error.reason if isinstance(error, urllib.error.URLError) else None)
+                 or error.__context__)
+    lowered = " ".join(map(str, chain)).lower()
+    codes = {getattr(e, attr, None) for e in chain for attr in ("errno", "winerror")}
+    if (any(isinstance(e, TimeoutError) for e in chain) or codes & {errno.ETIMEDOUT, 10060}
+            or "timed out" in lowered or "timeout" in lowered or "[winerror 10060]" in lowered):
         return "timeout"
-    if isinstance(error, urllib.error.URLError):
-        reason = error.reason
-        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower() or "timeout" in str(reason).lower():
-            return "timeout"
-        return "network error"
-    lowered = str(error).lower()
-    if "timed out" in lowered or "timeout" in lowered:
-        return "timeout"
-    if isinstance(error, (ConnectionError, OSError, http.client.HTTPException)):
+    if any(x in lowered for x in ("private video", "video unavailable", "video is unavailable")):
+        return "video unavailable"
+    if "sign in to confirm" in lowered:
+        return "forbidden"
+    if (errno.ENOSPC in codes
+            or any(x in lowered for x in ("no space left on device", "disk full", "[winerror 112]"))):
+        return "disk full"
+    if any(isinstance(e, PermissionError) for e in chain) or "permission denied" in lowered or "access is denied" in lowered:
+        return "permission denied"
+    if (any(isinstance(e, (ConnectionError, urllib.error.URLError, http.client.HTTPException)) for e in chain)
+            or codes & {errno.ENETUNREACH, errno.EHOSTUNREACH, 10051, 10053, 10054, 10061, 10065}
+            or re.search(r"\[winerror (?:10051|10053|10054|10061|10065)\]", lowered)
+            or re.search(r"\b\d+ bytes read, \d+ more expected\b", lowered)
+            or any(x in lowered for x in ("remote end closed connection", "connection reset",
+                                          "connection refused", "network is unreachable",
+                                          "name resolution", "failed to resolve", "incomplete read"))):
         return "network error"
     return "download error"
 
@@ -826,7 +829,11 @@ def _run_ffmpeg_to_wav(
         **_hidden_subprocess_kwargs(),
     )
     if res.returncode != 0:
-        err_msg = (res.stderr or res.stdout or "").strip()
+        err_msg = " ".join((res.stderr or res.stdout or "").splitlines()).strip()
+        if any(detail in err_msg.lower() for detail in (
+            "invalid data found when processing input", "corrupt input packet", "error while decoding stream",
+        )):
+            _discard_held_downloads()
         raise MediaError(f"ffmpeg conversion failed (exit {res.returncode}): {err_msg}")
 
 
@@ -914,6 +921,262 @@ def _download_hls_to_wav(
     )
 
 
+def _regular_cache_path(path: Path, *, directory: bool = False) -> os.stat_result:
+    meta = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not expected(meta.st_mode)
+            or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (not directory and meta.st_nlink != 1)):
+        raise OSError("Unsafe download cache path")
+    return meta
+
+
+def _owned_resume_root(root: Path) -> Path | None:
+    if not root.is_absolute():
+        return None
+    try:
+        _regular_cache_path(root, directory=True)
+        marker = root / ".owner"
+        owner = b"com.yucben.mora worker scratch v1\n"
+        if _regular_cache_path(marker).st_size == len(owner) and marker.read_bytes() == owner:
+            return root
+    except OSError:
+        pass
+    return None
+
+
+def _resume_root() -> Path | None:
+    return _owned_resume_root(Path(os.getenv("MORA_IMPORT_TEMP", "")))
+
+
+def _fragment_identity(url: str) -> Any:
+    # YouTube changes the CDN, expiry and signatures between lookups. Retain
+    # the media revision and sequence, including the encoded audio track.
+    parsed = urllib.parse.urlsplit(url)
+    parts = parsed.path.strip("/").split("/")
+    if ((parsed.hostname or "").endswith(".googlevideo.com") and parts[0] == "videoplayback"
+            and len(parts) % 2):
+        pairs = list(zip(parts[1::2], parts[2::2])) + urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        fields = dict(pairs)
+        if len(fields) == len(pairs) and all(fields.get(k) for k in ("id", "itag", "sq")):
+            # Preserve unknown fields in case they distinguish media revisions.
+            session = {
+                "sig", "signature", "lsig", "sparams", "lsparams", "expire", "ip", "ipbits",
+                "ei", "mh", "mm", "mn", "ms", "mt", "mv", "mvi", "pl", "rms", "initcwndbps",
+                "spc", "ns", "bui", "pot", "n", "met", "rn",
+            }
+            return {k: v for k, v in pairs if k not in session}
+    # Unknown schemes must match exactly. Only the final digest goes to disk.
+    return url
+
+
+def _resume_key(info: dict, fragments: list, keep_video: bool) -> str | None:
+    if not (info.get("id") and info.get("format_id") and info.get("duration") and fragments):
+        return None
+    if info.get("is_live") or any(f.get("decrypt_info", {}).get("METHOD") != "NONE" for f in fragments):
+        return None
+    source = [info.get(k) for k in (
+        "id", "format_id", "duration", "ext", "acodec", "vcodec", "language", "format_note",
+    )]
+    manifest = [(_fragment_identity(f["url"]), f.get("byte_range"), f.get("media_sequence"))
+                for f in fragments]
+    return hashlib.sha256(json.dumps([1, keep_video, source, manifest], sort_keys=True).encode()).hexdigest()
+
+
+class _FragmentCache:
+    """Append-only records. Neither .part nor yt-dlp's separately updated
+    .ytdl can prove which bytes were committed when a worker was killed.
+    """
+
+    def __init__(self, root: Path, key: str):
+        self.path = root / ("resume-" + key) / "fragments.bin"
+        self.key = bytes.fromhex(key)
+        self.header = b"Mora HLS v1\n" + self.key
+        self.count = 0
+        self.file = None
+        self.identity = None
+
+    def _digest(self, data: bytes) -> bytes:
+        digest = hashlib.sha256(self.key + self.count.to_bytes(8, "big"))
+        digest.update(data)
+        return digest.digest()
+
+    def restore(self, ctx: dict, total: int) -> None:
+        header = self.header
+        try:
+            self.path.parent.mkdir(mode=0o700, exist_ok=True)
+            _regular_cache_path(self.path.parent, directory=True)
+            try:
+                self.file = self.path.open("x+b")
+                self.identity = os.fstat(self.file.fileno())
+                self.file.write(header)
+            except FileExistsError:
+                meta = _regular_cache_path(self.path)
+                self.file = self.path.open("r+b")
+                if (not os.path.samestat(meta, os.fstat(self.file.fileno()))
+                        or self.file.read(len(header)) != header):
+                    self.close()
+                    return
+                self.identity = meta
+                if time.time() - meta.st_mtime > 7 * 86400:
+                    self.file.truncate(len(header))
+        except OSError:
+            self.close()
+            return
+
+        # Replay a verified prefix into a fresh yt-dlp destination. Stop at
+        # the first torn/corrupt record and redownload it and all later ones.
+        while self.count < total:
+            try:
+                start = self.file.tell()
+                size = int.from_bytes(self.file.read(4), "big")
+                expected = self.file.read(32)
+                data = self.file.read(size) if 0 < size <= 32 * 1024**2 else b""
+                if not data or len(data) != size or expected != self._digest(data):
+                    self.file.seek(start)
+                    self.file.truncate()
+                    break
+            except OSError:
+                self.close()
+                break
+            ctx["dest_stream"].write(data)
+            ctx["complete_frags_downloaded_bytes"] += len(data)
+            self.count += 1
+            ctx["fragment_index"] = self.count
+
+    def append(self, data: bytes, index: int) -> bytes:
+        if self.file is not None:
+            try:
+                if index != self.count + 1 or not 0 < len(data) <= 32 * 1024**2:
+                    self.close()
+                    return data
+                # Leave room for the real download and the next fragment.
+                if shutil.disk_usage(self.path.parent).free < 4 * len(data) + 32 * 1024**2:
+                    self.discard()
+                    return data
+                self.file.write(len(data).to_bytes(4, "big") + self._digest(data))
+                self.file.write(data)
+                self.file.flush()
+                self.count += 1
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    self.discard()
+                else:
+                    self.close()
+        return data
+
+    def discard(self) -> None:
+        self.close()
+        if self.identity is None or _owned_resume_root(self.path.parent.parent) is None:
+            return
+        try:
+            _regular_cache_path(self.path.parent, directory=True)
+            if not os.path.samestat(self.identity, _regular_cache_path(self.path)):
+                return
+            with self.path.open("rb") as current:
+                if (not os.path.samestat(self.identity, os.fstat(current.fileno()))
+                        or current.read(len(self.header)) != self.header):
+                    return
+            if os.path.samestat(self.identity, _regular_cache_path(self.path)):
+                self.path.unlink()
+                self.path.parent.rmdir()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self.file is not None:
+            try:
+                self.file.close()
+            except OSError:
+                pass
+            self.file = None
+
+
+_held_downloads: ContextVar[list[_FragmentCache] | None] = ContextVar("held_downloads", default=None)
+
+
+@contextmanager
+def _hold_until_publication():
+    # A successful HTTP transfer is not yet a durable library entry. Hold all
+    # downloaded tracks across conversion, model preparation and the first batch.
+    token = _held_downloads.set([])
+    try:
+        yield
+    finally:
+        _held_downloads.reset(token)
+
+
+def _discard_held_downloads() -> None:
+    for cache in _held_downloads.get() or ():
+        cache.discard()
+
+
+def _resuming_downloader(root: Path | None, keep_video: bool):
+    from yt_dlp import YoutubeDL
+    from yt_dlp.downloader import get_suitable_downloader
+    from yt_dlp.downloader.hls import HlsFD
+    from yt_dlp.networking.exceptions import HTTPError, TransportError
+
+    class ResumingHls(HlsFD):
+        def real_download(self, filename, info_dict):
+            # Native retries start *after* the playlist has been read. Never
+            # retry the entire download when just one fragment fails.
+            self.playlist_ready = False
+            for attempt in range(3):
+                try:
+                    return super().real_download(filename, info_dict)
+                except (HTTPError, TransportError) as exc:
+                    if self.playlist_ready or attempt == 2:
+                        raise
+                    if isinstance(exc, HTTPError):
+                        if exc.status not in (408, 500, 502, 503, 504):
+                            raise
+                        exc.close()
+                    time.sleep(0.5 * (attempt + 1))
+
+        def _prepare_and_start_frag_download(self, ctx, info_dict):
+            # Start the progress counter after parsing the fresh playlist.
+            self.playlist_ready = True
+            self._prepare_frag_download(ctx)
+
+        def download_and_append_fragments(self, ctx, fragments, info_dict, **kwargs):
+            key = _resume_key(info_dict, fragments, keep_video)
+            cache = _FragmentCache(root, key) if root and key and not kwargs else None
+            try:
+                if cache:
+                    cache.restore(ctx, len(fragments))
+                    fragments = fragments[cache.count:]
+                    kwargs["pack_func"] = cache.append
+                self._start_frag_download(ctx, info_dict)
+                success = super().download_and_append_fragments(ctx, fragments, info_dict, **kwargs)
+            finally:
+                if cache:
+                    cache.close()
+                ctx["dest_stream"].close()
+            if success and cache:
+                held = _held_downloads.get()
+                if held is None:
+                    cache.discard()
+                else:
+                    held.append(cache)
+            return success
+
+    class ResumingYoutubeDL(YoutubeDL):
+        def dl(self, name, info, subtitle=False, test=False):
+            if (subtitle or test or info.get("requested_formats")
+                    or get_suitable_downloader(info, self.params) is not HlsFD):
+                return super().dl(name, info, subtitle, test)
+            downloader = ResumingHls(self, self.params)
+            for hook in self._progress_hooks:
+                downloader.add_progress_hook(hook)
+            new_info = self._copy_infodict(info)
+            if new_info.get("http_headers") is None:
+                new_info["http_headers"] = self._calc_headers(new_info)
+            return downloader.download(name, new_info, subtitle)
+
+    return ResumingYoutubeDL
+
+
 def _download_source(url: str, fmt_id: str, tmp_dir: Path, keep_video: bool = False) -> Path:
     import yt_dlp  # type: ignore[import-not-found]
 
@@ -932,6 +1195,10 @@ def _download_source(url: str, fmt_id: str, tmp_dir: Path, keep_video: bool = Fa
     opts.update({
         "noprogress": True,
         "skip_unavailable_fragments": False,
+        "hls_prefer_native": True,
+        "retries": 2,
+        "fragment_retries": 2,
+        "retry_sleep_functions": {"http": lambda n: 0.5 * n, "fragment": lambda n: 0.5 * n},
         "progress_hooks": [progress],
         "format": fmt_id,
         "outtmpl": out_tmpl,
@@ -939,7 +1206,11 @@ def _download_source(url: str, fmt_id: str, tmp_dir: Path, keep_video: bool = Fa
     if keep_video:
         opts.update(merge_output_format="mp4", ffmpeg_location=resolve_ffmpeg_exe())
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        try:
+            downloader = _resuming_downloader(_resume_root(), keep_video)
+        except ImportError:
+            downloader = yt_dlp.YoutubeDL
+        with downloader(opts) as ydl:
             if ydl.download([url]):
                 raise MediaError("Media download failed")
     except Exception as exc:
@@ -1739,7 +2010,7 @@ def write_clip_atomic(
     if target_dir.exists():
         raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}")
 
-    scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
+    scratch = _resume_root() if is_packaged_app() else None
     stage_dir = Path(tempfile.mkdtemp(prefix=f".import-{clip_id}.tmp.", dir=scratch or clips_dir))
 
     clip_detail = {
@@ -1787,6 +2058,7 @@ def write_clip_atomic(
             raise ClipExistsError(f"clip '{clip_id}' already exists at {target_dir}") from exc
         raise
 
+    _discard_held_downloads()
     return {
         "id": clip_id,
         "title": clean_title,
@@ -2082,8 +2354,8 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
     protocol = str(chosen.get("protocol") or "").lower()
 
     emit_progress("downloading", 15)
-    scratch = os.getenv("MORA_IMPORT_TEMP") if is_packaged_app() else None
-    with tempfile.TemporaryDirectory(
+    scratch = _resume_root() if is_packaged_app() else None
+    with _hold_until_publication(), tempfile.TemporaryDirectory(
         prefix=f"ingest-{clip_id}-", dir=scratch, ignore_cleanup_errors=True
     ) as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -2110,6 +2382,7 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
 
         duration_ms = verify_wav_16k_mono(wav_path)
         if youtube and duration_ms + 1000 < float(vid_dur_raw) * 1000:
+            _discard_held_downloads()
             raise MediaError("Downloaded audio is shorter than the source")
 
         model_path: str | None = None

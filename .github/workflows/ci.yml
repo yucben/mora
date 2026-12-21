@@ -54,7 +54,7 @@ jobs:
           "$RUNNER_TEMP/cambridge-test"
 
       - name: Run Python worker tests
-        run: uv run --with numpy python3 -m unittest scripts/test_ingest_worker.py
+        run: uv run --with numpy --with yt-dlp==2026.12.12 python3 -m unittest scripts/test_ingest_worker.py scripts/test_download_recovery.py
 
       - name: Check JavaScript syntax
         run: |
