@@ -11,7 +11,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from verify_e2e import CLIP_FIXTURES, SHOT_DIR, UI_DIR, create_fictional_clip
 from verify_notes import session
-from verify_theme import expect_theme, wait_for_theme
+from verify_theme import expect_theme
 
 
 CAMBRIDGE = 'https://dictionary.cambridge.org/dictionary/english-chinese-simplified/'
@@ -147,7 +147,6 @@ def main():
             expect_theme(page, 'system', 'light')
             by_id('theme').click()
             expect_theme(page, 'dark', 'dark')
-            wait_for_theme(page)
             page.locator('#locale-toggle').click()
             example = page.locator('[data-study-example]').last
             page.evaluate("""() => {
