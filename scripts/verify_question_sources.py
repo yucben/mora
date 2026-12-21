@@ -90,6 +90,23 @@ def verify(driver, clips, gateway):
             frames = 1800 * SAMPLE_RATE // 1000
             assert excerpt.getnframes() == frames
             assert excerpt.readframes(frames) == original.readframes(frames)
+        # A word question can start before the learner has enabled coaching.
+        by_id("coach-settings").click()
+        by_id("coach-enabled").uncheck()
+        by_id("coach-save").click()
+        expect(field).to_be_hidden()
+        expect(block).to_be_visible()
+        click_word(page, block, "running")
+        by_id("word-question").click()
+        by_id("coach-key").fill(TOKEN)
+        by_id("coach-enabled").check()
+        by_id("coach-save").click()
+        expect(field).to_be_focused()
+        expect(by_id("question-selection")).to_contain_text("running")
+        by_id("ask-grammar").click()
+        expect(by_id("question-answer")).to_have_count(1)
+        follow_up = [call for call in gateway.calls if "question" in call][-1]
+        assert follow_up["selection"] == questions[0]["selection"] and not follow_up["history"]
         print("PASS dictionary, live follow-up, repeated neighbors, split sentence, saved audio and locale switch")
 
 
