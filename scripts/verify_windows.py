@@ -18,7 +18,7 @@ import psutil
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 from verify_dictionary import CAMBRIDGE, click_word
 from verify_e2e import CLIP_FIXTURES, ROOT, create_fictional_clip
-from verify_theme import check_theme_reveal, expect_theme
+from verify_theme import check_instant_theme, expect_theme
 
 
 def close_window(pid):
@@ -155,8 +155,8 @@ def exercise(playwright, exe, profile, restart):
                 field.press("Enter")
                 expect(test("diff-verdict")).to_be_visible()
                 expect_theme(page, "system", "light")
-                check_theme_reveal(page)
-                print("Circular theme reveal verified")
+                check_instant_theme(page)
+                print("Instant theme switch verified")
             expect_theme(page, "dark", "dark")
             print(f"{launch} dark theme verified")
             test("stage-tab-3").click()

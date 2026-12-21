@@ -102,7 +102,7 @@ Open Settings in the library to see the size of saved content and Trash. The des
 
 ## Appearance
 
-Mora follows your system theme by default. Click the sun in the top bar to switch to dark mode, or the moon to switch back to light mode. Click the monitor icon to follow the system again. Click it once more to keep the current theme. Mora remembers your choice on this device. Switching themes keeps your audio playing and your dictation draft in place.
+Mora follows your system theme by default. Click the moon in the top bar for dark mode or the sun for light mode. Click the monitor icon to follow the system again. Click it once more to keep the current theme. Mora remembers your choice on this device. Switching themes keeps your audio playing and your dictation draft in place.
 
 Use **Aa** to choose small, default or large text and **中 / EN** to switch languages.
 
