@@ -33,7 +33,7 @@ After **Probe** finds the video, look below the title on the right. Mora saves t
 
 - **Listen with hints.** In **Blind**, hold `Alt` and tap `H` for more clues. Release `Alt` to hide them. Press `Alt+U` to show or hide the full sentence.
 - **Look up a word or save a phrase.** In **Deep** (`Ctrl+3`), click a word for its phonetic transcription and Chinese meanings. Select a phrase and press `Ctrl+S`, or press it with nothing selected to save the whole sentence. Replay it later from **Study Notes** in the top bar.
-- **Compare your voice with the speaker’s.** In **Recite** (`Ctrl+4`), press `Alt+R` and allow microphone access. Say the line, then press `Alt+R` again to stop. Play your recording with `Alt+M` and the original with `Tab`. Listen for pauses and stressed words.
+- **Compare your voice with the speaker’s.** In **Recite** (`Ctrl+4`), press `Alt+R` and allow microphone access. Say the line, then press `Alt+R` again to stop. Press `Alt+M` to hear your recording, then click **Play Native** to hear the original. Listen for pauses and stressed words.
 
 ## Pick up where you left off
 
@@ -97,7 +97,7 @@ Use **Aa** to choose small, default or large text and **中 / EN** to switch lan
 | --- | --- |
 | Command palette | `Ctrl+K` |
 | Switch stage (Select / Blind / Deep / Recite) | `Ctrl+1` / `2` / `3` / `4` |
-| Replay active segment | `Tab` |
+| Replay the sentence while typing in Blind | `Tab` |
 | Play / pause | `Ctrl+Space` |
 | Previous / next segment | `Alt+Left` / `Alt+Right` |
 | Rewind 1.5s | `Alt+[` |
