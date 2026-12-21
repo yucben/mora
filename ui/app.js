@@ -2272,7 +2272,7 @@ function setCueLevel(level) {
 // ============================================================================
 function syncThemeControls() {
   const dark = document.documentElement.dataset.theme === 'dark';
-  const system = window.moraTheme.mode === 'system';
+  const system = document.documentElement.dataset.themeMode === 'system';
   dom.theme.setAttribute('aria-checked', String(dark));
   dom.theme.title = t(dark ? 'theme.toLight' : 'theme.toDark');
   dom.themeSystem.setAttribute('aria-pressed', String(system));

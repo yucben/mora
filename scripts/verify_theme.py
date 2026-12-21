@@ -22,6 +22,7 @@ def expect_theme(page, mode, resolved):
 
 
 def check_theme_reveal(page):
+    page.wait_for_function("!document.activeViewTransition")
     button = page.get_by_test_id("theme")
     # Sample the background above the switch and in the opposite corner.
     x, y = button.evaluate("""el => {
@@ -95,6 +96,15 @@ def check_preference(page):
     theme.press("Enter")
     expect_theme(page, "dark", "dark")
     expect(theme).to_be_focused()
+    # Relabel the controls while following the system is queued, then pin dark again.
+    theme.evaluate("""el => {
+        document.getElementById('theme-system').click();
+        document.getElementById('locale-toggle').click();
+        el.click();
+    }""")
+    page.wait_for_function("!document.activeViewTransition")
+    expect_theme(page, "dark", "dark")
+    page.locator("#locale-toggle").click()
     assert page.evaluate("localStorage.getItem('mora.theme')") == "dark"
     assert check_first_render(page, "dark", "dark") == dark
     # Reverse before snapshot capture and again while the reveal is visible.
