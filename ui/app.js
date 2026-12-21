@@ -445,7 +445,12 @@ const api = {
     }),
   async listNotes() {
     const data = await apiJson('/api/notes');
-    useStudyLibrary(data.library_key);
+    const key = data.library_key;
+    // Opening the dialog must not reload a lesson with unsaved notes.
+    if (typeof key !== 'string' || !key.trim() || (state.libraryKey && key !== state.libraryKey)) {
+      throw new Error('Invalid notes library');
+    }
+    useStudyLibrary(key);
     return data;
   },
   saveNote: (clipId, segId, payload) =>
