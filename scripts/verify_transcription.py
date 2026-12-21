@@ -19,7 +19,7 @@ import json, sys, time, wave
 from pathlib import Path
 
 root = Path(__file__).parent
-info = {"id": "example0123", "title": "Two hours", "channel": "Studio", "duration": 7200,
+info = {"id": "example0123", "title": "Talk " + "🎙" * 58, "channel": "Studio", "duration": 7200,
         "formats": [{"format_id": "140", "acodec": "aac", "vcodec": "none"}]}
 
 def download(url, fmt, tmp, keep_video):
@@ -107,7 +107,13 @@ def verify(root, page):
             item("toggle-import-btn").click()
         item("yt-url-input").fill("https://youtu.be/example0123")
         item("yt-probe-btn").click()
-        item("yt-import-submit-btn").click()
+        # The 120-code-unit input limit falls inside the last surrogate pair.
+        expect(item("yt-title-input")).to_have_value("Talk " + "🎙" * 57)
+        item("yt-title-input").fill("")  # Fall back to the probe title on submit.
+        with page.expect_response(url + "/api/import/clip") as imported:
+            item("yt-import-submit-btn").click()
+        assert imported.value.ok, imported.value.text()
+        assert imported.value.request.post_data_json["title"] == "Talk " + "🎙" * 57
         expect(status).to_contain_text("2%", timeout=12000)
         item("start-blind-btn").click()
         expect(count).to_have_text("0")

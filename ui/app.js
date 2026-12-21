@@ -3736,6 +3736,11 @@ function closeYoutubeImportPanel() {
   }
 }
 
+function youtubeTitle(title) {
+  // Match the input maxlength without leaving half a surrogate pair in the JSON request.
+  return String(title || '').trim().slice(0, 120).replace(/[\uD800-\uDBFF]$/, '');
+}
+
 async function handleYoutubeProbe() {
   const yt = state.ytImport;
   if (yt.probing || yt.submitting || isYtImportRunning()) return;
@@ -3771,7 +3776,7 @@ async function handleYoutubeProbe() {
     yt.probing = false;
     yt.error = null;
     yt.keepVideo = false;
-    yt.title = String(data.title || '').trim().slice(0, 120);
+    yt.title = youtubeTitle(data.title);
     if (state.stage === 1) {
       renderStageContent();
     }
@@ -3939,7 +3944,7 @@ async function handleYoutubeImportSubmit(url) {
   const check = syncYoutubeUrl(url);
   if (!check.ok || check.url !== yt.probedUrl) return;
 
-  const clipTitle = (yt.title.trim() || String(yt.probe.title || '').trim() || yt.probe.video_id).slice(0, 120);
+  const clipTitle = youtubeTitle(yt.title) || youtubeTitle(yt.probe.title) || yt.probe.video_id;
 
   stopYoutubeImportPoll();
   yt.submitting = true;
