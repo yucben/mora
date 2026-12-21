@@ -18,7 +18,7 @@ import psutil
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 from verify_dictionary import CAMBRIDGE, click_word
 from verify_e2e import CLIP_FIXTURES, ROOT, create_fictional_clip
-from verify_theme import expect_theme
+from verify_theme import check_theme_reveal, expect_theme
 
 
 def close_window(pid):
@@ -145,7 +145,7 @@ def exercise(playwright, exe, profile, restart):
             launch = "Restart" if restart else "First launch"
             print(f"{launch} to interactive library {time.monotonic() - start:.3f}s")
             assert page.evaluate("isSecureContext && !!navigator.mediaDevices")
-            page.emulate_media(color_scheme="light")
+            page.emulate_media(color_scheme="light", reduced_motion="no-preference")
             if not restart:
                 test("start-blind-btn").click()
                 expect(test("waveform-time")).to_have_text(re.compile(r"^00:0(?:0\.[1-9]|[1-9]\.)"), timeout=8000)
@@ -155,7 +155,8 @@ def exercise(playwright, exe, profile, restart):
                 field.press("Enter")
                 expect(test("diff-verdict")).to_be_visible()
                 expect_theme(page, "system", "light")
-                test("theme").click()
+                check_theme_reveal(page)
+                print("Circular theme reveal verified")
             expect_theme(page, "dark", "dark")
             print(f"{launch} dark theme verified")
             test("stage-tab-3").click()

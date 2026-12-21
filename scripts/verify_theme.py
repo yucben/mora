@@ -21,6 +21,39 @@ def expect_theme(page, mode, resolved):
     expect(page.get_by_test_id("theme-system")).to_have_attribute("aria-pressed", pressed)
 
 
+def check_theme_reveal(page):
+    button = page.get_by_test_id("theme")
+    # Sample the background above the switch and in the opposite corner.
+    x, y = button.evaluate("""el => {
+        const rect = el.getBoundingClientRect();
+        return [Math.round(rect.x + rect.width / 2), innerHeight - 4];
+    }""")
+
+    def pixels():
+        return [page.screenshot(clip=dict(x=u, y=v, width=2, height=2)) for u, v in [(x, 2), (2, y)]]
+
+    before = pixels()
+    button.click()
+    motions = page.evaluate_handle("""async () => {
+        const transition = document.activeViewTransition;
+        if (!transition) throw Error("Theme changed without a transition");
+        await transition.ready;
+        const motions = document.getAnimations().filter(a =>
+            a.effect.pseudoElement?.startsWith('::view-transition'));
+        for (const motion of motions) {
+            motion.pause();
+            motion.currentTime = motion.effect.getComputedTiming().activeDuration / 3;
+        }
+        return motions;
+    }""")
+    during = pixels()
+    motions.evaluate("items => items.forEach(a => a.play())")
+    page.wait_for_function("!document.activeViewTransition")
+    after = pixels()
+    assert before[0] != after[0] and before[1] != after[1], "Theme did not reach both samples"
+    assert during == [after[0], before[1]], "Expected new theme near switch and old theme in far corner"
+
+
 def check_first_render(page, mode, resolved):
     # Hold the app module so startup code can't mask an incorrect first paint.
     pending = []
@@ -32,6 +65,7 @@ def check_first_render(page, mode, resolved):
     expect(root).to_have_attribute("data-theme", resolved, timeout=1000)
     expect(root).to_have_attribute("data-theme-mode", mode, timeout=1000)
     expect(root).to_have_css("color-scheme", resolved)
+    assert page.evaluate("!document.activeViewTransition")
     background = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
     pending[0].continue_()
     page.wait_for_load_state("networkidle")
@@ -47,12 +81,15 @@ def check_preference(page):
     dark = check_first_render(page, "system", "dark")
     page.emulate_media(color_scheme="light")
     expect_theme(page, "system", "light")
+    page.wait_for_function("!document.activeViewTransition")
 
     # Pin the current color and resume following without changing the palette.
     system.press("Enter")
+    assert page.evaluate("!document.activeViewTransition")
     expect_theme(page, "light", "light")
     expect(system).to_be_focused()
     page.keyboard.press("Space")
+    assert page.evaluate("!document.activeViewTransition")
     expect_theme(page, "system", "light")
 
     theme.press("Enter")
@@ -60,6 +97,18 @@ def check_preference(page):
     expect(theme).to_be_focused()
     assert page.evaluate("localStorage.getItem('mora.theme')") == "dark"
     assert check_first_render(page, "dark", "dark") == dark
+    # Reverse before snapshot capture and again while the reveal is visible.
+    theme.evaluate("el => { el.click(); el.click(); }")
+    page.wait_for_function("!document.activeViewTransition")
+    expect_theme(page, "dark", "dark")
+    theme.click()
+    page.evaluate("document.activeViewTransition.ready")
+    theme.click(force=True)  # Don't let Playwright wait out an overlay that blocks clicks.
+    page.wait_for_function("!document.activeViewTransition")
+    expect_theme(page, "dark", "dark")
+    for color in ("light", "dark"):
+        check_theme_reveal(page)
+        expect_theme(page, color, color)
     theme.press("Space")
     page.emulate_media(color_scheme="dark")
     expect_theme(page, "light", "light")
@@ -76,9 +125,14 @@ def check_storage_blocked(page):
     page.emulate_media(color_scheme="light", reduced_motion="reduce")
     check_first_render(page, "system", "light")
     page.locator("#theme").click()
+    assert page.evaluate("!document.activeViewTransition")
     assert page.locator("#theme-controls").evaluate("el => el.getAnimations({subtree: true}).length") == 0
     expect_theme(page, "dark", "dark")
     expect(page.locator(".clip-row")).to_be_visible()
+    page.emulate_media(reduced_motion="no-preference")
+    page.evaluate("document.startViewTransition = undefined")
+    page.locator("#theme").click()
+    expect_theme(page, "light", "light")
 
 
 # Composite the actual CSS paint stack in sRGB, including translucent token fills.
@@ -142,6 +196,7 @@ def capture(page, report, scene, *samples):
     for theme in ("light", "dark"):
         page.emulate_media(color_scheme=theme)
         expect_theme(page, "system", theme)
+        page.wait_for_function("!document.activeViewTransition")
         page.screenshot(path=SHOT_DIR / f"theme-{scene}-{theme}.png", animations="disabled")
         for sample in samples:
             selector, kind = (sample, "text") if isinstance(sample, str) else sample

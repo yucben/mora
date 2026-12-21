@@ -295,6 +295,26 @@ kbd {
 
 .topbar-right { justify-content: flex-end; }
 
+@property --theme-radius {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+::view-transition { pointer-events: none; }
+::view-transition-group(root) { animation: none; }
+::view-transition-old(root) {
+  --feather: 18px;
+  mix-blend-mode: normal;
+  mask-image: radial-gradient(circle at var(--theme-center),
+    transparent calc(var(--theme-radius) - var(--feather)), black var(--theme-radius));
+  animation: theme-reveal .62s cubic-bezier(.27, .34, .55, .84) both;
+}
+
+@keyframes theme-reveal {
+  to { --theme-radius: calc(var(--theme-reach) + var(--feather)); }
+}
+
 #theme-controls {
   display: flex;
   align-items: center;

@@ -147,6 +147,7 @@ def main():
             expect_theme(page, 'system', 'light')
             by_id('theme').click()
             expect_theme(page, 'dark', 'dark')
+            page.wait_for_function("!document.activeViewTransition")
             page.locator('#locale-toggle').click()
             example = page.locator('[data-study-example]').last
             page.evaluate("""() => {

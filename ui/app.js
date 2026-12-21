@@ -5896,11 +5896,11 @@ function bindShellEvents() {
     if (document.activeElement.matches('input, textarea, [contenteditable]')) event.preventDefault();
   });
   dom.theme.addEventListener('click', (event) => {
-    window.moraTheme.set(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    window.moraTheme.set(window.moraTheme.resolved === 'dark' ? 'light' : 'dark');
     if (event.detail > 0) restoreStudyFocus(dom.theme);
   });
   dom.themeSystem.addEventListener('click', (event) => {
-    window.moraTheme.set(window.moraTheme.mode === 'system' ? document.documentElement.dataset.theme : 'system');
+    window.moraTheme.set(window.moraTheme.mode === 'system' ? window.moraTheme.resolved : 'system');
     if (event.detail > 0) restoreStudyFocus(dom.themeSystem);
   });
   window.addEventListener('themechange', syncThemeControls);
