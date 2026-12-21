@@ -2272,7 +2272,7 @@ function setCueLevel(level) {
 // ============================================================================
 function syncThemeControls() {
   const dark = document.documentElement.dataset.theme === 'dark';
-  const system = window.moraTheme.mode === 'system';
+  const system = document.documentElement.dataset.themeMode === 'system';
   dom.theme.setAttribute('aria-checked', String(dark));
   dom.theme.title = t(dark ? 'theme.toLight' : 'theme.toDark');
   dom.themeSystem.setAttribute('aria-pressed', String(system));
@@ -5896,11 +5896,11 @@ function bindShellEvents() {
     if (document.activeElement.matches('input, textarea, [contenteditable]')) event.preventDefault();
   });
   dom.theme.addEventListener('click', (event) => {
-    window.moraTheme.set(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    window.moraTheme.set(window.moraTheme.resolved === 'dark' ? 'light' : 'dark');
     if (event.detail > 0) restoreStudyFocus(dom.theme);
   });
   dom.themeSystem.addEventListener('click', (event) => {
-    window.moraTheme.set(window.moraTheme.mode === 'system' ? document.documentElement.dataset.theme : 'system');
+    window.moraTheme.set(window.moraTheme.mode === 'system' ? window.moraTheme.resolved : 'system');
     if (event.detail > 0) restoreStudyFocus(dom.themeSystem);
   });
   window.addEventListener('themechange', syncThemeControls);
