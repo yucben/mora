@@ -376,6 +376,11 @@ async function apiBuffer(url) {
   return resp.arrayBuffer();
 }
 
+function libraryBody(payload = {}) {
+  if (!state.libraryKey) throw new Error('Library unavailable');
+  return JSON.stringify({ ...payload, library_key: state.libraryKey });
+}
+
 const api = {
   async listClips() {
     const data = await apiJson('/api/clips');
@@ -426,7 +431,7 @@ const api = {
     return { ok: response.ok, deleted };
   },
   setTrashed: (id, trashed) => apiJson('/api/trash/' + enc(id), {
-    method: trashed ? 'PUT' : 'DELETE',
+    method: trashed ? 'PUT' : 'DELETE', body: libraryBody(),
   }),
   getBlindspots: (clipId) => apiJson(`/api/clips/${enc(clipId)}/blindspots`),
   addBlindspot: (clipId, payload) =>
@@ -438,15 +443,24 @@ const api = {
     apiJson(`/api/clips/${enc(clipId)}/blindspots/${enc(bsId)}`, {
       method: 'DELETE',
     }),
-  listNotes: () => apiJson('/api/notes'),
+  async listNotes() {
+    const data = await apiJson('/api/notes');
+    const key = data.library_key;
+    // Opening the dialog must not reload a lesson with unsaved notes.
+    if (typeof key !== 'string' || !key.trim() || (state.libraryKey && key !== state.libraryKey)) {
+      throw new Error('Invalid notes library');
+    }
+    useStudyLibrary(key);
+    return data;
+  },
   saveNote: (clipId, segId, payload) =>
     apiJson(`/api/clips/${enc(clipId)}/segments/${enc(segId)}/notes`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: libraryBody(payload),
     }),
   updateNote: (id, payload) =>
-    apiJson(`/api/notes/${enc(id)}`, { method: 'POST', body: JSON.stringify(payload) }),
-  deleteNote: (id) => apiJson(`/api/notes/${enc(id)}`, { method: 'DELETE' }),
+    apiJson(`/api/notes/${enc(id)}`, { method: 'POST', body: libraryBody(payload) }),
+  deleteNote: (id) => apiJson(`/api/notes/${enc(id)}`, { method: 'DELETE', body: libraryBody() }),
   noteAudio: (id) => apiBuffer(`/api/notes/${enc(id)}/audio.wav`),
   analyzeFluency: (clipId, segId, pcm16k) => {
     const clean =

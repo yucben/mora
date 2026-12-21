@@ -599,6 +599,7 @@ struct UpdateNoteRequest {
 
 #[derive(Serialize)]
 struct NotesResponse {
+    library_key: String,
     notes: Vec<StudyNote>,
 }
 
@@ -748,6 +749,23 @@ pub fn dispatch(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+
+    // A host restart can put another library (including a copy with the same
+    // IDs) behind an open page. Reject older pages that cannot identify it.
+    if matches!(route,
+        Route::SetTrashed { .. } | Route::CreateNote { .. } | Route::UpdateNote(_) | Route::DeleteNote(_)
+    ) {
+        #[derive(Deserialize)]
+        struct LibraryCheck {
+            library_key: String,
+        }
+        let Ok(check) = serde_json::from_slice::<LibraryCheck>(body) else {
+            return HttpResponse::error(400, "Invalid library request");
+        };
+        if check.library_key != ctx.store.library_key() {
+            return HttpResponse::error(409, "study library changed");
+        }
+    }
 
     match route {
         Route::StaticAsset(rel_path) => {
@@ -1024,7 +1042,7 @@ pub fn dispatch(
         Route::Ask { id, seg_id } => crate::coach::respond(ctx, id, seg_id, false, Some(body)),
         Route::SegmentCoach { id, seg_id } => crate::coach::respond(ctx, id, seg_id, *method == HttpMethod::Post, None),
         Route::ListNotes => match ctx.store.list_notes() {
-            Ok(notes) => HttpResponse::json(200, &NotesResponse { notes }),
+            Ok(notes) => HttpResponse::json(200, &NotesResponse { library_key: ctx.store.library_key(), notes }),
             Err(e) => HttpResponse::from_core_error(e),
         },
         Route::CreateNote { id, seg_id } => {
@@ -1157,6 +1175,7 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::f32::consts::PI;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1328,6 +1347,11 @@ print(json.dumps({
         (base, ctx)
     }
 
+    fn library_write(ctx: &AppContext, method: HttpMethod, url: &str, mut body: serde_json::Value) -> HttpResponse {
+        body["library_key"] = ctx.store.library_key().into();
+        dispatch(ctx, &method, url, &serde_json::to_vec(&body).unwrap(), None)
+    }
+
     fn sample_trash_confirmation(ctx: &AppContext) -> Vec<u8> {
         let list = dispatch(ctx, &HttpMethod::Get, "/api/trash", &[], None);
         assert_eq!(list.status, 200);
@@ -1350,10 +1374,10 @@ print(json.dumps({
         fs::write(marker.join("extra"), b"keep").unwrap();
 
         let url = "/api/trash/sample-clip";
-        assert_eq!(dispatch(&ctx, &HttpMethod::Put, url, &[], None).status, 200);
+        assert_eq!(library_write(&ctx, HttpMethod::Put, url, json!({})).status, 200);
         let body = sample_trash_confirmation(&ctx);
         assert_eq!(dispatch(&ctx, &HttpMethod::Delete, "/api/trash", &body, None).status, 400);
-        assert_eq!(dispatch(&ctx, &HttpMethod::Delete, url, &[], None).status, 200);
+        assert_eq!(library_write(&ctx, HttpMethod::Delete, url, json!({})).status, 200);
         assert_eq!(dispatch(&ctx, &HttpMethod::Get, "/api/clips/sample-clip", &[], None).status, 200);
         assert_eq!(fs::read(marker.join("extra")).unwrap(), b"keep");
         fs::remove_dir_all(base).unwrap();
@@ -1416,10 +1440,38 @@ print(json.dumps({
     }
 
     #[test]
+    fn stale_page_cannot_move_clips_or_change_notes_in_a_different_library() {
+        let (base, ctx) = setup_fixture("stale-writes");
+        let trash = "/api/trash/sample-clip";
+        let create = "/api/clips/sample-clip/segments/2/notes";
+        let draft = json!({"selected_text":"so demoralizing"});
+        let created = library_write(&ctx, HttpMethod::Post, create, draft);
+        assert_eq!(created.status, 201);
+        let note: serde_json::Value = serde_json::from_slice(&created.body).unwrap();
+        let url = format!("/api/notes/{}", note["id"].as_str().unwrap());
+        let stale = br#"{"library_key":"old","selected_text":"so demoralizing","comment":"other"}"#;
+        // Pages opened before the upgrade omit the library key altogether.
+        let reject = |method, path: &str, legacy: &[u8]| {
+            assert_eq!(dispatch(&ctx, &method, path, legacy, None).status, 400, "{path}");
+            assert_eq!(dispatch(&ctx, &method, path, stale, None).status, 409, "{path}");
+        };
+        reject(HttpMethod::Post, create, br#"{"selected_text":"so demoralizing"}"#);
+        reject(HttpMethod::Post, &url, br#"{"comment":"other"}"#);
+        reject(HttpMethod::Delete, &url, &[]);
+        reject(HttpMethod::Put, trash, &[]);
+        assert!(ctx.store.list_trash().unwrap().is_empty());
+        assert_eq!(library_write(&ctx, HttpMethod::Put, trash, json!({})).status, 200);
+        reject(HttpMethod::Delete, trash, &[]);
+        assert_eq!(ctx.store.list_trash().unwrap().len(), 1);
+        assert_eq!(serde_json::to_value(ctx.store.list_notes().unwrap()).unwrap(), serde_json::json!([note]));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn trash_confirmation_does_not_follow_a_library_to_another_directory() {
         let (base, ctx) = setup_fixture("moved-trash");
         let url = "/api/trash/sample-clip";
-        assert_eq!(dispatch(&ctx, &HttpMethod::Put, url, &[], None).status, 200);
+        assert_eq!(library_write(&ctx, HttpMethod::Put, url, json!({})).status, 200);
         let body = sample_trash_confirmation(&ctx);
         let moved = base.join("moved");
         fs::rename(ctx.store.clips_root(), &moved).unwrap();
@@ -1438,14 +1490,14 @@ print(json.dumps({
             .map(|name| fs::read(clip.join(name)).unwrap());
         let before = snapshot();
         let url = "/api/trash/sample-clip";
-        let request = |ctx: &AppContext, method: HttpMethod, url: &str| dispatch(ctx, &method, url, &[], None);
+        let request = |ctx, method, url: &str| library_write(ctx, method, url, json!({}));
         assert_eq!(request(&ctx, HttpMethod::Put, "/api/trash/..").status, 400);
         assert_eq!(request(&ctx, HttpMethod::Put, "/api/trash/missing").status, 404);
         for _ in 0..2 {
             assert_eq!(request(&ctx, HttpMethod::Put, url).status, 200);
         }
         let restarted = AppContext::new(root, ctx.ui_dir.clone());
-        let get = |url| request(&restarted, HttpMethod::Get, url);
+        let get = |url| dispatch(&restarted, &HttpMethod::Get, url, &[], None);
         let list = || serde_json::from_slice::<serde_json::Value>(&get("/api/clips").body).unwrap();
         assert_eq!(list()["clips"], serde_json::json!([]));
         assert_eq!(get("/api/clips/sample-clip").status, 404);
@@ -1494,8 +1546,8 @@ print(json.dumps({
         fs::write(&audio, &streamed[..44 + end as usize * 2]).unwrap();
         assert_eq!(request(&restarted, HttpMethod::Delete, url).status, 200);
         let notes = "/api/clips/sample-clip/segments/2/notes";
-        let body = br#"{"selected_text":"so demoralizing"}"#;
-        assert_eq!(dispatch(&restarted, &HttpMethod::Post, notes, body, None).status, 201);
+        let body = json!({"selected_text":"so demoralizing"});
+        assert_eq!(library_write(&restarted, HttpMethod::Post, notes, body).status, 201);
         assert_eq!(request(&restarted, HttpMethod::Put, url).status, 200);
         fs::write(audio, &before[0]).unwrap();
         for _ in 0..2 {
@@ -1916,16 +1968,16 @@ print(json.dumps({
     fn notes_api_survives_removing_the_clip_and_restarting() {
         let (base, ctx) = setup_fixture("study-notes");
         let create = "/api/clips/sample-clip/segments/2/notes";
-        let post = |body: &[u8]| dispatch(&ctx, &HttpMethod::Post, create, body, None);
-        assert_eq!(post(br#"{}"#).status, 400);
-        let res = post(r#"{"selected_text":"so demoralizing","translation":"真让人泄气"}"#.as_bytes());
+        let post = |body| library_write(&ctx, HttpMethod::Post, create, body);
+        assert_eq!(post(json!({})).status, 400);
+        let res = post(json!({"selected_text":"so demoralizing","translation":"真让人泄气"}));
         assert_eq!(res.status, 201);
         let note: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(note["translation"], "真让人泄气");
         assert_eq!(note["status"], "pending");
         let url = format!("/api/notes/{}", note["id"].as_str().unwrap());
         let audio_url = format!("{url}/audio.wav");
-        let move_clip = |method| dispatch(&ctx, &method, "/api/trash/sample-clip", &[], None);
+        let move_clip = |method| library_write(&ctx, method, "/api/trash/sample-clip", json!({}));
         let empty = |body: &[u8]| dispatch(&ctx, &HttpMethod::Delete, "/api/trash", body, None);
         assert_eq!(move_clip(HttpMethod::Put).status, 200);
         let stale = sample_trash_confirmation(&ctx);
@@ -1946,21 +1998,21 @@ print(json.dumps({
 
         let ctx = AppContext::new(base.join("data/clips"), base.join("ui"));
         let get = |url| dispatch(&ctx, &HttpMethod::Get, url, &[], None);
-        let update = |body: &[u8]| dispatch(&ctx, &HttpMethod::Post, &url, body, None);
-        let delete = |url| dispatch(&ctx, &HttpMethod::Delete, url, &[], None);
+        let update = |body| library_write(&ctx, HttpMethod::Post, &url, body);
+        let delete = |url| library_write(&ctx, HttpMethod::Delete, url, json!({}));
         let library: serde_json::Value = serde_json::from_slice(&get("/api/clips").body).unwrap();
         assert_eq!(library["clips"], serde_json::json!([]));
         assert_eq!(get("/api/notes/../audio.wav").status, 400);
         assert_eq!(delete("/api/notes/..%2Fsample-clip").status, 400);
-        assert_eq!(update(br#"{"comment":"x","status":"unknown"}"#).status, 400);
+        assert_eq!(update(json!({"comment":"x","status":"unknown"})).status, 400);
         let list: serde_json::Value = serde_json::from_slice(&get("/api/notes").body).unwrap();
         assert_eq!(list["notes"][0], note);
         let audio = get(&audio_url);
         assert_eq!((audio.status, audio.content_type), (200, "audio/wav"));
         assert!(audio.body.starts_with(b"RIFF"));
-        assert_eq!(update(br#"{}"#).status, 400);
-        assert_eq!(update(br#"{"comment":"stress"}"#).status, 200);
-        let edited = update(br#"{"status":"reviewing"}"#);
+        assert_eq!(update(json!({})).status, 400);
+        assert_eq!(update(json!({"comment":"stress"})).status, 200);
+        let edited = update(json!({"status":"reviewing"}));
         assert_eq!(edited.status, 200);
         let mut expected = note;
         expected["status"] = "reviewing".into();
@@ -1970,7 +2022,9 @@ print(json.dumps({
         assert_eq!(delete(&url).status, 200);
         assert_eq!(get(&audio_url).status, 404);
         assert_eq!(delete(&url).status, 404);
-        assert_eq!(get("/api/notes").body, br#"{"notes":[]}"#);
+        let list: serde_json::Value = serde_json::from_slice(&get("/api/notes").body).unwrap();
+        assert_eq!(list["notes"], serde_json::json!([]));
+        assert_eq!(list["library_key"], ctx.store.library_key());
         fs::remove_dir_all(base).unwrap();
     }
 

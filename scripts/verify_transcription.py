@@ -200,7 +200,7 @@ def verify(root, page):
         expect(mark).to_be_checked()
         assert page.request.get(api).json()["progress"]["keys"][16] == key
         trash = url + "/api/trash"
-        assert page.request.put(trash + "/" + clip_id).ok
+        assert page.request.put(trash + "/" + clip_id, data={"library_key": library}).ok
         confirmation = page.request.get(trash).json()
         assert len(confirmation) == 1 and confirmation[0]["id"] == clip_id
         items = [{"id": clip_id, "token": confirmation[0]["token"]}]

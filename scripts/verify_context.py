@@ -103,7 +103,8 @@ def main():
             assert len(switched["explanations"]) == len(switched["answers"]) == 1
             assert phrase in switched["explanations"][0]
             assert switched["answers"][0]["question"] == "Why running?"
-            assert page.request.delete(f"{page.url}api/notes/{switched['id']}").ok
+            library = page.request.get(page.url + "api/notes").json()["library_key"]
+            assert page.request.delete(f"{page.url}api/notes/{switched['id']}", data={"library_key": library}).ok
             select_text(active, phrase)
             by_id("note-options").click()
             by_id("include-explanation").first.check()
@@ -143,7 +144,7 @@ def main():
             plain = saved.value.json()
             assert plain["selected_text"] == sentence and not plain["translation"]
             assert not plain["explanations"] and not plain["answers"]
-            assert page.request.delete(f"{page.url}api/notes/{plain['id']}").ok
+            assert page.request.delete(f"{page.url}api/notes/{plain['id']}", data={"library_key": library}).ok
             page.keyboard.press("Alt+ArrowRight")
             expect(active).to_have_text("go home go now.")
             expect(by_id("deep-context-prev")).not_to_contain_text("meeting")

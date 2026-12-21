@@ -195,7 +195,8 @@ def verify(driver, clips, gateway):
         original = request.get(audio).body()
         assert original.startswith(b"RIFF") and len(original) > 44
         trash = page.url + "api/trash"
-        assert request.put(f"{trash}/{source['id']}").ok
+        library = request.get(notes).json()["library_key"]
+        assert request.put(f"{trash}/{source['id']}", data={"library_key": library}).ok
         (item,) = request.get(trash).json()
         assert item["id"] == source["id"]
         confirmation = {"items": [{"id": item["id"], "token": item["token"]}]}
