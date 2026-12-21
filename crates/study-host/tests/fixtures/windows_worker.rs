@@ -89,6 +89,7 @@ fn import(args: &[String]) {
         .unwrap_or_default();
     let gated = clip_id == "gated-clip";
     if gated {
+        io::stderr().write_all(b"warning: \xff\n").unwrap();
         eprintln!("PROGRESS:{{\"stage\":\"transcribing\",\"progress_pct\":55}}");
         let _ = io::stderr().flush();
         let _ = fs::write(gate_dir.join("started.flag"), "ok");
