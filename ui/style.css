@@ -416,6 +416,10 @@ kbd {
   padding-block: 1rem 2.5rem;
 }
 
+.stage-viewport:has(.diff-issue-chip) {
+  scroll-padding-block-end: .75rem;
+}
+
 .stage-container {
   display: flex;
   flex-direction: column;

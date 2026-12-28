@@ -36,6 +36,13 @@ def verify(page):
     expect(item("diff-verdict")).to_be_in_viewport(ratio=1)
     expect(field).to_be_in_viewport(ratio=1)
 
+    page.locator("#reading-size").select_option("large")
+    grade("Thanks meeting me at the harbor studio.")
+    expect(item("diff-output").locator(".diff-issue-chip").first).to_be_in_viewport(ratio=1)
+    expect(item("diff-output").locator(".diff-tokens")).to_be_in_viewport(ratio=1)
+    expect(field).to_be_in_viewport(ratio=1)
+    page.locator("#reading-size").select_option("default")
+
     grade("Thanks for really meeting me at the harbor studio.")
     expect(tokens.nth(2).locator(".diff-strike")).to_have_text("really")
     expect(tokens.nth(3)).to_have_text("meeting")
