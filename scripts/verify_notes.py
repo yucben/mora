@@ -129,8 +129,12 @@ def verify_note_entry(driver, clips):
         options = by_id("note-options")
         save = by_id("save-note-btn")
         options.click()
+        # Pointer selection leaves focus on the page, not on the summary.
+        active.click(position={"x": 2, "y": 2})
         select_text(active, "forgetting")
         expect(save).to_have_text("保存选文")
+        page.keyboard.press("Tab")
+        expect(options).to_be_focused()
         for _ in range(page.locator("#note-options input").count() + 2):
             page.keyboard.press("Tab")
             if editor.evaluate("el => el === document.activeElement"):

@@ -6480,6 +6480,9 @@ function bindGlobalKeyboard() {
     // Keep Tab navigation on controls. After replay from the page, Tab can advance again.
     if (e.key === 'Tab' && !ctrlOrMeta && !e.altKey && !e.shiftKey) {
       const idlePage = state.stage >= 2 && e.target === document.body;
+      // Dragging across a sentence leaves focus on the body. Tab should
+      // continue from that selection into the note controls without replay.
+      if (idlePage && state.stage === 3 && lessonSelection() !== '') return;
       if (e.target.id === 'dictation-input' || idlePage) {
         e.preventDefault();
         audio.replay();
