@@ -3,7 +3,7 @@
 
 use crate::diff::{
     expand_contraction, extract_weak_forms, is_function_or_grammar_word, is_weak_function_word,
-    split_word_punct,
+    split_word_punct, spoken_contractions,
 };
 use crate::model::{BlindSpotKind, CoachNote, CoachReport, RecallCues, Segment, StructuredTip};
 use std::collections::HashSet;
@@ -534,25 +534,20 @@ impl DeepCoach for OfflineHeuristicCoach {
         // 1. Detect contractions and possessive/reduced forms.
         let mut contractions = Vec::new();
         let mut seen_contractions = HashSet::new();
-        for raw in segment.text.split_whitespace() {
-            let (_, core, _) = split_word_punct(raw);
-            if core.is_empty() {
-                continue;
-            }
-            let lower = core.to_ascii_lowercase();
-            if let Some(expanded) = expand_contraction(&lower) {
-                if seen_contractions.insert(lower.clone()) {
-                    let expanded_str = expanded.join(" ");
-                    contractions.push(CoachNote {
-                        kind: BlindSpotKind::WeakForm,
-                        phrase: core.to_string(),
-                        explanation: format!(
-                            "Spoken contraction for '{expanded_str}'; glides quickly as one rhythmic beat."
-                        ),
-                        code: "contraction".into(),
-                        args: vec![expanded_str],
-                    });
-                }
+        let mut seen_readings = HashSet::new();
+        for (phrase, expanded) in spoken_contractions(&segment.text) {
+            let lower = phrase.to_ascii_lowercase();
+            seen_contractions.insert(lower.clone());
+            if seen_readings.insert((lower, expanded.clone())) {
+                contractions.push(CoachNote {
+                    kind: BlindSpotKind::WeakForm,
+                    phrase: phrase.to_owned(),
+                    explanation: format!(
+                        "Spoken contraction for '{expanded}'. It glides quickly as one rhythmic beat."
+                    ),
+                    code: "contraction".into(),
+                    args: vec![expanded],
+                });
             }
         }
 
