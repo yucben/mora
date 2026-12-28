@@ -11,6 +11,11 @@ test('dictionary entries resolve to a usable headword with American IPA', async 
   for (const [word, [ipa, lemma]] of Object.entries(data)) {
     assert.ok(ipa && data[lemma || word][2], word);
     assert.equal(data[lemma || word][1], '', word);
+    if (Array.isArray(ipa)) {
+      assert.ok(ipa.length >= 2, word);
+      assert.equal(new Set(ipa.map(([sound]) => sound)).size, ipa.length, word);
+      for (const [sound, meaning] of ipa) assert.ok(sound && meaning, word);
+    }
   }
   for (const [word, expected] of Object.entries({
     ran: 'run', went: 'go', does: 'do', was: 'be', children: 'child', making: 'make',
@@ -18,6 +23,14 @@ test('dictionary entries resolve to a usable headword with American IPA', async 
   assert.equal((await read('I’m here', '’m')).ipa, 'aɪm');
   assert.equal((await read('to', 'to')).ipa, 'tuː');
   assert.deepEqual((await read('constructorz', 'constructorz')).senses, []);
+});
+
+test('heteronyms pair each US pronunciation with its own meaning, including base forms', async () => {
+  const wind = await read('Wind speed', 'Wind');
+  assert.deepEqual(wind.ipa, [['wɪnd', 'n. 风'], ['waɪnd', 'v. 缠绕、上发条']]);
+  assert.deepEqual((await read('Strong winds', 'winds')).lemmaIpa, wind.ipa);
+  const past = await read('We read it yesterday.', 'read');
+  assert.ok(past.ipa.some(([sound, meaning]) => sound === 'ɹɛd' && meaning.includes('过去式')));
 });
 
 test('articles explain their use in Chinese, including when to use an', async () => {

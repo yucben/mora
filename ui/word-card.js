@@ -77,6 +77,13 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
     const line = (label, text) => el('div', {}, [
       el('span', { className: 'muted-note', text: message(label) + '　' }), text,
     ]);
+    const readings = (prefix, value) => {
+      if (!value) return [];
+      if (!Array.isArray(value)) return [prefix + ' /' + value + '/'];
+      return value.map(([sound, usage]) => el('span', {}, [
+        prefix + ' /' + sound + '/ ', el('span', { lang: 'zh-CN', text: usage }),
+      ]));
+    };
     const more = el('div', { hidden: true, className: 'word-more' }, [
       ...senses.slice(1).map(text => el('div', { text })),
       ...(surfaceSenses.length ? [el('strong', { text: word }), ...surfaceSenses.map(text => el('div', { text }))] : []),
@@ -104,8 +111,8 @@ export function attachDictionary(root, { el, audio, onQuestion }) {
     if (word) {
       card.append(el('div', { className: 'word-phonetics', lang: 'en' }, [
         phrase ? el('strong', { text: word }) : null,
-        ipa ? 'US /' + ipa + '/' : null,
-        inflected ? line('lemma', lemma + ' /' + lemmaIpa + '/') : null,
+        ...readings('US', ipa),
+        ...(inflected ? readings(lemma, lemmaIpa).map(entry => line('lemma', entry)) : []),
       ]));
       card.append(senses.length ? line('senses', senses[0]) : message('missing'), more);
       card.append(el('div', { className: 'section-head-actions' }, [

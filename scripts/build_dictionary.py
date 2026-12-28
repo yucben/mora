@@ -45,14 +45,33 @@ def verified(path, digest):
     return path.open(encoding='utf-8', newline='')
 
 
+# CMUdict's variant order does not determine the intended meaning. Pair the
+# readings of common heteronyms with short usage labels for offline lookup.
+HETERONYMS = {
+    'bass': [('beɪs', 'n. 低音、低音部'), ('bæs', 'n. 鲈鱼')],
+    'bow': [('boʊ', 'n. 弓、蝴蝶结'), ('baʊ', 'v. 鞠躬')],
+    'close': [('kloʊs', 'adj. 靠近的、亲密的'), ('kloʊz', 'v. 关闭')],
+    'lead': [('liːd', 'v. 带领'), ('lɛd', 'n. 铅')],
+    'live': [('lɪv', 'v. 居住、生活'), ('laɪv', 'adj. 直播的、活的')],
+    'read': [('ɹiːd', '原形、现在时'), ('ɹɛd', '过去式、过去分词')],
+    'record': [('ˈɹɛkɚd', 'n. 记录、唱片'), ('ɹəˈkɔɹd', 'v. 录音、记下')],
+    'tear': [('tɪɹ', 'n. 眼泪'), ('tɛɹ', 'v. 撕裂')],
+    'tears': [('tɪɹz', 'n. 眼泪'), ('tɛɹz', 'v. 撕裂')],
+    'use': [('juːs', 'n. 用途、用法'), ('juːz', 'v. 使用')],
+    'wind': [('wɪnd', 'n. 风'), ('waɪnd', 'v. 缠绕、上发条')],
+    'winds': [('wɪndz', 'n. 风'), ('waɪndz', 'v. 缠绕、上发条')],
+}
+
+
 def pronunciations(directory):
     # Prefer citation forms over weak forms for isolated function words.
-    result = {'a': 'eɪ', 'and': 'ænd', 'the': 'ðiː', 'steadying': 'ˈstɛdiɪŋ', 'read': 'ɹiːd'}
+    result = {'a': 'eɪ', 'and': 'ænd', 'the': 'ðiː', 'steadying': 'ˈstɛdiɪŋ'}
     with verified(directory / 'cmudict.dict', '81917843c7f44ce2b094ac63873c2c7a4cf802040792c455ba3ca406891c3d22') as src:
         for line in src:
             word, *phones = line.partition('#')[0].split()
             if re.fullmatch("[a-z]+(?:'[a-z]+)?", word) and word not in result:
                 result[word] = ipa(phones)
+    result.update(HETERONYMS)
     return result
 
 
@@ -121,7 +140,7 @@ def build(directory):
     words.update(GLOSSES)
     roots.update(does='do', gotten='get')
     roots.update(dict.fromkeys('am is are was were been being'.split(), 'be'))
-    # Rows are [US IPA, lemma (empty when identical), ...dictionary senses].
+    # Rows are [US IPA or list of (IPA, usage), lemma (empty when identical), ...senses].
     # Keep inflections even when they lack an independent dictionary sense.
     rows = {word: [us[word], '', *gloss] for word, gloss in words.items()}
     for word, root in roots.items():

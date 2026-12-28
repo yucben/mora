@@ -74,12 +74,90 @@ def select_text(sentence, phrase):
     }""", phrase)
 
 
+def verify_note_entry(driver, clips):
+    sentence = "For me, forgetting is easy."
+    translation = "对我来说，遗忘很容易。"
+    clip = {
+        **CLIP_FIXTURES[0], "duration_ms": 6200,
+        "segments": [
+            dict(id=1, text=sentence, original_start_ms=0, original_end_ms=2500, translation=translation),
+            dict(id=2, text="I cook for him and for her.", original_start_ms=2700, original_end_ms=6000),
+        ],
+        "words": [
+            dict(text="For", start_ms=10, end_ms=250),
+            dict(text="for", start_ms=3200, end_ms=3360),
+            dict(text="for", start_ms=4810, end_ms=5030),
+        ],
+    }
+    create_fictional_clip(clips, clip)
+    with wave.open(str(clips / clip["id"] / "audio.wav")) as src:
+        expected_audio = src.readframes(2500 * SAMPLE_RATE // 1000)
+
+    with session(driver, clips) as page:
+        by_id = page.get_by_test_id
+        page.keyboard.press("Control+3")
+        active = by_id("deep-segment-text")
+        expect(active).to_have_text(sentence)
+        weak = by_id("coach-weak-forms").locator(".weak-form-phrase", has_text="for")
+        editor = by_id("new-note-comment")
+        # The selected text in the comment must not replace the pinned expression.
+        for origin, focus in [(active, "editor"), (None, "editor"), (active, "checkbox"),
+                              (None, "highlight"), (weak, "highlight")]:
+            if origin is not None:
+                select_text(origin, "For" if origin is active else "for")
+                expect(by_id("play-selection")).to_be_visible()
+            by_id("note-options").click()
+            comment = f"我的理解 · {focus}"
+            editor.fill(comment)
+            if focus == "checkbox":
+                by_id("include-explanation").first.check()
+            elif focus == "highlight":
+                editor.press("Shift+Home")
+            with page.expect_response("**/segments/1/notes", timeout=5000) as saved:
+                page.keyboard.press("Control+s")
+            assert saved.value.status == 201
+            note = saved.value.json()
+            assert note["comment"] == comment and bool(note["explanations"]) == (focus == "checkbox")
+            assert note["selected_text"] == ("For" if origin is not None else sentence)
+            assert not note["example"] and note["sentence"] == sentence and note["translation"] == translation
+            expect(editor).to_have_value("")
+            with wave.open(str(clips / ".study-notes" / note["id"] / "audio.wav")) as wav:
+                assert wav.readframes(wav.getnframes()) == expected_audio
+
+        # The weak-form list deduplicates repeated words. Require an explicit
+        # occurrence in the sentence instead of attaching an arbitrary timestamp.
+        page.keyboard.press("Alt+ArrowRight")
+        expect(active).to_have_text(clip["segments"][1]["text"])
+        select_text(weak, "for")
+        expect(by_id("save-note-btn")).to_be_disabled()
+        expect(by_id("play-selection")).to_be_hidden()
+        page.keyboard.press("Control+s")
+        expect(by_id("status-message")).to_contain_text("原句")
+        select_text(active.locator(".weak-inline", has_text="for").last, "for")
+        with page.expect_response("**/segments/2/passage.wav?*") as replay:
+            by_id("play-selection").click()
+        assert replay.value.ok and "start_ms=4810&end_ms=5030" in replay.value.url
+        by_id("blindspot-note-input").fill("单独的盲点备注")
+        page.keyboard.press("Control+s")
+        by_id("open-notes-btn").click()
+        expect(by_id("note-item")).to_have_count(5)
+        by_id("note-comment").first.focus()
+        page.keyboard.press("Control+s")
+        assert len(page.request.get(page.url + "api/notes").json()["notes"]) == 5
+
+    with session(driver, clips) as page:
+        page.get_by_test_id("open-notes-btn").click()
+        expect(page.get_by_test_id("note-play-btn")).to_have_count(5)
+    print("PASS note shortcuts, unique weak-form audio, ambiguous words and unrelated fields")
+
+
 def main():
     fixture = CLIP_FIXTURES[0]
     phrase = "keep it together"
     comment = "注意连读，跟着原声再读一次。"
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as driver:
+        verify_note_entry(driver, Path(tmp) / "entry")
         clips = Path(tmp) / "clips"
         create_fictional_clip(clips, fixture)
         original = clips / fixture["id"]

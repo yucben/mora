@@ -6165,8 +6165,12 @@ function bindGlobalKeyboard() {
     }
 
     if (state.stage === 3 && ctrlOrMeta && !e.altKey && !e.shiftKey && e.code === 'KeyS') {
-      if (e.target.closest('input, textarea, select, [contenteditable]')) return;
-      if (!window.getSelection().isCollapsed && noteSelection() === '') return;
+      // Editing this note (including highlighting its comment) keeps the
+      // pinned lesson selection. Other editors own their own shortcuts.
+      if (!e.target.closest('#note-options')) {
+        if (e.target.closest('input, textarea, select, [contenteditable]')) return;
+        if (!window.getSelection().isCollapsed && noteSelection() === '') return;
+      }
       e.preventDefault();
       if (!e.repeat) saveStudyNote();
       return;

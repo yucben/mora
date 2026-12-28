@@ -14,6 +14,10 @@ export function lessonSelection() {
     const text = raw.trim();
     if (!text) return null;
     const start = prefix.toString().length + raw.indexOf(text);
+    if (node.matches('.weak-form-phrase')) {
+      const sentence = document.querySelector('[data-testid="deep-segment-text"]')?.textContent;
+      return weakFormSelection(sentence, node.textContent, start, start + text.length);
+    }
     const source = node.studySource;
     if (node.matches('.context-neighbor') && !source) return null;
     return {
@@ -23,6 +27,26 @@ export function lessonSelection() {
     };
   }
   return '';
+}
+
+// The weak-form list collapses repetitions and may lowercase the headword.
+// Only map a unique, whole word back to its exact spelling and UTF-16 offsets.
+// A learner must choose repeated words in the transcript, not an arbitrary hit.
+export function weakFormSelection(sentence, phrase, start, end) {
+  if (!sentence) return null;
+  const normalize = word => word.replaceAll('’', "'").toLowerCase();
+  const key = normalize(phrase);
+  const words = sentence.matchAll(/[\p{L}\p{N}]+(?:['’‑-][\p{L}\p{N}]+)*/gu);
+  let offset = null;
+  for (const word of words) {
+    if (normalize(word[0]) !== key) continue;
+    if (offset !== null) return null;
+    offset = word.index;
+  }
+  if (offset === null) return null;
+  start += offset;
+  end += offset;
+  return { text: sentence.slice(start, end), sentence, start, end, example: false };
 }
 
 // The visible neighbors flank the whole sentence, which can span several
