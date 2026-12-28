@@ -6453,6 +6453,18 @@ function bindShellEvents() {
 }
 
 function bindGlobalKeyboard() {
+  // A command can close the palette and put focus back on a destructive
+  // button. Block repeats of that same Enter before the restored target runs.
+  let paletteEnter = false;
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+    if (!e.repeat) paletteEnter = state.palette.open || e.target === dom.cmdTrigger;
+    else if (paletteEnter || state.palette.open) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
   window.addEventListener('keydown', (e) => {
     // Chinese/Japanese IME safety: never intercept while composing!
     if (e.isComposing || e.keyCode === 229 || dom.notesDialog.open || dom.settings.open) return;
@@ -6465,6 +6477,7 @@ function bindGlobalKeyboard() {
     // Ctrl+K: Command Palette toggle
     if (ctrlOrMeta && !e.altKey && e.code === 'KeyK') {
       e.preventDefault();
+      if (e.repeat) return;
       if (state.palette.open) closePalette();
       else openPalette();
       return;
@@ -6686,6 +6699,7 @@ function bindGlobalKeyboard() {
 
   // Immediate zero-leakage teardown when Alt is released!
   window.addEventListener('keyup', (e) => {
+    if (e.key === 'Enter') paletteEnter = false;
     if (dom.notesDialog.open || dom.settings.open) return;
     if (e.key === 'Alt') {
       if (state.stage === 2) e.preventDefault();

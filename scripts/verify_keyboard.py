@@ -32,6 +32,23 @@ def check_palette_actions(page, clips):
     saved = path.read_bytes()
     assert COMMENT.encode() in saved
 
+    # Closing the palette restores focus. A held Enter must not activate
+    # the restored Delete button when the operating system repeats the key.
+    remove = page.locator('[data-testid^="delete-blindspot-"]').first
+    remove.focus()
+    press("Control+k")
+    press("Shift+Tab")
+    by("cmd-palette-input").fill("0.7")
+    page.keyboard.down("Enter")
+    expect(by("speed-pill")).to_have_text("0.7x")
+    expect(remove).to_be_focused()
+    page.keyboard.down("Enter")
+    page.keyboard.down("Enter")
+    page.keyboard.up("Enter")
+    page.wait_for_load_state("networkidle")
+    assert not writes, writes
+    assert path.read_bytes() == saved
+
     # The last focusable action deletes a Blind Spot in Deep and creates a Clip in Select.
     for stage in (3, 1):
         expect(by(f"stage-view-{stage}")).to_be_visible()
