@@ -166,11 +166,13 @@ fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
         "is" if matches!(verb, "been" | "had" | "got" | "gotten" | "fallen" | "risen" | "arrived") => "has",
         "is" if participle(verb) => match after {
             "by" => "is",
+            // In "he's sent them a link" the recipient is already present.
+            "me" | "you" | "him" | "us" | "them" => "has",
             // "She's given a medal" allows a passive or an active perfect.
             _ if matches!(verb, "given" | "told" | "shown" | "offered" | "awarded" | "sent"
                 | "paid" | "promised" | "asked" | "taught") => IS_OR_HAS,
             _ if is_bare_object(verb, after) => "has",
-            "me" | "you" | "him" | "her" | "it" | "us" | "them" | "a" | "an" | "the"
+            "her" | "it" | "a" | "an" | "the"
             | "my" | "our" | "his" | "your" | "their" | "this" | "that" | "these" | "those"
             | "anything" | "something" | "nothing" | "everything" => "has",
             _ if matches!(verb, "tired" | "excited" | "bored" | "worried" | "married") => "is",

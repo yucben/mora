@@ -21,6 +21,7 @@ fn perfect_and_modal_auxiliaries_depend_on_the_following_verb() {
         ("He's never seen it.", "He has never seen it.", "He is never seen it."),
         ("She's eaten dinner.", "She has eaten dinner.", "She is eaten dinner."),
         ("He's seen birds before.", "He has seen birds before.", "He is seen birds before."),
+        ("He's sent them a link.", "He has sent them a link.", "He is sent them a link."),
         ("It's seen by millions.", "It is seen by millions.", "It has seen by millions."),
         ("She's being kind.", "She is being kind.", "She has being kind."),
         ("He's just arrived.", "He has just arrived.", "He is just arrived."),
@@ -132,4 +133,22 @@ fn offline_coach_preserves_both_uses_of_the_same_contraction() {
     let expansions: Vec<_> = report.contractions.iter().map(|c| c.args[0].as_str()).collect();
     assert_eq!(expansions, ["she has", "she is"]);
     assert_eq!(report.contractions[0].phrase, "She’s");
+}
+
+#[test]
+fn orig_positions_even_when_punctuation_splits_words() {
+    for (reference, typed, index, parts, missing) in [
+        ("She’s — already been told — 24 times.", "She's already been told twenty five times.", 6, 2, "four"),
+        ("He’s been waiting.", "He's waiting.", 1, 1, "been"),
+        ("We paid 45% — at the door.", "We paid 46% at the door.", 2, 3, "five"),
+        ("I’ve seen it ... in the morning.", "I've seen it in morning.", 5, 1, "the"),
+        ("I’d been working late.", "I'd be working late.", 1, 1, "been"),
+    ] {
+        let report = grade_dictation(reference,typed,&[]);
+        assert_eq!(report.issues.len(), 1, "{reference:?} -> {report:?}");
+        let issue=&report.issues[0];
+        assert_eq!(issue.ref_index,index);
+        assert_eq!(issue.ref_word_parts,parts);
+        assert_eq!(issue.ref_tokens,[missing]);
+    }
 }
