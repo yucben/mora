@@ -1,35 +1,36 @@
 import { t } from './i18n.js';
 import { questionLabel } from './questions.js';
 
-// Retain only the current unacknowledged save. A successful save, even with
-// identical text, must never suppress a subsequent deliberate save.
-const retryKey = 'mora.noteSave.v1';
-let pendingSave;
+// Other notes may be saved before an uncertain write is retried.
+const pendingSaves = new Map();
 
 export async function saveNoteOnce(api, library, clipId, segmentId, draft) {
-  const body = JSON.stringify([library, clipId, segmentId, draft]);
-  let key = body;
-  if (crypto.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
-    key = new Uint8Array(digest).join('.');
-    // Remember a retry across reloads without storing a copy of the comment.
-    try { pendingSave ??= JSON.parse(sessionStorage.getItem(retryKey)); } catch { /* memory only */ }
+  // Match the host's save_identity. The lesson may supply a translation late,
+  // but choosing to omit it or changing a comment is a different intent.
+  const body = JSON.stringify([library, clipId, segmentId, { ...draft, translation: undefined }]);
+  const digest = crypto.subtle && await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+  const key = digest ? 'mora.noteSave.v1.' + new Uint8Array(digest).join('.') : body;
+  let id = pendingSaves.get(key);
+  // Remember each pending retry for this tab without storing any note text.
+  if (!id && digest) {
+    try { id = JSON.parse(sessionStorage.getItem(key)); } catch { /* memory only */ }
   }
-  if (pendingSave?.key !== key || !pendingSave.id) {
-    const id = { time_ms: Date.now(), nonce: Array.from(crypto.getRandomValues(new Uint32Array(4))) };
-    pendingSave = { key, id };
-    if (crypto.subtle) {
-      try { sessionStorage.setItem(retryKey, JSON.stringify(pendingSave)); } catch { /* memory only */ }
+  if (!id) {
+    id = { time_ms: Date.now(), nonce: Array.from(crypto.getRandomValues(new Uint32Array(4))) };
+    if (digest) {
+      try { sessionStorage.setItem(key, JSON.stringify(id)); } catch { /* memory only */ }
     }
   }
-  const intent = pendingSave;
+  pendingSaves.set(key, id);
   function clear() {
-    if (pendingSave !== intent) return;
-    pendingSave = null;
-    try { sessionStorage.removeItem(retryKey); } catch { /* memory only */ }
+    if (pendingSaves.get(key) !== id) return;
+    pendingSaves.delete(key);
+    if (digest) {
+      try { sessionStorage.removeItem(key); } catch { /* memory only */ }
+    }
   }
   try {
-    await api.saveNote(clipId, segmentId, { ...draft, save_id: intent.id });
+    await api.saveNote(clipId, segmentId, { ...draft, save_id: id });
   } catch (err) {
     // A rejected identifier cannot be reused, unlike an uncertain write.
     if (!err.status || err.status === 408 || err.status >= 500) return false;

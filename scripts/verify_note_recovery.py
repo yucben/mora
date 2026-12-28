@@ -37,6 +37,49 @@ def check_retry(page, committed, reload=False):
     assert len(saved_notes(page)) == before + 2, "Deliberate repeated save was ignored"
 
 
+def check_interleaved(page, reload=False):
+    by_id = page.get_by_test_id
+    endpoint = "**/segments/*/notes"
+    before = len(saved_notes(page))
+    by_id("stage-tab-3").click()
+
+    def save(message):
+        with page.expect_request(endpoint) as request:
+            by_id("save-note-btn").click()
+        expect(by_id("status-message")).to_contain_text(message)
+        if message == "已保存":
+            assert request.value.response().status == 201
+        return request.value.post_data_json["save_id"]
+
+    def lose_response(route):
+        assert route.fetch().status == 201
+        route.abort("connectionreset")
+
+    page.route(endpoint, lose_response, times=1)
+    first = save("再点保存")
+    page.keyboard.press("Alt+ArrowRight")
+    expect(by_id("deep-segment-text")).to_have_text(CLIP_FIXTURES[0]["segments"][1]["text"])
+    page.route(endpoint, lambda route: route.fulfill(status=409), times=1)
+    rejected = save("409")
+    assert save("已保存") != rejected, "A rejected operation reused its identifier"
+    page.keyboard.press("Alt+ArrowLeft")
+    expect(by_id("deep-segment-text")).to_have_text(CLIP_FIXTURES[0]["segments"][0]["text"])
+    if reload:
+        # Automatic lesson text can change without the learner editing the draft.
+        def late_translation(route):
+            lesson = route.fetch().json()
+            route.fulfill(json={**lesson, "translation": "迟到的译文"})
+
+        page.route("**/segments/1/coach", late_translation, times=1)
+        page.reload(wait_until="networkidle")
+        by_id("stage-tab-3").click()
+        expect(page.locator(".note-translation")).to_have_text("迟到的译文")
+    assert save("已保存") == first, "Saving a different note forgot the pending retry"
+    assert len(saved_notes(page)) == before + 2
+    assert save("已保存") != first, "Deliberate repeated save reused the retry"
+    assert len(saved_notes(page)) == before + 3
+
+
 def check_conflict(page):
     first = page.get_by_test_id
     first("stage-tab-3").click()
@@ -92,6 +135,11 @@ def main():
             check_retry(page, committed=True)
             check_retry(page, committed=False)
             check_retry(page, committed=True, reload=True)
+            check_interleaved(page, reload=True)
+            page.evaluate("""Object.defineProperty(window, 'sessionStorage', {
+                get() { throw new Error('Storage disabled'); }
+            })""")
+            check_interleaved(page)
     print("PASS independent Study Note edits, retry after a lost response and deliberate repeat")
 
 

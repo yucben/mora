@@ -175,7 +175,10 @@ fn save_identity(
         return Err(CoreError::InvalidParameter("invalid note save time".into()));
     }
     let note_id = format!("note-{:014}{:06}", save.time_ms, save.nonce[0] % 1_000_000);
-    let bytes = serde_json::to_vec(&(id, segment_id, draft))
+    // A lesson can finish loading between a save and a retry. Only the user's
+    // choice to include the translation matters, not the generated text.
+    let intent = NoteDraft { translation: None, ..draft.clone() };
+    let bytes = serde_json::to_vec(&(id, segment_id, intent))
         .map_err(|e| CoreError::Parse(e.to_string()))?;
     Ok(Some((note_id, format!("{:016x}", fnv1a64(&bytes)))))
 }
@@ -716,6 +719,11 @@ mod tests {
         let notes = lib.store.list_notes().unwrap();
         assert_eq!(notes.len(), 1);
         let first = &notes[0];
+        let mut late = draft(1);
+        late.translation = Some("A late translation".into());
+        assert_eq!(lib.store.save_note(&lib.id, 2, late.clone()).unwrap(), *first);
+        late.omit_translation = true;
+        assert!(matches!(lib.store.save_note(&lib.id, 2, late), Err(CoreError::Conflict(_))));
         let audio = lib.store.note_audio(&first.id).unwrap();
         let second = lib.store.save_note(&lib.id, 2, draft(2)).unwrap();
         assert_ne!(first.id, second.id);
