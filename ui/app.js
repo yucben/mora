@@ -101,8 +101,7 @@ const state = {
   clozeHint: null, // { key, text }
   session: studySession(null),
   libraryKey: null,
-  lastGrade: null, // { key, hypothesis, report }
-  passedSegments: new Set(),
+  lastGrade: null, // Only the current attempt, never persisted.
   hintCache: new Map(), // `${clipId}:${segId}:${level}` -> { level, hint_text, word_count }
 
   // Stage 3: Deep Understanding & Blind Spots
@@ -1380,6 +1379,7 @@ function onTranscriptUpdated() {
 }
 
 function practiceRange(range, jumpMs = null) {
+  if (state.selection?.loading) return;
   pendingJump = null;
   state.ytImport.autoSelect = false;
   const clip = state.clip;
@@ -1551,7 +1551,7 @@ async function selectClip(clipId, opts = {}) {
     state.rangeEdit = null;
     state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
-    state.lastGrade = null;
+    resetGrade();
     state.clozeHint = null;
     state.spoiler = { mode: 'hidden' };
     state.coach = { key: null, data: null, loading: false, error: null };
@@ -1563,7 +1563,10 @@ async function selectClip(clipId, opts = {}) {
     state.sliceEndId = segs[Math.min(segs.length - 1, 5)]?.id ?? segs[segs.length - 1]?.id ?? null;
     state.sliceTitle = '';
 
-    if ((opts.resume || opts.practice) && saved) {
+    if (selection.requested) {
+      state.stage = selection.requested.stage;
+      if (state.stage === 4) state.cueLevel = 3;
+    } else if ((opts.resume || opts.practice) && saved) {
       state.stage = saved.stage;
       // A restored recitation starts concealed and never opens the microphone.
       if (state.stage === 4) state.cueLevel = 3;
@@ -1574,9 +1577,10 @@ async function selectClip(clipId, opts = {}) {
 
     renderAll();
     if (state.stage === 4) void refreshMicInputs();
-    await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
-    if (state.stage === 2) focusDictationInput();
+    await onActiveSegmentChanged({ autoPlay: selection.requested?.autoPlay ?? opts.autoPlay });
+    if (selection === state.selection && state.stage === 2) focusDictationInput();
   } catch (err) {
+    if (selection !== state.selection) return;
     // A missing recording in the last clip must not block the rest of the library.
     if (!state.clip) {
       state.stage = 1;
@@ -1621,6 +1625,7 @@ function resetRecordingForSegment() {
 async function setStage(nextStage) {
   const s = Number(nextStage);
   if (![1, 2, 3, 4].includes(s)) return;
+  if (queueStageForSelection(s)) return;
   if (state.stage === s) {
     if (s === 2) focusDictationInput();
     return;
@@ -1638,6 +1643,7 @@ async function setStage(nextStage) {
 
   // Always enforce clean Spoiler Guard reset on stage transition
   releasePeek(true);
+  if (state.stage === 2) resetGrade({ collapse: true });
   if (s === 2) {
     state.spoiler = { mode: 'hidden' };
   }
@@ -1680,7 +1686,7 @@ async function goToSegment(nextIdx, opts = {}) {
   // Enforce zero-leakage Spoiler Guard reset BEFORE updating segment!
   releasePeek(true);
   state.spoiler = { mode: 'hidden' };
-  state.lastGrade = null;
+  resetGrade();
   state.clozeHint = null;
   cancelChorusingTimer();
   audio.stopAll(true);
@@ -1725,7 +1731,7 @@ async function onActiveSegmentChanged(opts = {}) {
 
   await loadStageResources();
 
-  if (opts.autoPlay && seg === currentSegment()) {
+  if (opts.autoPlay && seg === currentSegment() && !state.selection?.loading) {
     await audio.replay();
   }
 }
@@ -1899,6 +1905,8 @@ async function toggleUnlockCurrentSegment() {
 
   if (state.spoiler.mode === 'unlocked') {
     state.spoiler = { mode: 'hidden' };
+    resetGrade({ collapse: true });
+    renderStage2Diff();
     updateStage2SpoilerDom();
     return;
   }
@@ -1955,11 +1963,22 @@ function toggleDictationMode() {
 
 let gradeRequest = 0;
 
+function resetGrade({ collapse = false } = {}) {
+  ++gradeRequest; // A pending response must not reveal a hidden or edited answer.
+  const grade = state.lastGrade;
+  if (!grade) return;
+  if (dom.statusMessage.textContent === grade.message) setStatus('');
+  if (collapse) grade.collapsed = true;
+  else state.lastGrade = null;
+}
+
 async function submitDictationGrade() {
   const seg = currentSegment();
-  if (!state.activeClipId || !seg) return;
+  if (!state.activeClipId || !seg || state.selection?.loading) return;
   const input = document.getElementById('dictation-input');
-  const hypothesis = input ? input.value.trim() : '';
+  if (!input?.draft || input.draft.other !== null) return;
+  const answer = input.value;
+  const hypothesis = answer.trim();
   const key = segKey();
   const range = state.practiceRange;
 
@@ -1968,7 +1987,7 @@ async function submitDictationGrade() {
     state.lastGrade &&
     state.lastGrade.key === key &&
     state.lastGrade.report?.passed &&
-    state.lastGrade.hypothesis === hypothesis
+    state.lastGrade.answer === answer
   ) {
     await advanceToNextSegmentAndPlay();
     return;
@@ -1980,19 +1999,21 @@ async function submitDictationGrade() {
   }
 
   const request = ++gradeRequest;
-  const isCurrent = () => request === gradeRequest && input.isConnected &&
+  const isCurrent = () => request === gradeRequest && input.isConnected && input.value === answer &&
     segKey() === key && sameRange(range, state.practiceRange);
   try {
+    await input.draft.ready;
+    if (!isCurrent() || input.draft.other !== null) return;
     const data = await api.gradeSegment(state.activeClipId, seg.id, hypothesis);
     if (!isCurrent()) return;
     const report = data.report || {};
-    state.lastGrade = { key, hypothesis, report };
+    if (report.passed) await input.draft.clearPassed(isCurrent);
+    if (!isCurrent()) return;
+    if (input.draft.refresh() || input.draft.other !== null) {
+      updateDraftEditor(input);
+      return;
+    }
     if (report.passed) {
-      state.passedSegments.add(key);
-      // A late response must not erase edits made after submission.
-      if (state.session.draft(state.clip, seg, range).trim() === hypothesis) {
-        state.session.saveDraft(state.clip, seg, '', range);
-      }
       setStatus(t('status.gradePass'), 'ok', 2800);
     } else {
       setStatus(
@@ -2001,6 +2022,8 @@ async function submitDictationGrade() {
         2800
       );
     }
+    state.lastGrade = { key, answer, hypothesis, report, message: dom.statusMessage.textContent };
+    updateStage2SpoilerDom();
     if (Array.isArray(data.blindspots)) {
       state.blindspots = data.blindspots;
       updateClipBlindspotCount(state.activeClipId, data.blindspots.length);
@@ -2564,6 +2587,15 @@ async function refreshTranscript(watch) {
 
 function renderProgress() {
   renderTranscription();
+  const waiting = Boolean(state.selection?.loading);
+  const editor = document.getElementById('dictation-input');
+  if (editor) editor.readOnly = waiting;
+  const start = document.querySelector('[data-testid="start-blind-btn"]');
+  if (start) {
+    const busy = waiting && state.selection.requested?.autoPlay;
+    start.setAttribute('aria-busy', String(Boolean(busy)));
+    start.textContent = t(busy ? 'topbar.loadingClips' : 'stage1.startBlindBtn');
+  }
   const { progress, stage, segmentIdx } = state;
   dom.progress.hidden = !stageNames[stage] || !currentSegment();
   if (dom.progress.hidden) return;
@@ -2860,7 +2892,7 @@ async function removeFromLibrary(ids) {
     state.blindspots = [];
     state.blindspotsMarkdown = '';
     state.showRawMarkdown = false;
-    state.lastGrade = null;
+    resetGrade();
     state.clozeHint = null;
     state.coach = { key: null, data: null, loading: false, error: null };
     state.cues = { key: null, data: null, loading: false, error: null };
@@ -2939,6 +2971,7 @@ async function emptyTrash(snapshot) {
   try {
     const items = snapshot.map(({ id, token }) => ({ id, token }));
     const expected = new Set(items.map(item => item.id));
+    session.flushDrafts();
     const before = session.snapshotClips(expected);
     const { ok, deleted } = await api.emptyTrash(items);
     if (!Array.isArray(deleted) || !deleted.every(id => expected.has(id))) {
@@ -2951,7 +2984,7 @@ async function emptyTrash(snapshot) {
     session.forgetClips(ids, before);
     if (session !== state.session) return;
     // Re-importing the same clip ID must not reuse old segment data.
-    for (const cache of [state.passedSegments, state.hintCache, audio.cache]) {
+    for (const cache of [state.hintCache, audio.cache]) {
       for (const key of cache.keys()) {
         if (ids.has(key.split(':', 1)[0])) cache.delete(key);
       }
@@ -3409,7 +3442,17 @@ function renderStage1() {
   dom.stageViewport.appendChild(root);
 }
 
+// Opening an uncached waveform can take longer than the next click. Keep the
+// intent on this request so a failure or a new selection cannot inherit it.
+function queueStageForSelection(stage, autoPlay = false) {
+  if (state.stage !== 1 || !state.selection?.loading) return false;
+  state.selection.requested = { stage, autoPlay };
+  renderProgress();
+  return true;
+}
+
 async function startBlindOnActiveClip() {
+  if (queueStageForSelection(2, true)) return;
   const seg = currentSegment();
   if (!seg) return;
   await setStage(2);
@@ -4143,9 +4186,73 @@ function buildStage2BarHints() {
   return [
     el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Tab' }), t('stage2.barReplay')]),
     el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Alt' }), t('stage2.barPeek')]),
-    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Enter' }), t('stage2.barGrade')]),
+    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Enter' }),
+      t(state.lastGrade?.report.passed ? 'stage2.barNext' : 'stage2.barGrade')]),
     el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Ctrl+Enter' }), t('stage2.barNext')]),
   ];
+}
+
+function showDraftConflict(input) {
+  const box = document.getElementById('draft-conflict');
+  const draft = input.draft;
+  const show = draft?.other != null;
+  if (!show && box.hidden) return;
+  document.getElementById('grade-submit-btn').disabled = show;
+  if (!show) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const choose = async (keep) => {
+    await draft.resolve(keep);
+    if (!input.isConnected || input.draft !== draft) return;
+    updateDraftEditor(input);
+    input.focus();
+  };
+  box.hidden = false;
+  box.replaceChildren(
+    el('strong', { text: t('stage2.draftConflict') }),
+    el('div', { className: 'draft-other', dataset: { testid: 'draft-other' },
+      text: draft.other || t('stage2.draftCleared') }),
+    el('div', { className: 'section-head-actions' }, [
+      el('button', { type: 'button', className: 'btn', text: t('stage2.keepDraft'),
+        dataset: { testid: 'draft-keep' }, onClick: () => choose(true) }),
+      el('button', { type: 'button', className: 'btn', text: t('stage2.useDraft'),
+        dataset: { testid: 'draft-use' }, onClick: () => choose(false) }),
+    ]),
+  );
+}
+
+function updateDraftEditor(input) {
+  const graded = state.lastGrade;
+  resetGrade();
+  if (graded) {
+    renderStage2Diff();
+    updateStage2SpoilerDom();
+  }
+  if (input.value !== input.draft.text) input.value = input.draft.text;
+  autoResizeTextarea(input);
+  showDraftConflict(input);
+}
+
+async function editDictation(input) {
+  if (!input.draft || !input.isConnected || input.composing) return;
+  const draft = input.draft;
+  const pending = draft.edit(input.value);
+  updateDraftEditor(input);
+  if (pending) {
+    await pending;
+    if (input.isConnected && input.draft === draft && draft.other !== null) showDraftConflict(input);
+  }
+}
+
+function refreshDictation(event) {
+  const input = document.getElementById('dictation-input');
+  const draft = input?.draft;
+  if (!draft || input.composing) return;
+  if (event.type === 'storage' && event.key !== draft.key) return;
+  if (input.value !== (state.lastGrade?.answer ?? draft.text)) editDictation(input);
+  else if (draft.refresh()) updateDraftEditor(input);
 }
 
 function renderStage2() {
@@ -4227,6 +4334,11 @@ function renderStage2() {
   });
 
   // Preserve the draft and caret while controls change.
+  const draft = state.session.openDraft(state.clip, currentSegment(), state.practiceRange);
+  const grade = state.lastGrade;
+  // Passing removes the local draft. Carry the learner's own answer through
+  // stage changes, unless a newer draft was saved while the editor was away.
+  if (grade && (draft?.other != null || draft?.text !== (grade.report.passed ? '' : grade.answer))) resetGrade();
   const textarea = el('textarea', {
     id: 'dictation-input',
     rows: 2,
@@ -4237,10 +4349,12 @@ function renderStage2() {
     autocomplete: 'off',
     autocorrect: 'off',
     autocapitalize: 'off',
-    value: state.session.draft(state.clip, currentSegment(), state.practiceRange),
-    onInput: (e) => {
-      state.session.saveDraft(state.clip, currentSegment(), e.target.value, state.practiceRange);
-      autoResizeTextarea(e.target);
+    value: draft?.text || state.lastGrade?.answer || '',
+    onInput: (e) => editDictation(e.target),
+    onCompositionstart: e => { e.target.composing = true; },
+    onCompositionend: e => {
+      e.target.composing = false;
+      editDictation(e.target);
     },
     onKeydown: (e) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -4256,6 +4370,11 @@ function renderStage2() {
     },
   });
 
+  textarea.draft = draft;
+  const conflict = el('div', {
+    className: 'draft-conflict', id: 'draft-conflict', hidden: true, role: 'status',
+    dataset: { testid: 'draft-conflict' },
+  });
   const editorBar = el('div', { className: 'dictation-bar mono' }, [
     el('div', { className: 'dictation-bar-hints', id: 'dictation-bar-hints' }, buildStage2BarHints()),
     el('div', { className: 'dictation-bar-actions' }, [
@@ -4273,7 +4392,7 @@ function renderStage2() {
     ]),
   ]);
 
-  const editorWrap = el('div', { className: 'dictation-editor-wrap' }, [clozeBox, textarea, editorBar]);
+  const editorWrap = el('div', { className: 'dictation-editor-wrap' }, [clozeBox, textarea, conflict, editorBar]);
 
   // 4-Tier Diff Output (empty until graded!)
   const diffOutput = el('div', {
@@ -4286,6 +4405,7 @@ function renderStage2() {
   dom.stageViewport.appendChild(root);
 
   autoResizeTextarea(textarea);
+  showDraftConflict(textarea);
   updateStage2SpoilerDom();
   updateStage2ClozeDom();
   renderStage2Diff();
@@ -4310,14 +4430,7 @@ function refreshStage2I18nInPlace() {
   if (ta) {
     ta.placeholder = t('stage2.inputPlaceholder');
     ta.setAttribute('aria-label', ta.placeholder);
-  }
-  const barHints = document.getElementById('dictation-bar-hints');
-  if (barHints) {
-    barHints.replaceChildren(...buildStage2BarHints());
-  }
-  const gradeBtn = document.getElementById('grade-submit-btn');
-  if (gradeBtn) {
-    gradeBtn.textContent = t('stage2.gradeBtn');
+    showDraftConflict(ta);
   }
   updateStage2SpoilerDom();
   renderStage2Diff();
@@ -4343,7 +4456,9 @@ function syncStage2OnSegmentChange() {
   hideTranslation();
   const ta = document.getElementById('dictation-input');
   if (ta) {
-    ta.value = state.session.draft(state.clip, currentSegment(), state.practiceRange);
+    ta.draft = state.session.openDraft(state.clip, currentSegment(), state.practiceRange);
+    ta.value = ta.draft?.text ?? '';
+    showDraftConflict(ta);
     autoResizeTextarea(ta);
     ta.focus();
   }
@@ -4402,7 +4517,7 @@ function updateStage2SpoilerDom() {
     emptyMarker.hidden = false;
     emptyMarker.textContent = !seg
       ? t('stage2.noSegment')
-      : state.passedSegments.has(segKey()) ? t('stage2.emptyPassed') : t('stage2.emptyGuarded');
+      : state.lastGrade?.report.passed ? t('stage2.emptyPassed') : t('stage2.emptyGuarded');
     if (unlockBtn) unlockBtn.textContent = t('stage2.unlockBtn');
   }
 
@@ -4425,6 +4540,9 @@ function renderStage2Diff() {
   box.replaceChildren();
 
   const grade = state.lastGrade;
+  document.getElementById('dictation-bar-hints').replaceChildren(...buildStage2BarHints());
+  document.getElementById('grade-submit-btn').textContent =
+    t(grade?.report.passed ? 'stage2.diffNextBtn' : 'stage2.gradeBtn');
   if (!grade || grade.key !== segKey() || !grade.report) return;
 
   const rep = grade.report;
@@ -4450,16 +4568,19 @@ function renderStage2Diff() {
         }),
   });
 
-  const nextHint = rep.passed
-    ? el('button', {
-        type: 'button',
-        className: 'btn btn-primary',
-        onClick: () => advanceToNextSegmentAndPlay(),
-        text: t('stage2.diffNextBtn'),
-      })
-    : el('span', { className: 'mono muted-note', text: t('stage2.diffFailHint') });
-
-  const head = el('div', { className: 'diff-head' }, [verdictPill, nextHint]);
+  const toggle = el('button', {
+    type: 'button', className: 'pill', dataset: { testid: 'toggle-feedback' },
+    text: t(grade.collapsed ? 'stage2.showFeedback' : 'stage2.hideFeedback'),
+    'aria-expanded': String(!grade.collapsed),
+    onClick: () => {
+      grade.collapsed = !grade.collapsed;
+      renderStage2Diff();
+      focusDictationInput();
+    },
+  });
+  const hint = rep.passed ? null : el('span', { className: 'mono muted-note', text: t('stage2.diffFailHint') });
+  box.append(el('div', { className: 'diff-head' }, [verdictPill, hint, toggle]));
+  if (grade.collapsed) return;
 
   // Inline color-coded token stream
   const inlineToks = buildInlineDiffTokens(rep, grade.hypothesis);
@@ -4487,7 +4608,7 @@ function renderStage2Diff() {
     )
   );
 
-  box.append(head, tokWrap);
+  box.append(tokWrap);
 
   // Explicit structured issue chips
   if (issues.length > 0) {
@@ -6095,6 +6216,9 @@ function executePaletteCommand(cmd) {
 // Shell Controls & Global Conflict-Free Keyboard Map
 // ============================================================================
 function bindShellEvents() {
+  window.addEventListener('storage', refreshDictation);
+  window.addEventListener('focus', refreshDictation);
+  window.addEventListener('pagehide', () => state.session.flushDrafts());
   document.getElementById('transcription').addEventListener('click', resumeTranscript);
   if (!supportsFieldSizing) {
     window.addEventListener('resize', () => autoResizeTextarea(document.getElementById('dictation-input')));
@@ -6239,6 +6363,8 @@ function bindGlobalKeyboard() {
     // Chinese/Japanese IME safety: never intercept while composing!
     if (e.isComposing || e.keyCode === 229 || dom.notesDialog.open || dom.settings.open) return;
     if (e.target === dom.openNotes && ['Enter', 'Tab'].includes(e.key)) return;
+    // The conflict actions must be reachable from the editor before replay takes Tab.
+    if (e.key === 'Tab' && (e.target.draft?.other != null || e.target.closest?.('#draft-conflict, #diff-output'))) return;
 
     const ctrlOrMeta = e.ctrlKey || e.metaKey;
 

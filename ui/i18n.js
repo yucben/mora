@@ -280,6 +280,12 @@ const MESSAGES = {
     'stage2.diffPassWords': ' · {count} 词',
     'stage2.diffIssues': '{count} 处听写偏差{acc}',
     'stage2.diffNextBtn': '下一句段 (Enter)',
+    'stage2.showFeedback': '展开批改详情',
+    'stage2.hideFeedback': '收起批改详情',
+    'stage2.draftConflict': '两页都改了草稿。输入框里是本页版本，另一页的版本如下。',
+    'stage2.draftCleared': '另一页已清空草稿。',
+    'stage2.keepDraft': '保留本页版本',
+    'stage2.useDraft': '改用另一页版本',
     'stage2.diffFailHint': '按 Tab 重听，或切到阶段 3 深度理解 (Ctrl+3)',
 
     // Study Notes
@@ -724,6 +730,12 @@ const MESSAGES = {
     'stage2.diffPassWords': ' · {count} words',
     'stage2.diffIssues': '{count} ISSUE{plural}{acc}',
     'stage2.diffNextBtn': 'Next Segment (Enter)',
+    'stage2.showFeedback': 'Show feedback',
+    'stage2.hideFeedback': 'Hide feedback',
+    'stage2.draftConflict': 'Both tabs edited this draft. Your version is in the editor. The other version is below.',
+    'stage2.draftCleared': 'The other tab cleared the draft.',
+    'stage2.keepDraft': 'Keep this version',
+    'stage2.useDraft': 'Use the other version',
     'stage2.diffFailHint': 'Replay with Tab or inspect in Stage 3 (Ctrl+3)',
 
     // Study Notes

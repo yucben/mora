@@ -3,16 +3,22 @@
 export function studySession(libraryKey, onWriteFailure) {
   const prefix = libraryKey ? 'mora.study.v1.' + libraryKey + '.' : null;
   const memory = new Map();
+  const writing = new Map();
+  const storageAreas = [['stored', 'localStorage'], ['tab', 'sessionStorage']];
   let warned = false;
 
-  function read(name) {
-    if (memory.has(name)) return memory.get(name);
-    if (!prefix) return null;
+  function stored(name) {
+    if (!prefix) return;
     try {
       return JSON.parse(localStorage.getItem(prefix + name));
     } catch {
-      return null;
+      // Distinguish unavailable storage from a draft cleared by another tab.
+      return undefined;
     }
+  }
+
+  function read(name) {
+    return memory.has(name) ? memory.get(name) : stored(name) ?? null;
   }
 
   function warnOnce() {
@@ -55,6 +61,126 @@ export function studySession(libraryKey, onWriteFailure) {
     return 'draft.' + JSON.stringify([clip.id, range.startMs, range.endMs, anchor(clip, seg)]);
   }
 
+  // The page can close before the browser grants a lock. Commit once now,
+  // invalidating the queued callback so it cannot revive a cleared draft.
+  function flushDrafts() {
+    for (const pending of writing.values()) pending.commit();
+  }
+
+  // The shared draft stays in localStorage. Only a conflicting edit needs
+  // a tab-local copy so both versions survive navigation and reload.
+  function openDraft(clip, seg, range) {
+    if (!clip || !seg) return null;
+    const name = draftKey(clip, seg, range);
+    if (writing.has(name)) return writing.get(name).editor;
+    const key = prefix && prefix + name;
+    const shared = () => {
+      const raw = stored(name);
+      return raw === undefined ? undefined : typeof raw === 'string' ? raw : '';
+    };
+    let base = shared();
+    let local;
+    if (key) {
+      try { local = sessionStorage.getItem(key); } catch { /* Session storage may be disabled. */ }
+    }
+    let text = memory.has(name) ? memory.get(name) || '' : local ?? base ?? '';
+    let other = null;
+
+    function hold(current) {
+      other = current;
+      memory.set(name, text);
+      if (key) {
+        try { sessionStorage.setItem(key, text); } catch { warnOnce(); }
+      }
+    }
+
+    function accept(current) {
+      text = base = current;
+      memory.delete(name);
+      if (key && (other !== null || local != null)) {
+        try { sessionStorage.removeItem(key); } catch { warnOnce(); }
+        local = null;
+      }
+      other = null;
+    }
+
+    if (base !== undefined && text !== base) hold(base);
+    else if (text === base && local != null) accept(base);
+
+    function refresh() {
+      if (writing.has(name)) return false;
+      const current = shared();
+      if (current === undefined || current === (other ?? base)) return false;
+      if (text === current || (other === null && text === base)) accept(current);
+      else hold(current);
+      return true;
+    }
+
+    // Reading then writing localStorage alone isn't atomic between renderers.
+    // Serialize by the exact library, range and segment when Web Locks are available.
+    function locked(commit) {
+      try {
+        const locks = key && globalThis.window?.navigator?.locks;
+        if (locks) return locks.request(key, commit).catch(commit);
+      } catch { /* The browser may block storage access. */ }
+      commit();
+    }
+
+    // A burst of keystrokes during the wait only changes the text, never
+    // the version it started from.
+    function persist(expected) {
+      memory.set(name, text);
+      if (writing.has(name)) return writing.get(name).ready;
+      const pending = { editor, commit };
+      writing.set(name, pending);
+      pending.ready = locked(commit);
+      return pending.ready;
+
+      function commit() {
+        if (writing.get(name) !== pending) return;
+        writing.delete(name);
+        const current = shared();
+        if (current === text) accept(current);
+        else if (current !== undefined && current !== expected) hold(current);
+        else {
+          write(name, text || null);
+          if (!memory.has(name)) accept(text);
+        }
+      }
+    }
+
+    const editor = {
+      key,
+      get text() { return text; },
+      get other() { return other; },
+      get ready() { return writing.get(name)?.ready; },
+      refresh,
+      edit(value) {
+        text = value;
+        if (other === null) return persist(base);
+        const current = shared();
+        if (text === current) accept(current);
+        else hold(current ?? other);
+      },
+      clearPassed(isCurrent) {
+        // Never queue a blank edit over a later keystroke or a different tab.
+        return locked(() => {
+          if (!isCurrent() || other !== null || writing.has(name) || shared() !== base) return;
+          write(name, null);
+          text = '';
+          if (!memory.has(name)) base = '';
+        });
+      },
+      resolve(keepMine) {
+        // A third edit may have arrived since the two versions were shown.
+        if (other === null || writing.has(name) || refresh() || shared() !== other) return;
+        if (keepMine) return persist(other);
+        accept(other);
+      },
+    };
+    return editor;
+  }
+
   function studies(id) {
     const history = read('ranges.' + id);
     if (Array.isArray(history)) return history;
@@ -66,7 +192,7 @@ export function studySession(libraryKey, onWriteFailure) {
   function snapshotClips(ids) {
     // A failed write can leave an in-memory edit shadowing a different saved value.
     const clips = new Map();
-    for (const id of ids) clips.set(id, { pending: new Map(), stored: new Map() });
+    for (const id of ids) clips.set(id, { pending: new Map(), stored: new Map(), tab: new Map() });
 
     function add(source, name, raw) {
       if (raw == null) return;
@@ -85,15 +211,18 @@ export function studySession(libraryKey, onWriteFailure) {
     }
 
     for (const [name, value] of memory) add('pending', name, JSON.stringify(value));
-    if (prefix) {
+    if (!prefix) return clips;
+    for (const [source, area] of storageAreas) {
       try {
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (key?.startsWith(prefix)) add('stored', key.slice(prefix.length), localStorage.getItem(key));
+        const storage = globalThis[area];
+        if (!storage) continue;
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (key?.startsWith(prefix)) add(source, key.slice(prefix.length), storage.getItem(key));
         }
       } catch {
         // Without a complete snapshot, keep persistent records intact.
-        for (const clip of clips.values()) clip.stored = null;
+        for (const clip of clips.values()) clip[source] = null;
         warnOnce();
       }
     }
@@ -157,21 +286,29 @@ export function studySession(libraryKey, onWriteFailure) {
       write('active', clip.id);
     },
     snapshotClips,
+    openDraft,
+    flushDrafts,
     forgetClips(removed, before) {
       // A new import can reuse the same ID, sentence and position before DELETE returns.
       for (const [id, current] of snapshotClips(removed)) {
         const old = before.get(id);
         if (!old) continue;
-        forgetUnchanged(old.pending, current.pending, name => memory.delete(name));
-        if (!old.stored || !current.stored) continue;
-        forgetUnchanged(old.stored, current.stored, (name, raw) => {
-          try {
-            const key = prefix + name;
-            if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
-          } catch {
-            warnOnce();
-          }
+        forgetUnchanged(old.pending, current.pending, name => {
+          memory.delete(name);
+          writing.delete(name);
         });
+        for (const [source, area] of storageAreas) {
+          if (!old[source] || !current[source]) continue;
+          forgetUnchanged(old[source], current[source], (name, raw) => {
+            try {
+              const key = prefix + name;
+              const storage = globalThis[area];
+              if (storage.getItem(key) === raw) storage.removeItem(key);
+            } catch {
+              warnOnce();
+            }
+          });
+        }
       }
     },
     draft(clip, seg, range) {

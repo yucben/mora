@@ -6,8 +6,13 @@ const target = { id: 2, original_start_ms: 60000, original_end_ms: 63960, text: 
 const clip = { id: 'demo', source: 'Interview', segments: [target] };
 
 function resetStorage() {
+  mockStorage('localStorage');
+  mockStorage('sessionStorage');
+}
+
+function mockStorage(area) {
   const storage = new Map();
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  Object.defineProperty(globalThis, area, { configurable: true, value: {
     get length() { return storage.size; },
     key: i => [...storage.keys()][i],
     getItem: key => storage.get(key) ?? null,
@@ -15,6 +20,44 @@ function resetStorage() {
     removeItem: key => storage.delete(key),
   } });
 }
+
+test('editing before a storage event preserves both drafts and rechecks a stale choice', () => {
+  resetStorage();
+  const tab = studySession('library');
+  const editor = tab.openDraft(clip, target);
+  const other = studySession('library');
+  editor.edit('start');
+  other.saveDraft(clip, target, 'from another tab');
+  editor.edit('keep mine');
+  assert.equal(editor.other, 'from another tab');
+  assert.equal(other.draft(clip, target), 'from another tab');
+
+  const reopened = studySession('library').openDraft(clip, target);
+  assert.equal(reopened.text, 'keep mine');
+  assert.equal(reopened.other, 'from another tab');
+  other.saveDraft(clip, target, '');
+  reopened.resolve(true);
+  assert.equal(other.draft(clip, target), '');
+  assert.equal(reopened.other, '');
+  reopened.resolve(true);
+  assert.equal(other.draft(clip, target), 'keep mine');
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('conflicting drafts stay scoped to the library, clip and range through Trash cleanup', () => {
+  resetStorage();
+  const tab = studySession('library');
+  const range = { startMs: 50000, endMs: 65000 };
+  const editor = tab.openDraft(clip, target, range);
+  studySession('library').saveDraft(clip, target, 'shared', range);
+  editor.edit('conflicting');
+  assert.equal(studySession('library').openDraft(clip, target).text, '');
+  assert.equal(studySession('elsewhere').openDraft(clip, target, range).text, '');
+  const removed = new Set([clip.id]);
+  tab.forgetClips(removed, tab.snapshotClips(removed));
+  assert.equal(studySession('library').openDraft(clip, target, range).text, '');
+  assert.equal(sessionStorage.length, 0);
+});
 
 test('drafts and positions follow the same sentence across renumbering only', () => {
   resetStorage();
