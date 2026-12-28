@@ -64,6 +64,49 @@ def check_palette_actions(page, clips):
     expect(page.locator(".clip-row")).to_have_count(2)
 
 
+def check_pending_actions(page, clips):
+    item = page.get_by_test_id
+    path = clips / FIRST["id"] / "blindspots.md"
+    saved = path.read_bytes()
+    writes = []
+    pending = []
+    detail = page.url + "api/clips/" + SECOND["id"]
+
+    def watch(request):
+        if request.method == "DELETE" or (
+            request.method == "POST" and request.url.endswith(("/notes", "/slice", "/blindspots"))
+        ):
+            writes.append(request.url)
+
+    page.on("request", watch)
+    page.route(detail, pending.append)
+    item("blindspot-phrase-input").fill("uncommitted")
+    page.keyboard.press("Control+k")
+    with page.expect_request(detail):
+        page.locator(f'[data-command-id="clip-{SECOND["id"]}"]').click()
+    expect(item("stage-view-3")).to_have_attribute("inert", "")
+    page.keyboard.press("Control+s")
+    # Even a delayed handler that bypasses inert must not commit to the old clip.
+    item("blindspot-submit-btn").dispatch_event("click")
+    page.locator('[data-testid^="delete-blindspot-"]').first.dispatch_event("click")
+    pending.pop().fulfill(status=503, json={"error": "unavailable"})
+    expect(item("stage-view-3")).not_to_have_attribute("inert", "")
+    expect(item("blindspot-phrase-input")).to_have_value("uncommitted")
+    expect(item("blindspot-list")).to_contain_text(COMMENT)
+
+    item("stage-tab-1").click()
+    item("slice-title-input").fill("Edit on the first clip")
+    with page.expect_request(detail):
+        item("clip-item-" + SECOND["id"]).click()
+    expect(page.locator(".stage1-detail")).to_have_attribute("inert", "")
+    item("slice-form").evaluate("form => form.requestSubmit()")
+    pending.pop().continue_()
+    expect(item("active-clip-badge")).to_contain_text(SECOND["title"])
+    expect(item("slice-title-input")).to_be_editable()
+    assert not writes, writes
+    assert path.read_bytes() == saved
+
+
 def check_commands(page):
     by, press = page.get_by_test_id, page.keyboard.press
     search = by("cmd-palette-input")
@@ -172,6 +215,7 @@ def main():
         with session(driver, clips) as page:
             page.get_by_test_id("stage-tab-3").click()
             expect(page.get_by_test_id("blindspot-list")).to_contain_text(COMMENT)
+            check_pending_actions(page, clips)
     print("Keyboard navigation, palette actions and Blind Spot persistence passed.")
 
 

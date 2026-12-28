@@ -2592,8 +2592,16 @@ async function refreshTranscript(watch) {
   if (clip.transcript_complete) setStatus(t('transcription.finished'), 'ok');
 }
 
+// While the next clip opens, the old transcript and the slice form still
+// belong to the previous clip. Keep the library and Start button reachable.
+function syncClipEditors() {
+  const panel = dom.stageViewport.querySelector('[data-clip-editor]');
+  if (panel) panel.inert = Boolean(state.selection?.loading);
+}
+
 function renderProgress() {
   renderTranscription();
+  syncClipEditors();
   const waiting = Boolean(state.selection?.loading);
   const editor = document.getElementById('dictation-input');
   if (editor) editor.readOnly = waiting;
@@ -2826,6 +2834,7 @@ function renderStageContent() {
   else if (state.stage === 2) renderStage2();
   else if (state.stage === 3) renderStage3();
   else if (state.stage === 4) renderStage4();
+  syncClipEditors();
   if (state.stage === 2 || state.stage === 4) mountTranslation();
 
   if (prevChaptersScroll !== null) {
@@ -3287,7 +3296,9 @@ function renderStage1() {
   // Active Clip Detail: Segment timeline preview + Sub-Clip Slicer
   if (state.clip) {
     const segs = state.clip.segments || [];
-    const detail = el('div', { className: 'stage1-detail', hidden: !matchesLibrary(state.clip) });
+    const detail = el('div', {
+      className: 'stage1-detail', hidden: !matchesLibrary(state.clip), dataset: { clipEditor: '' },
+    });
 
     // Segment list panel (defaults to blind timestamps so Stage 1 never leaks Stage 2!)
     const segPanel = el('div', { className: 'panel' });
@@ -3468,7 +3479,7 @@ async function startBlindOnActiveClip() {
 }
 
 async function handleCreateSlice() {
-  if (!state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
+  if (state.selection?.loading || !state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
   const { sliceStartId: startId, sliceEndId: endId } = state;
   const number = id => state.clip.segments.findIndex(s => s.id === id) + 1;
   const title = state.sliceTitle.trim() || `${state.session.title(state.clip)} (#${number(startId)}-#${number(endId)})`;
@@ -4722,7 +4733,7 @@ function renderStage2Diff() {
 function renderStage3() {
   const root = el('section', {
     className: 'stage-container',
-    dataset: { testid: 'stage-view-3' },
+    dataset: { testid: 'stage-view-3', clipEditor: '' },
     onPointerdown: event => {
       if (!event.target.closest('#note-options, button, input, label, textarea, select, a')) {
         clearNoteSelection();
@@ -4905,6 +4916,7 @@ function updateSaveNoteButton() {
 }
 
 async function saveStudyNote() {
+  if (state.selection?.loading) return;
   const button = document.getElementById('save-note');
   const seg = currentSegment();
   if (!button || !seg || button.hasAttribute('aria-busy')) return;
@@ -5497,6 +5509,7 @@ function renderStage3Blindspots() {
 }
 
 async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
+  if (state.selection?.loading) return;
   const seg = currentSegment();
   if (!state.activeClipId || !seg) return;
   const phrase = phraseInput.value.trim();
@@ -5558,7 +5571,7 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
 }
 
 async function handleDeleteBlindspot(bsId) {
-  if (!state.activeClipId || !bsId) return;
+  if (state.selection?.loading || !state.activeClipId || !bsId) return;
   try {
     const clipId = state.activeClipId;
     const res = await api.deleteBlindspot(clipId, bsId);
