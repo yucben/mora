@@ -4631,6 +4631,14 @@ function renderStage2Diff() {
       })
     );
     box.appendChild(issueRow);
+    // For a long sentence the word-by-word comparison can push the editor
+    // off screen. Put the first correction next to the score in that case.
+    const editor = document.getElementById('dictation-input');
+    const first = issueRow.firstElementChild;
+    if (editor && first && first.getBoundingClientRect().bottom - editor.getBoundingClientRect().top >
+        dom.stageViewport.clientHeight) {
+      tokWrap.before(issueRow);
+    }
   }
 
   // Subtle accepted notes (contraction ok, proper noun ok, stutter cleaned)

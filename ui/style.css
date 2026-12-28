@@ -1334,8 +1334,14 @@ button.pill.is-accent { box-shadow: inset 0 0 0 1px var(--accent); }
   border-top: 1px solid var(--line);
 }
 
+.diff-issues-list:has(+ .diff-tokens) {
+  padding-top: 0;
+  border-top: 0;
+}
+
 .diff-issue-chip {
   display: inline-flex;
+  scroll-margin-block: 2px;
   align-items: center;
   max-width: 100%;
   gap: 6px;

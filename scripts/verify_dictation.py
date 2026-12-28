@@ -8,6 +8,12 @@ from playwright.sync_api import expect, sync_playwright
 from verify_e2e import CLIP_FIXTURES, SEG2_TEXT, create_fictional_clip
 from verify_notes import session
 
+LONG_SENTENCE = (
+    "We rehearse the opening lines until the whole room settles down and the children "
+    "who have been preparing for the event all week decide to take a walk near the "
+    "river together before they return to the village in the morning."
+)
+
 
 def verify(page):
     item = page.get_by_test_id
@@ -46,9 +52,13 @@ def verify(page):
     expect(tokens.nth(0).locator(".diff-strike")).to_have_text("really")
 
     item("next-seg-btn").click()
-    grade("We rehearse the opening lines until whole room settles down.")
+    grade(LONG_SENTENCE.replace("until the", "until").replace("near the", "near").replace("in the", "in"))
     expect(tokens.nth(2)).to_have_text("the")
     expect(tokens.nth(6)).to_have_text("+the")
+    expect(item("diff-output").locator(".diff-issue-chip")).to_have_count(3)
+    expect(item("diff-output").locator(".diff-issue-chip").first).to_be_in_viewport(ratio=1)
+    expect(item("diff-verdict")).to_be_in_viewport(ratio=1)
+    expect(field).to_be_in_viewport(ratio=1)
 
     item("next-seg-btn").click()
     grade("She's gone, but I read it.")
@@ -64,6 +74,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as driver:
         clips = Path(tmp) / "clips"
         clip = deepcopy(CLIP_FIXTURES[0])
+        clip["segments"][2]["text"] = LONG_SENTENCE
         clip["segments"][3]["text"] = "She's gone, but I'd read it."
         create_fictional_clip(clips, clip)
         with session(driver, clips) as page:
