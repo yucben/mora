@@ -296,6 +296,23 @@ def verify_pending_writes(page, base):
     expect(remote).to_have_value("Before close")
     expect(item("diff-output")).to_be_empty()
 
+    # A correct result that arrives after a peer edited the answer must
+    # neither clear that edit nor carry the old verdict across stages.
+    field.fill(answer)
+    expect(remote).to_have_value(answer)
+    pending = []
+    page.route("**/grade", pending.append, times=1)
+    with page.expect_request("**/grade"):
+        field.press("Enter")
+    remote.fill("New answer in peer")
+    expect(field).to_have_value("New answer in peer")
+    with page.expect_event("requestfinished", predicate=lambda r: r.url.endswith("/grade")):
+        pending.pop().continue_()
+    page.keyboard.press("Control+3")
+    page.keyboard.press("Control+2")
+    expect(field).to_have_value("New answer in peer")
+    expect(item("diff-output")).to_be_empty()
+
     lock()
     remote.fill("Close immediately")
     other.close()

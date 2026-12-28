@@ -781,7 +781,10 @@ mod tests {
             edit(Reviewing, Some("peer")),
             Err(CoreError::Conflict(_))
         ));
-        assert_eq!(lib.store.list_notes().unwrap(), [current.clone()]);
+        assert_eq!(
+            lib.store.list_notes().unwrap(),
+            std::slice::from_ref(&current)
+        );
         assert_eq!(edit(Mastered, None).unwrap(), current);
     }
 

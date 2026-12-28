@@ -60,6 +60,21 @@ def main():
             expect(spots).to_contain_text("Link it to meeting.")
             expect(spots.get_by_role("button")).to_have_count(1)
 
+            # A separate Enter after a palette command must still activate Delete.
+            remove = spots.get_by_role("button")
+            page.get_by_test_id("blindspot-submit-btn").press("Tab")
+            expect(remove).to_be_focused()
+            page.keyboard.press("Control+k")
+            page.get_by_test_id("cmd-palette-input").fill("0.7")
+            page.keyboard.press("Enter")
+            expect(page.get_by_test_id("speed-pill")).to_have_text("0.7x")
+            expect(remove).to_be_focused()
+            with page.expect_response(lambda r: r.request.method == "DELETE") as deleted:
+                page.keyboard.press("Enter")
+            assert deleted.value.ok
+            expect(remove).to_have_count(0)
+            assert "Link it to meeting." not in (clips / fixture["id"] / "blindspots.md").read_text(encoding="utf-8")
+
 
 if __name__ == "__main__":
     main()
