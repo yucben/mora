@@ -166,6 +166,16 @@ def exercise(playwright, exe, profile, restart):
                 test("blindspot-submit-btn").click()
             expect(test("blindspot-list")).to_contain_text("重启测试")
             if not restart:
+                # Hold Enter across the transition back to a focused Delete button.
+                remove = page.locator('[data-testid^="delete-blindspot-"]').first
+                remove.focus()
+                page.keyboard.press("Control+k")
+                test("cmd-palette-input").fill("1.0")
+                expect(page.locator('[data-command-id="speed-1"]')).to_have_attribute("aria-selected", "true")
+                page.keyboard.down("Enter")
+                expect(remove).to_be_focused()
+                page.keyboard.down("Enter")
+                page.keyboard.up("Enter")
                 # Reverse Tab used to focus Delete behind the open palette in WebView2.
                 page.keyboard.press("Control+k")
                 expect(test("cmd-palette-input")).to_be_focused()
