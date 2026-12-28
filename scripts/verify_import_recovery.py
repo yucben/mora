@@ -148,6 +148,19 @@ def expect_saved(page, root, downloads=1):
 def check_keyboard_and_codes(browser):
     with session(browser, existing=True) as (page, root, _):
         el = page.get_by_test_id
+        pending = []
+        page.route("**/api/import/probe", pending.append, times=1)
+        with page.expect_request("**/api/import/probe"):
+            probe(page)
+        el("slice-title-input").fill("Topic 1")
+        el("slice-start-select").select_option("2")
+        el("slice-start-select").focus()
+        pending.pop().fulfill(status=502, json={"error_code": "network"})
+        expect(el("yt-import-error")).to_be_visible()
+        expect(el("slice-start-select")).to_be_focused()
+        page.keyboard.press("ArrowDown")
+        expect(el("slice-title-input")).to_have_value("Topic 1")
+
         for url, code, zh, en in [
             ("https://youtu.be/short000001", "too_short", "10 秒", "10 seconds"),
             ("https://youtu.be/live0000001", "live", "直播", "live"),
@@ -189,17 +202,86 @@ def check_reload(browser):
         other.get_by_test_id("toggle-import-btn").click()
         prepare(other)
         (root / "download").touch()
-        save(page)
+        job_id = save(page)
         expect(page.locator("#yt-import-pct-label")).to_have_text("15%")
         other.get_by_test_id("yt-import-submit-btn").click()
         page.reload()
         for tab in (page, other):
             expect(tab.locator("#yt-import-pct-label")).to_have_text("15%")
             expect(tab.get_by_test_id("yt-title-input")).to_have_value("My interview")
+        assert len(submissions) == 1
+        # Replaying one delivery is idempotent. An operation cannot be
+        # reassigned to another library, source or set of import settings.
+        endpoint = submissions[0].url
+        body = submissions[0].post_data_json
+        assert body["operation_id"] == job_id
+        assert page.request.post(endpoint, data=body).json()["job_id"] == job_id
+        for change in [
+            {"library_key": "another-library"}, {"title": "Other"},
+            {"kind": "news"}, {"keep_video": False},
+            {"url": "https://youtu.be/studio00002", "video_id": "studio00002"},
+        ]:
+            assert page.request.post(endpoint, data={**body, **change}).status == 409, change
         (root / "download").unlink()
         for tab in (page, other):
             expect_saved(tab, root)
         assert len(submissions) == 1
+
+
+def check_submission_recovery(browser, fault):
+    with session(browser) as (page, root, _):
+        el = page.get_by_test_id
+        (root / "download").touch()
+        prepare(page)
+        submissions = []
+        page.on("request", lambda r: submissions.append(r) if r.url.endswith("/api/import/clip") else None)
+
+        def interrupt(route):
+            if fault != "before":
+                response = route.fetch()
+                assert response.status == 202
+            if fault == "early":
+                page.reload(wait_until="domcontentloaded")
+            else:
+                route.abort("connectionreset")
+
+        page.route("**/api/import/clip", interrupt, times=1)
+        el("yt-import-submit-btn").click()
+        if fault == "before":
+            expect(el("yt-import-submit-btn")).to_have_text("重试导入", timeout=8000)
+            assert not (root / "downloads").exists()
+            el("yt-import-submit-btn").click()
+        expect(page.locator("#yt-import-pct-label")).to_have_text("15%", timeout=10000)
+        expect(el("yt-import-error")).to_have_count(0)
+        expect(el("yt-title-input")).to_have_value("My interview")
+        expect(el("yt-kind-select")).to_have_value("interview")
+        expect(el("yt-keep-video")).to_be_checked()
+        (root / "download").unlink()
+        expect_saved(page, root)
+        assert len(submissions) == (2 if fault == "before" else 1)
+
+
+def check_finish_keyboard(browser, action):
+    with session(browser, existing=True) as (page, root, _):
+        (root / "download").touch()
+        save(page)
+        expect(page.locator("#yt-import-pct-label")).to_have_text("15%")
+        pending = []
+        page.route("**/api/clips", pending.append, times=1)
+        with page.expect_request("**/api/clips"):
+            (root / "download").unlink()
+        if action == "click":
+            page.get_by_test_id("start-blind-btn").click()
+        else:
+            page.keyboard.press(action)
+        expect(page.get_by_test_id("yt-import-progress")).to_be_visible()
+        expect(page.get_by_test_id("dictation-input")).to_have_count(0)
+        pending.pop().continue_()
+        if action == "Enter":
+            expect_saved(page, root)
+        else:
+            expect(page.get_by_test_id("dictation-input")).to_be_visible()
+        expect(page.locator("#topbar-clip-title")).to_have_text("My interview")
 
 
 def check_disconnect(browser, failures):
@@ -293,6 +375,10 @@ if __name__ == "__main__":
         browser = driver.chromium.launch(headless=True, executable_path=CHROME_BIN or None)
         try:
             check_keyboard_and_codes(browser)
+            for fault in ("lost", "early", "before"):
+                check_submission_recovery(browser, fault)
+            for action in ("Enter", "click", "Control+2"):
+                check_finish_keyboard(browser, action)
             check_reload(browser)
             for failures in (1, 3, 20):
                 check_disconnect(browser, failures)

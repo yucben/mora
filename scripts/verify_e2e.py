@@ -578,7 +578,11 @@ def verify_model_download(page, tmp_dir: Path) -> None:
 
     with page.expect_request("**/api/import/clip") as retry:
         submit.click()
-    assert retry.value.post_data_json == first.value.post_data_json
+    initial = first.value.post_data_json
+    repeated = retry.value.post_data_json
+    # A confirmed failure can be retried with the same settings as a new operation.
+    assert repeated.pop("operation_id") != initial.pop("operation_id")
+    assert repeated == initial
     expect(error).to_have_count(0)
 
 

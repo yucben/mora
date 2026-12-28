@@ -149,6 +149,8 @@ pub struct ProbeResult {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImportClipRequest {
     pub url: String,
+    pub library_key: Option<String>,
+    pub operation_id: Option<String>,
     pub start_sec: Option<f64>,
     pub end_sec: Option<f64>,
     pub video_id: Option<String>,
@@ -172,9 +174,21 @@ pub enum ImportJobStatus {
     Error,
 }
 
+/// Bind a client-generated job ID to a single, immutable import intent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportOptions {
+    library_key: String,
+    video_id: String,
+    title: String,
+    kind: String,
+    keep_video: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportJobSnapshot {
     pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ImportOptions>,
     pub clip_id: String,
     pub status: ImportJobStatus,
     pub stage: String,
@@ -185,6 +199,15 @@ pub struct ImportJobSnapshot {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCode>,
+}
+
+impl ImportJobSnapshot {
+    fn replay(&self, options: &ImportOptions) -> Result<Self, ImportError> {
+        if self.options.as_ref() != Some(options) {
+            return Err(ImportError::Conflict("Import settings changed".into()));
+        }
+        Ok(self.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,9 +408,37 @@ impl ImportManager {
         })
     }
 
-    pub fn start_import(&self, req: ImportClipRequest) -> Result<ImportJobSnapshot, ImportError> {
+    pub fn start_import(&self, mut req: ImportClipRequest) -> Result<ImportJobSnapshot, ImportError> {
         let reuse_only = req.reuse_only;
+        let library_key = req.library_key.take();
+        if library_key.as_ref().is_some_and(|key| *key != self.store.library_key()) {
+            return Err(ImportError::Conflict("study library changed".into()));
+        }
+        let operation_id = req.operation_id.take();
         let validated = validate_import_request(req)?;
+        // The browser records this ID before sending the request, so it can
+        // poll the same job even if the 202 response never reaches the page.
+        let operation = if let Some(id) = operation_id {
+            let valid = id.strip_prefix("web-").is_some_and(|s|
+                s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            let (Some(library_key), ImportScope::Whole { video_id, keep_video }) =
+                (library_key, &validated.scope) else {
+                return Err(ImportError::BadRequest("Expected a whole-video library import".into()));
+            };
+            if !valid || reuse_only {
+                return Err(ImportError::BadRequest("Invalid import operation".into()));
+            }
+            let options = ImportOptions {
+                library_key, video_id: video_id.clone(), title: validated.title.clone(),
+                kind: validated.kind.clone(), keep_video: *keep_video,
+            };
+            if let Some(existing) = self.get_job(&id) {
+                return existing.replay(&options);
+            }
+            Some((id, options))
+        } else {
+            None
+        };
         if let ImportScope::Whole { video_id, keep_video } = &validated.scope {
             if let Some(clip) = self.saved_video(video_id)? {
                 if *keep_video && !clip.youtube.as_ref().is_some_and(|y| y.has_video) {
@@ -395,6 +446,7 @@ impl ImportManager {
                 }
                 return Ok(ImportJobSnapshot {
                     job_id: String::new(),
+                    options: None,
                     clip_id: clip.id.to_string(),
                     status: ImportJobStatus::Done,
                     stage: "saved".into(),
@@ -411,7 +463,7 @@ impl ImportManager {
             return Err(ImportError::Conflict("video no longer saved".into()));
         }
 
-        self.launch(validated)
+        self.launch(validated, operation)
     }
 
     /// Attach to an active worker or continue its durable checkpoint after restart.
@@ -422,7 +474,7 @@ impl ImportManager {
             .ok_or_else(|| ImportError::BadRequest("Expected a saved transcription".into()))?;
         if clip.transcript_complete {
             return Ok(ImportJobSnapshot {
-                job_id: String::new(), clip_id: id.to_string(), status: ImportJobStatus::Done,
+                job_id: String::new(), options: None, clip_id: id.to_string(), status: ImportJobStatus::Done,
                 stage: "ready".into(), progress_pct: 100, published_batches: 0,
                 clip: Some(clip.to_meta(0)), error: None, error_code: None,
             });
@@ -437,12 +489,22 @@ impl ImportManager {
         self.launch(ValidatedImportRequest {
             clip_id: id, title: clip.title, url: source.url.clone(), kind: clip.kind, resume: true,
             scope: ImportScope::Whole { video_id: source.video_id.clone(), keep_video: source.has_video },
-        })
+        }, None)
     }
 
-    fn launch(&self, validated: ValidatedImportRequest) -> Result<ImportJobSnapshot, ImportError> {
+    fn launch(
+        &self,
+        validated: ValidatedImportRequest,
+        operation: Option<(String, ImportOptions)>,
+    ) -> Result<ImportJobSnapshot, ImportError> {
         let initial = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            // A simultaneous delivery may have won the race during the saved-source lookup.
+            if let Some((id, options)) = &operation {
+                if let Some(existing) = jobs.get(id) {
+                    return existing.replay(options);
+                }
+            }
             if !validated.resume && self.store.clip_dir(&validated.clip_id).exists() {
                 return Err(ImportError::Conflict(format!(
                     "clip '{}' already exists",
@@ -470,13 +532,18 @@ impl ImportManager {
                 }
             }
 
-            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-            // A tab may still be watching the first job of the previous host.
-            let started = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default().as_nanos();
-            let job_id = format!("imp-{:x}-{started:x}-{seq:x}", std::process::id());
+            let (job_id, options) = if let Some((id, options)) = operation {
+                (id, Some(options))
+            } else {
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                // A tab may still be watching the first job of the previous host.
+                let started = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default().as_nanos();
+                (format!("imp-{:x}-{started:x}-{seq:x}", std::process::id()), None)
+            };
             let snapshot = ImportJobSnapshot {
                 job_id: job_id.clone(),
+                options,
                 clip_id: validated.clip_id.as_str().to_string(),
                 status: ImportJobStatus::Running,
                 stage: "starting".to_string(),
@@ -1129,7 +1196,7 @@ mod tests {
         assert!(matches!(clean(), Err(ImportError::Busy(_))));
         drop(probe);
         manager.jobs.lock().unwrap().insert("id".into(), ImportJobSnapshot {
-            job_id: "id".into(), clip_id: "clip".into(), status: ImportJobStatus::Running,
+            job_id: "id".into(), options: None, clip_id: "clip".into(), status: ImportJobStatus::Running,
             stage: "starting".into(), progress_pct: 5, published_batches: 0, clip: None, error: None, error_code: None,
         });
         assert!(matches!(clean(), Err(ImportError::Busy(_))));
@@ -1148,6 +1215,8 @@ mod tests {
     fn valid_import_req() -> ImportClipRequest {
         ImportClipRequest {
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            library_key: None,
+            operation_id: None,
             start_sec: Some(30.0),
             end_sec: Some(90.0),
             video_id: None,

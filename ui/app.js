@@ -87,6 +87,7 @@ const state = {
     kind: 'podcast',
     submitting: false,
     autoSelect: false,
+    opening: null,
     error: null, // { key, code? } | null
     job: null, // { job_id, clip_id, status, stage, progress_pct, clip, error }
     pollTimer: null,
@@ -1631,6 +1632,12 @@ async function setStage(nextStage) {
     return;
   }
 
+  // An explicit start during the final index refresh belongs to the
+  // incoming clip. During download the current clip remains usable.
+  if (s === 2 && state.stage === 1 && state.ytImport.opening && state.ytImport.autoSelect) {
+    state.ytImport.opening.start = true;
+    return;
+  }
   pendingJump = null;
   if (state.stage === 1) state.ytImport.autoSelect = false;
   // Leaving Stage 4 stops chorusing & active recording
@@ -3455,6 +3462,7 @@ async function startBlindOnActiveClip() {
   if (queueStageForSelection(2, true)) return;
   const seg = currentSegment();
   if (!seg) return;
+  if (state.ytImport.opening) state.ytImport.opening.play = true;
   await setStage(2);
   if (state.stage === 2 && seg === currentSegment()) audio.replay();
 }
@@ -3896,7 +3904,9 @@ async function handleYoutubeProbe() {
     yt.probe = null;
     yt.error = youtubeFailure('stage1.ytErrProbeFailed', err.importFailure);
     if (state.stage === 1) {
+      const saved = captureEditableFocus();
       renderStageContent();
+      restoreEditableFocus(saved);
     }
   }
 }
@@ -3949,13 +3959,22 @@ function pendingYoutubeImport() {
   return null;
 }
 
-function rememberYoutubeImport(job, title) {
-  if (!state.libraryKey || !job.clip_id) return;
+function newYoutubeImport(title) {
   const { probe, kind, keepVideo } = state.ytImport;
+  if (!state.libraryKey || probe.saved) return null;
+  const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  // A reload may interrupt the POST before its 202 reaches this page.
+  // Choose the job ID up front, but leave the final clip identity to the host.
+  return {
+    job_id: 'web-' + hex(crypto.getRandomValues(new Uint8Array(16))),
+    clip_id: 'yt-full-' + hex(new TextEncoder().encode(probe.video_id)),
+    video_id: probe.video_id, title, kind, keepVideo, unconfirmed: true,
+  };
+}
+
+function rememberYoutubeImport(saved) {
   try {
-    localStorage.setItem(importStorageKey(), JSON.stringify({
-      job_id: job.job_id, clip_id: job.clip_id, video_id: probe.video_id, title, kind, keepVideo,
-    }));
+    localStorage.setItem(importStorageKey(), JSON.stringify(saved));
   } catch { /* Private profiles can disable storage. */ }
 }
 
@@ -3965,24 +3984,31 @@ function forgetYoutubeImport(job) {
   try { localStorage.removeItem(importStorageKey()); } catch {}
 }
 
+function savedYoutubeClipMatches(clip, saved) {
+  return clip.id === saved.clip_id && clip.youtube?.video_id === saved.video_id &&
+    clip.title === saved.title && clip.kind === saved.kind && clip.youtube.has_video === saved.keepVideo;
+}
+
 function restoreYoutubeImport() {
   const yt = state.ytImport;
   const saved = pendingYoutubeImport();
   if (!saved || yt.open || yt.job || yt.submitting || yt.probing) return;
-  if (state.clips.some(c => c.id === saved.clip_id && c.youtube?.video_id === saved.video_id)) {
+  if (state.clips.some(c => savedYoutubeClipMatches(c, saved))) {
     forgetYoutubeImport(saved);
     return;
   }
   watchYoutubeImport(saved, !state.clip && state.stage === 1);
 }
 
-function watchYoutubeImport(saved, autoSelect) {
-  const { job_id, clip_id, video_id, title, kind, keepVideo } = saved;
+function watchYoutubeImport(saved, autoSelect, preserveForm = false) {
+  const { job_id, clip_id, video_id, title, kind, keepVideo, unconfirmed } = saved;
   const url = 'https://youtu.be/' + video_id;
-  Object.assign(state.ytImport, {
+  if (!preserveForm) Object.assign(state.ytImport, {
     url, probedUrl: url, probe: { video_id, title }, title, kind, keepVideo,
-    job: { job_id, clip_id, status: 'running' }, open: true, autoSelect,
-    pollErrorCount: 0, error: null,
+  });
+  Object.assign(state.ytImport, {
+    job: { job_id, clip_id, status: 'running', unconfirmed }, open: true, autoSelect,
+    submitting: false, pollErrorCount: 0, error: null,
   });
   if (state.stage === 1) renderStageContent();
   void pollYoutubeImportJob(job_id);
@@ -3991,13 +4017,11 @@ function watchYoutubeImport(saved, autoSelect) {
 async function finalizeYoutubeImportDone(job, refreshedList = null) {
   stopYoutubeImportPoll();
   const yt = state.ytImport;
-  forgetYoutubeImport(yt.job);
-  yt.submitting = false;
-  yt.error = null;
-  yt.job = null;
-  yt.open = false;
-
-  yt.probe = null;
+  // The old selection is still visible while the library index is loading.
+  // Keep the panel in charge of Enter until we can hand off to the new row.
+  yt.submitting = true;
+  const opening = { start: false, play: false };
+  yt.opening = opening;
   const targetClipId = job?.clip?.id || job?.clip_id;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
   let refreshFailed = false;
@@ -4019,10 +4043,17 @@ async function finalizeYoutubeImportDone(job, refreshedList = null) {
   }
   state.clipLoadState = state.clips.length > 0 ? 'ready' : 'empty';
 
+  forgetYoutubeImport(yt.job);
+  Object.assign(yt, { submitting: false, error: null, job: null, open: false, probe: null });
   let openFailed = false;
   if (state.stage === 1 && targetClipId && yt.autoSelect) {
     const opened = await selectClip(targetClipId, { fromImport: true, transcriptionJob: job.published_batches ? job : null });
     openFailed = opened === false && yt.autoSelect;
+  }
+  if (yt.opening === opening) yt.opening = null;
+  if (opening.start && yt.autoSelect && state.stage === 1 && state.activeClipId === targetClipId && !openFailed) {
+    if (opening.play) await startBlindOnActiveClip();
+    else await setStage(2);
   }
   // Editing a slice can cancel auto-selection while details are loading.
   if (state.stage === 1 && (openFailed || !targetClipId || !yt.autoSelect)) {
@@ -4072,6 +4103,23 @@ function scheduleYoutubeImportPoll(jobId) {
   }, YT_POLL_INTERVAL_MS);
 }
 
+function youtubeImportTitle(yt) {
+  return youtubeTitle(yt.title) || youtubeTitle(yt.probe.title) || yt.probe.video_id;
+}
+
+function matchesYoutubeJob(expected, job) {
+  if (!expected.clip_id) return true;
+  const yt = state.ytImport;
+  if (job.job_id !== expected.job_id || job.clip_id !== expected.clip_id ||
+      (job.clip && job.clip.id !== expected.clip_id) ||
+      (job.clip?.youtube && job.clip.youtube.video_id !== yt.probe.video_id)) return false;
+  if (!expected.job_id.startsWith('web-')) return true;
+  const options = job.options;
+  return options?.library_key === state.libraryKey && options.video_id === yt.probe.video_id &&
+    options.title === youtubeImportTitle(yt) &&
+    options.kind === yt.kind && options.keep_video === yt.keepVideo;
+}
+
 async function pollYoutubeImportJob(jobId) {
   const yt = state.ytImport;
   const watched = yt.job;
@@ -4080,11 +4128,10 @@ async function pollYoutubeImportJob(jobId) {
   let missing = false;
   try {
     nextJob = await api.getYoutubeImportJob(jobId);
-    missing = watched.clip_id && (nextJob.job_id !== jobId || nextJob.clip_id !== watched.clip_id ||
-      (nextJob.clip && nextJob.clip.id !== watched.clip_id) ||
-      (nextJob.clip?.youtube && nextJob.clip.youtube.video_id !== yt.probe.video_id));
+    missing = !matchesYoutubeJob(watched, nextJob);
   } catch (err) {
-    missing = err.status === 404;
+    // A GET following an interrupted POST can arrive before the POST itself.
+    missing = err.status === 404 && (!watched.unconfirmed || yt.pollErrorCount >= 2);
   }
   if (yt.job !== watched) return;
 
@@ -4095,7 +4142,10 @@ async function pollYoutubeImportJob(jobId) {
       const list = await api.listClips().catch(() => null);
       if (yt.job !== watched) return;
       if (list?.library_key && list.library_key === state.libraryKey && Array.isArray(list.clips)) {
-        const clip = list.clips.find(c => c.id === watched.clip_id && c.youtube?.video_id === yt.probe.video_id);
+        const clip = list.clips.find(c => savedYoutubeClipMatches(c, {
+          clip_id: watched.clip_id, video_id: yt.probe.video_id,
+          title: youtubeImportTitle(yt), kind: yt.kind, keepVideo: yt.keepVideo,
+        }));
         if (clip) return finalizeYoutubeImportDone({ status: 'done', clip }, list);
         if (missing) return finalizeYoutubeImportError(null, { error_code: 'interrupted' });
       }
@@ -4123,7 +4173,7 @@ async function handleYoutubeImportSubmit(url) {
   const check = syncYoutubeUrl(url);
   if (!check.ok || check.url !== yt.probedUrl) return;
 
-  const clipTitle = youtubeTitle(yt.title) || youtubeTitle(yt.probe.title) || yt.probe.video_id;
+  const clipTitle = youtubeImportTitle(yt);
 
   // A second tab may have probed the same video before the first submitted it.
   // Reuse its job only if the form settings match.
@@ -4134,6 +4184,8 @@ async function handleYoutubeImportSubmit(url) {
     return;
   }
 
+  const operation = newYoutubeImport(clipTitle);
+  if (operation && !pending) rememberYoutubeImport(operation);
   stopYoutubeImportPoll();
   yt.submitting = true;
   yt.autoSelect = true;
@@ -4147,6 +4199,8 @@ async function handleYoutubeImportSubmit(url) {
 
   try {
     const job = await api.startYoutubeImport({
+      library_key: state.libraryKey,
+      operation_id: operation?.job_id,
       url: check.url,
       video_id: yt.probe.video_id,
       keep_video: yt.keepVideo,
@@ -4155,6 +4209,11 @@ async function handleYoutubeImportSubmit(url) {
       kind: yt.kind || 'podcast',
     });
 
+    if (operation && job.job_id && job.clip_id && !matchesYoutubeJob(operation, job)) {
+      watchYoutubeImport(operation, yt.autoSelect, true);
+      return;
+    }
+    if (operation && (!job.job_id || !job.clip_id)) forgetYoutubeImport(operation);
     yt.submitting = false;
     yt.job = job;
     yt.open = true;
@@ -4173,10 +4232,17 @@ async function handleYoutubeImportSubmit(url) {
       dom.stageViewport.querySelector('.import-progress')?.scrollIntoView({ block: 'nearest' });
     }
     if (job.job_id) {
-      rememberYoutubeImport(job, clipTitle);
+      if (operation && job.clip_id) rememberYoutubeImport({
+        ...operation, job_id: job.job_id, clip_id: job.clip_id, unconfirmed: false,
+      });
       scheduleYoutubeImportPoll(job.job_id);
     }
   } catch (err) {
+    if (operation && !err.status) {
+      watchYoutubeImport(operation, yt.autoSelect, true);
+      return;
+    }
+    if (operation) forgetYoutubeImport(operation);
     finalizeYoutubeImportError(null, err.importFailure);
   }
 }
@@ -6585,7 +6651,7 @@ function bindGlobalKeyboard() {
     if (state.stage === 1 && !ctrlOrMeta && !e.altKey) {
       // A re-render during lookup removes the focused button. Don't let
       // another Enter, including key repeat, start the previously selected clip.
-      if (e.key === 'Enter' && state.ytImport.open) {
+      if (e.key === 'Enter' && (state.ytImport.open || dom.stageViewport.querySelector('.import-panel'))) {
         if (e.repeat && e.target?.closest?.('.import-panel')) e.preventDefault();
         if (e.target === document.body) return;
       }
