@@ -16,7 +16,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 pub use study_core::model::ChapterInfo;
 use study_core::model::{ClipId, ClipMeta, CoreError};
 use study_core::store::ClipStore;
@@ -455,6 +455,9 @@ impl ImportManager {
                         if validated.resume {
                             return Ok(existing.clone());
                         }
+                        if matches!(validated.scope, ImportScope::Whole { .. }) {
+                            return Err(ImportError::Busy("This video is already being imported".into()));
+                        }
                         return Err(ImportError::Conflict(format!(
                             "an import job is already running for clip '{}'",
                             validated.clip_id.as_str()
@@ -468,7 +471,10 @@ impl ImportManager {
             }
 
             let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-            let job_id = format!("imp-{seq}");
+            // A tab may still be watching the first job of the previous host.
+            let started = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default().as_nanos();
+            let job_id = format!("imp-{:x}-{started:x}-{seq:x}", std::process::id());
             let snapshot = ImportJobSnapshot {
                 job_id: job_id.clone(),
                 clip_id: validated.clip_id.as_str().to_string(),
@@ -895,7 +901,32 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
         return Err("YouTube URL must include a non-empty path or query".to_string());
     }
 
-    Ok(format!("https://{host}{after_host}"))
+    let url = format!("https://{host}{after_host}");
+    // Parse structure before decoding. Decode only the video ID, once, so
+    // probe, saved-source lookup and import agree with the worker's parse_qs.
+    let slug = extract_video_slug(&url);
+    if slug.contains('%') {
+        let id = decode_video_id(&slug).ok_or("invalid encoded YouTube video ID")?;
+        return Ok(format!("https://www.youtube.com/watch?v={id}"));
+    }
+    Ok(url)
+}
+
+fn decode_video_id(raw: &str) -> Option<String> {
+    let mut chars = raw.chars();
+    let mut id = String::new();
+    while let Some(ch) = chars.next() {
+        let decoded = if ch == '%' {
+            char::from_u32(chars.next()?.to_digit(16)? * 16 + chars.next()?.to_digit(16)?)?
+        } else {
+            ch
+        };
+        if !decoded.is_ascii_alphanumeric() && !matches!(decoded, '-' | '_') {
+            return None;
+        }
+        id.push(decoded);
+    }
+    Some(id)
 }
 
 fn validate_import_request(req: ImportClipRequest) -> Result<ValidatedImportRequest, ImportError> {
@@ -1002,17 +1033,17 @@ fn extract_video_slug(url: &str) -> String {
 
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if host.eq_ignore_ascii_case("youtu.be") {
-        if let Some(first) = segments.first() {
-            return (*first).to_string();
-        }
+        return if segments.len() == 1 { segments[0].into() } else { String::new() };
     }
     if segments.len() >= 2 && matches!(segments[0], "shorts" | "embed" | "live" | "v") {
         return segments[1].to_string();
     }
     if segments.first() == Some(&"watch") {
         for pair in query.split('&') {
-            if let Some(("v", v)) = pair.split_once('=') {
-                return v.to_string();
+            if let Some(("v" | "%76", v)) = pair.split_once('=') {
+                if !v.is_empty() {
+                    return v.to_string();
+                }
             }
         }
     }
@@ -1272,6 +1303,20 @@ mod tests {
             "https://www.youtube.com/watch?t=3000&v=-Ab_cd12345#t=1"
         )).unwrap();
         assert_eq!(original.clip_id, second.clip_id);
+        for url in [
+            "https://www.youtube.com/watch?v=%2DAb%5Fcd1234%35&t=1",
+            "https://youtu.be/-Ab_cd1234%35",
+            "https://youtube.com/shorts/-Ab_cd1234%35",
+        ] {
+            let mut request = whole(url);
+            request.video_id = Some("-Ab_cd12345".into());
+            let encoded = validate_import_request(request).unwrap();
+            assert_eq!(encoded.clip_id, original.clip_id);
+            assert_eq!(extract_video_slug(&encoded.url), "-Ab_cd12345");
+        }
+        for bad in ["abc%2Fdef", "abc%26def", "abc%252Ddef", "abc%3", "abc%zz"] {
+            assert!(validate_import_request(whole(&format!("https://youtube.com/watch?v={bad}"))).is_err());
+        }
         for alias in ["-ab_cd12345", "-Ab-cd12345", "_Ab_cd12345"] {
             let req = whole(&format!("https://youtube.com/shorts/{alias}"));
             assert_ne!(original.clip_id, validate_import_request(req).unwrap().clip_id);
