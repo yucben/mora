@@ -50,11 +50,14 @@ export async function showCoachSettings(dialog, { el, apiJson, onSave }) {
     className: 'btn btn-primary', text: label('保存设置', 'Save settings'),
     dataset: { testid: 'coach-save' },
     onClick: async () => {
-      save.disabled = true;
       const config = {
         endpoint: endpoint.value.trim(), model: model.value.trim(), api_key: key.value.trim(),
         language: language.value, enabled: enabled.checked,
       };
+      // A blank key reuses the current session. Avoid remounting the lesson and losing replies.
+      if (!config.api_key && config.endpoint === settings.endpoint && config.model === settings.model &&
+          config.language === settings.language && config.enabled === settings.enabled) return close();
+      save.disabled = true;
       try {
         await apiJson('/api/coach', { method: 'PUT', body: JSON.stringify(config) });
         if (body.isConnected) close();

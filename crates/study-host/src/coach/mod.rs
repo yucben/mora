@@ -16,6 +16,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use study_core::{
+    context::SentenceContext,
     cues::DeepCoach,
     model::{ClipId, Segment},
 };
@@ -146,6 +147,14 @@ impl Coach {
     }
 }
 
+fn lesson_key(id: &ClipId, context: &SentenceContext, language: &str) -> String {
+    let identity = json!(["v1", id.as_str(), context, language]);
+    Sha256::digest(identity.to_string().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 pub fn respond(
     ctx: &AppContext,
     id: ClipId,
@@ -166,11 +175,7 @@ pub fn respond(
         Ok(c) => c,
         Err(e) => return HttpResponse::from_core_error(e),
     };
-    let identity = json!(["v1", id.as_str(), context, settings.language]);
-    let key = Sha256::digest(identity.to_string().as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let key = lesson_key(&id, &context, &settings.language);
     let cache = match ctx.store.lesson_cache(&id, &key) {
         Ok(cache) => cache,
         Err(e) => return HttpResponse::from_core_error(e),
@@ -189,12 +194,23 @@ pub fn respond(
             Err(()) => failed(),
         };
     }
+    // Both teaching languages target Simplified Chinese for the translation.
+    // Borrow just that field, never the explanation or its readiness state.
+    let other_translation = || {
+        let other = if settings.language == "zh" { "en" } else { "zh" };
+        let other_key = lesson_key(&id, &context, other);
+        let cache = ctx.store.lesson_cache(&id, &other_key).ok()?;
+        cache.load().ok()?.map(|lesson| lesson.translation)
+    };
     if generate && lesson.is_none() {
         let result = ctx.online.shared(&key, || {
             if cache.load().map_err(|_| ())?.is_some() {
                 return Ok(());
             }
-            let generated = lesson::generate(&settings, &context)?;
+            let mut generated = lesson::generate(&settings, &context)?;
+            if let Some(saved) = other_translation() {
+                generated.translation = saved;
+            }
             cache.save(seg_id, &context, generated).map_err(|_| ())
         });
         if result.is_err() {
@@ -225,7 +241,8 @@ pub fn respond(
         data["examples"] = json!(lesson.examples);
         data["explanations"] = json!(lesson.sections());
     } else {
-        data["translation"] = json!(ctx.store.context_translation(&clip, seg_id, &context));
+        let translation = ctx.store.context_translation(&clip, seg_id, &context);
+        data["translation"] = json!(translation.or_else(other_translation));
     }
     data["context"] = json!(context);
     HttpResponse::json(200, &data)

@@ -20,9 +20,19 @@ pub enum ReviewStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerSelection {
+    pub text: String,
+    pub segment_id: u32,
+    pub example: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteAnswer {
     pub question: String,
     pub answer: String,
+    // Older notes and questions about the whole sentence have no selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<AnswerSelection>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -588,7 +598,15 @@ mod tests {
             selected_text: "running late".into(),
             omit_translation: true,
             explanations: vec!["快迟到了".into()],
-            answers: vec![NoteAnswer { question: "跑步？".into(), answer: "表示迟到。".into() }],
+            answers: vec![NoteAnswer {
+                question: "跑步？".into(),
+                answer: "表示迟到。".into(),
+                selection: Some(AnswerSelection {
+                    text: "running".into(),
+                    segment_id: 2,
+                    example: false,
+                }),
+            }],
             comment: "记住搭配".into(),
             ..NoteDraft::default()
         };

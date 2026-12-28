@@ -1,4 +1,5 @@
 import { t } from './i18n.js';
+import { questionLabel } from './questions.js';
 
 // Keep review independent of the current clip. All note text, drafts and audio
 // belong to this opening of the dialog and leave the DOM when it closes.
@@ -180,9 +181,9 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
     for (const text of note.explanations || []) {
       card.append(el('div', { dataset: { testid: 'note-explanation' }, text }));
     }
-    for (const { question, answer } of note.answers || []) {
+    for (const { question, answer, selection } of note.answers || []) {
       card.append(el('div', { dataset: { testid: 'note-answer' } }, [
-        el('strong', { text: question }), ' ', answer,
+        el('strong', { text: questionLabel(question, selection) }), ' ', answer,
       ]));
     }
     card.append(

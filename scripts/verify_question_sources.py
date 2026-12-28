@@ -84,6 +84,7 @@ def verify(driver, clips, gateway):
         assert note["sentence"] == question["sentence"]
         assert note["translation"] == fixture["segments"][0]["translation"]
         assert len(note["answers"]) == 1 and note["answers"][0]["question"] == question["question"]
+        assert note["answers"][0]["selection"] == dict(text="late", segment_id=2, example=False)
         wav = page.request.get(page.url + "api/notes/" + note["id"] + "/audio.wav")
         with wave.open(io.BytesIO(wav.body())) as excerpt, \
                 wave.open(str(clips / fixture["id"] / "audio.wav")) as original:
@@ -107,7 +108,49 @@ def verify(driver, clips, gateway):
         expect(by_id("question-answer")).to_have_count(1)
         follow_up = [call for call in gateway.calls if "question" in call][-1]
         assert follow_up["selection"] == questions[0]["selection"] and not follow_up["history"]
-        print("PASS dictionary, live follow-up, repeated neighbors, split sentence, saved audio and locale switch")
+
+        # An unchanged Save must be as harmless as closing the settings.
+        by_id("note-options").click()
+        by_id("include-answer").check()
+        draft = "Can you explain that another way?"
+        field.fill(draft)
+        field.press("Control+s")
+        by_id("coach-settings").click()
+        by_id("coach-save").click()
+        expect(by_id("coach-save")).to_be_hidden()
+        expect(field).to_have_value(draft)
+        expect(by_id("include-answer")).to_be_checked()
+        expect(by_id("question-selection")).to_contain_text("running")
+        assert len(page.request.get(page.url + "api/notes").json()["notes"]) == 1
+        field.press("Enter")
+        expect(by_id("question-answer")).to_have_count(2)
+        turns = [c for c in gateway.calls if "question" in c]
+        assert turns[-1]["history"] == [
+            dict(question=follow_up["question"], answer=by_id("question-answer").first.inner_text())
+        ]
+
+        # Two identical prompts need separate targets even after saving the whole sentence.
+        select_text(block, "late")
+        by_id("ask-grammar").click()
+        expect(by_id("question-answer")).to_have_count(3)
+        by_id("question-selection").click()
+        by_id("include-answer").last.check()
+        with page.expect_response("**/segments/73/notes") as saved:
+            by_id("save-note-btn").click()
+        whole = saved.value.json()
+        assert whole["selected_text"] == whole["sentence"] == "We were running late."
+        assert [reply["question"] for reply in whole["answers"]] == [follow_up["question"]] * 2
+        assert [reply["selection"] for reply in whole["answers"]] == [
+            dict(text=word, segment_id=73, example=False) for word in ("running", "late")
+        ]
+
+    with session(driver, clips) as page:
+        page.get_by_test_id("open-notes-btn").click()
+        saved = page.locator(f'[data-note-id="{whole["id"]}"]')
+        expect(saved.get_by_test_id("note-answer").locator("strong")).to_have_text([
+            f'“{word}” · {follow_up["question"]}' for word in ("running", "late")
+        ])
+        print("PASS dictionary, settings, scoped history, offline answer labels, repeated neighbors and audio")
 
 
 def main():
