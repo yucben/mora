@@ -127,6 +127,12 @@ def verify_tabs(page, base):
     other.keyboard.press("Alt+ArrowLeft")
     expect(field).to_have_value("There was a crowd")
 
+    dialogs = []
+
+    def accept_reload(dialog):
+        dialogs.append(dialog.type)
+        dialog.accept()
+
     # A committed edit arrives while the other tab's IME is composing.
     for keep in (True, False):
         field.dispatch_event("compositionstart")
@@ -135,7 +141,21 @@ def verify_tabs(page, base):
         other.wait_for_function("""() => Object.values(localStorage).includes(JSON.stringify('Other tab'))""")
         field.dispatch_event("compositionend")
         expect(item("draft-other")).to_have_text("Other tab")
+        if keep:
+            page.keyboard.press("Alt+ArrowRight")
+            expect(item("draft-conflict")).to_be_hidden()
+        page.on("dialog", accept_reload)
         page.reload(wait_until="networkidle")
+        page.remove_listener("dialog", accept_reload)
+        assert dialogs == ["beforeunload"]
+        dialogs.clear()
+        if keep:
+            field.press("End")
+            with page.expect_event("dialog") as leaving:
+                page.close(run_before_unload=True)
+            assert leaving.value.type == "beforeunload"
+            leaving.value.dismiss()
+            page.keyboard.press("Alt+ArrowLeft")
         expect(field).to_have_value("This tab")
         expect(item("draft-other")).to_have_text("Other tab")
         field.press("Tab")
@@ -153,7 +173,9 @@ def verify_tabs(page, base):
     other.close()
     field.press("End")
     field.press("Space")
+    page.on("dialog", accept_reload)
     page.reload(wait_until="networkidle")
+    assert not dialogs
     expect(field).to_have_value("New round ")
 
 

@@ -1,7 +1,34 @@
+// A tab can have unresolved edits in several segments or libraries.
+const studyPrefix = 'mora.study.v1.';
+const conflicts = new Set();
+
+function warnBeforeLeaving(event) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+
+function trackConflict(key, unresolved) {
+  if (!key || !globalThis.window || conflicts.has(key) === unresolved) return;
+  if (unresolved) conflicts.add(key);
+  else conflicts.delete(key);
+  if (conflicts.size) window.addEventListener('beforeunload', warnBeforeLeaving);
+  else window.removeEventListener('beforeunload', warnBeforeLeaving);
+}
+
+// A reload can restore a different sentence or library from the one with the conflict.
+if (globalThis.window) {
+  try {
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      if (key?.startsWith(studyPrefix) && key.includes('.draft.')) trackConflict(key, true);
+    }
+  } catch { /* Session storage may be disabled. */ }
+}
+
 // Keep positions, drafts and display preferences in the current web profile.
 // A library can be switched without changing the desktop WebView origin.
 export function studySession(libraryKey, onWriteFailure) {
-  const prefix = libraryKey ? 'mora.study.v1.' + libraryKey + '.' : null;
+  const prefix = libraryKey ? studyPrefix + libraryKey + '.' : null;
   const memory = new Map();
   const writing = new Map();
   const storageAreas = [['stored', 'localStorage'], ['tab', 'sessionStorage']];
@@ -89,6 +116,7 @@ export function studySession(libraryKey, onWriteFailure) {
     function hold(current) {
       other = current;
       memory.set(name, text);
+      trackConflict(key, true);
       if (key) {
         try { sessionStorage.setItem(key, text); } catch { warnOnce(); }
       }
@@ -98,6 +126,7 @@ export function studySession(libraryKey, onWriteFailure) {
       text = base = current;
       memory.delete(name);
       if (key && (other !== null || local != null)) {
+        trackConflict(key, false);
         try { sessionStorage.removeItem(key); } catch { warnOnce(); }
         local = null;
       }
@@ -296,6 +325,7 @@ export function studySession(libraryKey, onWriteFailure) {
         forgetUnchanged(old.pending, current.pending, name => {
           memory.delete(name);
           writing.delete(name);
+          trackConflict(prefix + name, false);
         });
         for (const [source, area] of storageAreas) {
           if (!old[source] || !current[source]) continue;
@@ -303,7 +333,9 @@ export function studySession(libraryKey, onWriteFailure) {
             try {
               const key = prefix + name;
               const storage = globalThis[area];
-              if (storage.getItem(key) === raw) storage.removeItem(key);
+              if (storage.getItem(key) !== raw) return;
+              storage.removeItem(key);
+              if (source === 'tab') trackConflict(key, false);
             } catch {
               warnOnce();
             }
