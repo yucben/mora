@@ -641,7 +641,7 @@ class AudioEngine {
 
   async playFrom(offsetSec = 0) {
     const seg = currentSegment();
-    if (!state.activeClipId || !seg || isCapturingAudio()) return;
+    if (!state.activeClipId || !seg || isCapturingAudio() || pendingClipOpen()) return;
     // Manual play, seek and rewind all supersede a pending speaking gap.
     if (state.chorusing.enabled) cancelChorusingTimer('playing');
     this.stopSelf();
@@ -668,7 +668,7 @@ class AudioEngine {
         syncTransportUi();
       }
     }
-    if (seq !== this.playSeq || !buffer || dom.notesDialog.open || dom.settings.open) return;
+    if (seq !== this.playSeq || !buffer || pendingClipOpen() || dom.notesDialog.open || dom.settings.open) return;
 
     const clamped = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.02), offsetSec));
     const src = ctx.createBufferSource();
@@ -706,6 +706,7 @@ class AudioEngine {
   }
 
   async replay(passage = null) {
+    if (pendingClipOpen()) return;
     this.passage = passage;
     await this.playFrom(0);
   }
@@ -722,7 +723,7 @@ class AudioEngine {
   }
 
   async playSelf(buffer) {
-    if (!buffer) return;
+    if (!buffer || pendingClipOpen()) return;
     cancelChorusingTimer();
     this.stopNative(false);
     this.stopSelf();
@@ -1405,6 +1406,7 @@ function practiceRange(range, jumpMs = null) {
 }
 
 function seekPreview(targetMs) {
+  if (pendingClipOpen()) return;
   pendingJump = null;
   state.ytImport.autoSelect = false;
   const clip = state.clip;
@@ -1456,7 +1458,7 @@ function rangeForm(clip) {
   function edit(index) {
     pendingJump = null;
     renderTranscription();
-    state.ytImport.autoSelect = false;
+    keepEditingClip();
     preset.value = String(index);
     state.rangeEdit = { start: start.value, end: end.value, index };
   }
@@ -1506,10 +1508,27 @@ function rememberPosition() {
   }
 }
 
+// An auto-selected import is already opening while its library index refreshes.
+// During download, or after opting out of auto-selection, keep the old clip usable.
+function pendingClipOpen() {
+  if (state.selection?.loading) return state.selection;
+  return state.ytImport.autoSelect ? state.ytImport.opening : null;
+}
+
+// Editing an existing slice takes priority over an automatic import handoff.
+// It must not cancel a clip the learner explicitly chose.
+function keepEditingClip() {
+  if (!state.ytImport.autoSelect) return;
+  const opening = pendingClipOpen();
+  state.ytImport.autoSelect = false;
+  if (opening?.fromImport) state.selection = null;
+  if (opening) renderProgress();
+}
+
 async function selectClip(clipId, opts = {}) {
   if (opts.fromImport && !state.ytImport.autoSelect) return;
   pendingJump = null;
-  const selection = { clipId, loading: true };
+  const selection = { clipId, loading: true, fromImport: opts.fromImport, requested: opts.requested };
   state.selection = selection;
   renderProgress();
   if (!opts.fromImport) state.ytImport.autoSelect = false;
@@ -1530,7 +1549,7 @@ async function selectClip(clipId, opts = {}) {
     // An imported clip can open even when both library list requests failed.
     useStudyLibrary(data.library_key);
     if (opts.fromImport) state.stage1RevealText = false;
-    // Playback of the previous clip can start while its replacement loads.
+    // Clear any previous buffer before switching the active clip.
     audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
@@ -1632,12 +1651,6 @@ async function setStage(nextStage) {
     return;
   }
 
-  // An explicit start during the final index refresh belongs to the
-  // incoming clip. During download the current clip remains usable.
-  if (s === 2 && state.stage === 1 && state.ytImport.opening && state.ytImport.autoSelect) {
-    state.ytImport.opening.start = true;
-    return;
-  }
   pendingJump = null;
   if (state.stage === 1) state.ytImport.autoSelect = false;
   // Leaving Stage 4 stops chorusing & active recording
@@ -1670,6 +1683,7 @@ async function setStage(nextStage) {
 }
 
 async function goToSegment(nextIdx, opts = {}) {
+  if (pendingClipOpen()) return;
   const segs = state.clip?.segments || [];
   if (segs.length === 0) return;
   pendingJump = null;
@@ -1738,7 +1752,7 @@ async function onActiveSegmentChanged(opts = {}) {
 
   await loadStageResources();
 
-  if (opts.autoPlay && seg === currentSegment() && !state.selection?.loading) {
+  if (opts.autoPlay && seg === currentSegment() && !pendingClipOpen()) {
     await audio.replay();
   }
 }
@@ -2174,6 +2188,7 @@ async function toggleChorusing() {
     audio.stopNative();
     return;
   }
+  if (pendingClipOpen()) return;
   state.chorusing.enabled = true;
   await audio.playFrom(0);
 }
@@ -2242,7 +2257,7 @@ async function toggleRecording() {
   }
 
   // Start recording
-  if (rec.status !== 'idle' || document.hidden) return;
+  if (rec.status !== 'idle' || document.hidden || pendingClipOpen()) return;
   // Invalidate in-flight playback before the first device or permission wait.
   stopChorusing();
   audio.stopAll(false);
@@ -2292,7 +2307,7 @@ async function toggleRecording() {
 }
 
 async function playSelfRecording() {
-  if (state.stage !== 4 || isCapturingAudio()) return;
+  if (state.stage !== 4 || isCapturingAudio() || pendingClipOpen()) return;
   if (!state.recording.buffer) {
     setStatus(t('status.noRecording'), 'info', 2400);
     return;
@@ -2467,9 +2482,24 @@ function handleLocaleToggle() {
 }
 
 function syncTransportUi() {
-  dom.playToggleBtn.disabled = isCapturingAudio();
+  const waiting = Boolean(pendingClipOpen());
+  const capturing = isCapturingAudio();
+  dom.playToggleBtn.disabled = capturing || (waiting && !audio.wantsPlayback);
   dom.playToggleBtn.setAttribute('aria-label', audio.wantsPlayback ? t('waveform.pause') : t('waveform.play'));
   dom.playToggleBtn.classList.toggle('is-playing', audio.wantsPlayback);
+  dom.prevSegBtn.disabled = dom.nextSegBtn.disabled = waiting;
+  dom.waveformWrap.setAttribute('aria-disabled', String(waiting));
+  for (const button of document.querySelectorAll('[data-testid="play-sentence"], #play-selection, #play-native-btn')) {
+    button.disabled = waiting || capturing;
+  }
+  const record = document.getElementById('record-btn');
+  if (record) {
+    const rec = state.recording;
+    record.disabled = rec.status === 'starting' || rec.status === 'analyzing' || (waiting && rec.status !== 'recording');
+    document.getElementById('playback-self-btn').disabled = waiting || capturing || !rec.buffer;
+    document.getElementById('chorusing-toggle').disabled = capturing || (waiting && !state.chorusing.enabled);
+  }
+  if (state.palette.open) syncPaletteTransport();
 }
 
 // Transcription follows the active source independently of the import panel.
@@ -2596,18 +2626,21 @@ async function refreshTranscript(watch) {
 // belong to the previous clip. Keep the library and Start button reachable.
 function syncClipEditors() {
   const panel = dom.stageViewport.querySelector('[data-clip-editor]');
-  if (panel) panel.inert = Boolean(state.selection?.loading);
+  if (panel) panel.inert = Boolean(state.selection?.loading && !state.selection.fromImport);
+  const submit = panel?.querySelector('[data-testid="slice-submit-btn"]');
+  if (submit) submit.disabled = Boolean(pendingClipOpen()) || submit.hasAttribute('data-transcribing');
 }
 
 function renderProgress() {
   renderTranscription();
   syncClipEditors();
-  const waiting = Boolean(state.selection?.loading);
+  syncTransportUi();
+  const opening = pendingClipOpen();
   const editor = document.getElementById('dictation-input');
-  if (editor) editor.readOnly = waiting;
+  if (editor) editor.readOnly = Boolean(opening);
   const start = document.querySelector('[data-testid="start-blind-btn"]');
   if (start) {
-    const busy = waiting && state.selection.requested?.autoPlay;
+    const busy = opening?.requested?.autoPlay;
     start.setAttribute('aria-busy', String(Boolean(busy)));
     start.textContent = t(busy ? 'topbar.loadingClips' : 'stage1.startBlindBtn');
   }
@@ -2616,14 +2649,14 @@ function renderProgress() {
   if (dom.progress.hidden) return;
   const key = progress?.keys[segmentIdx];
   dom.completionLabel.textContent = t('progress.complete');
-  dom.completion.disabled = !key || Boolean(state.progressWrite || state.selection?.loading);
+  dom.completion.disabled = !key || Boolean(state.progressWrite || opening);
   dom.completion.checked = Boolean(progress?.marks[key]?.includes(stageNames[stage]));
   dom.stageCount.textContent = key ? formatProgress(progress, stage) : t('progress.unavailable');
 }
 
 async function changeProgress() {
   const { clip, progress, segmentIdx, stage } = state;
-  if (state.progressWrite || state.selection?.loading || !clip || !progress) return renderProgress();
+  if (state.progressWrite || pendingClipOpen() || !clip || !progress) return renderProgress();
   const change = {
     library_key: progress.library_key,
     key: progress.keys[segmentIdx],
@@ -2697,7 +2730,6 @@ function updateShellHeaderAndTelemetry() {
   });
 
   dom.speedPill.textContent = `${state.speed.toFixed(1)}x`;
-  syncTransportUi();
 
   // Position and speed are already visible in the player.
   const modeTag =
@@ -3363,7 +3395,7 @@ function renderStage1() {
     slicePanel.appendChild(el('h3', { className: 'section-title', text: t('stage1.sliceHeading') }));
 
     function updateSlicePreview() {
-      state.ytImport.autoSelect = false;
+      keepEditingClip();
       state.previewSlice = true;
       // Both selects are rebuilt. Keep the next arrow key in the same field.
       const focus = captureEditableFocus();
@@ -3418,7 +3450,7 @@ function renderStage1() {
       placeholder: t('stage1.sliceTitlePlaceholder', { title: state.session.title(state.clip) }),
       value: state.sliceTitle,
       onInput: (e) => {
-        state.ytImport.autoSelect = false;
+        keepEditingClip();
         state.sliceTitle = e.target.value;
       },
     });
@@ -3445,7 +3477,7 @@ function renderStage1() {
         el('button', {
           type: 'submit',
           className: 'btn',
-          dataset: { testid: 'slice-submit-btn' },
+          dataset: { testid: 'slice-submit-btn', transcribing: pending ? '' : null },
           disabled: pending,
           text: t(pending ? 'stage1.slicePending' : 'stage1.sliceSubmit'),
         }),
@@ -3463,8 +3495,9 @@ function renderStage1() {
 // Opening an uncached waveform can take longer than the next click. Keep the
 // intent on this request so a failure or a new selection cannot inherit it.
 function queueStageForSelection(stage, autoPlay = false) {
-  if (state.stage !== 1 || !state.selection?.loading) return false;
-  state.selection.requested = { stage, autoPlay };
+  const opening = pendingClipOpen();
+  if (!opening) return false;
+  if (opening.requested?.stage !== stage || autoPlay) opening.requested = { stage, autoPlay };
   renderProgress();
   return true;
 }
@@ -3473,13 +3506,12 @@ async function startBlindOnActiveClip() {
   if (queueStageForSelection(2, true)) return;
   const seg = currentSegment();
   if (!seg) return;
-  if (state.ytImport.opening) state.ytImport.opening.play = true;
   await setStage(2);
   if (state.stage === 2 && seg === currentSegment()) audio.replay();
 }
 
 async function handleCreateSlice() {
-  if (state.selection?.loading || !state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
+  if (pendingClipOpen() || !state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
   const { sliceStartId: startId, sliceEndId: endId } = state;
   const number = id => state.clip.segments.findIndex(s => s.id === id) + 1;
   const title = state.sliceTitle.trim() || `${state.session.title(state.clip)} (#${number(startId)}-#${number(endId)})`;
@@ -4031,8 +4063,9 @@ async function finalizeYoutubeImportDone(job, refreshedList = null) {
   // The old selection is still visible while the library index is loading.
   // Keep the panel in charge of Enter until we can hand off to the new row.
   yt.submitting = true;
-  const opening = { start: false, play: false };
+  const opening = {};
   yt.opening = opening;
+  renderProgress();
   const targetClipId = job?.clip?.id || job?.clip_id;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
   let refreshFailed = false;
@@ -4057,15 +4090,13 @@ async function finalizeYoutubeImportDone(job, refreshedList = null) {
   forgetYoutubeImport(yt.job);
   Object.assign(yt, { submitting: false, error: null, job: null, open: false, probe: null });
   let openFailed = false;
-  if (state.stage === 1 && targetClipId && yt.autoSelect) {
-    const opened = await selectClip(targetClipId, { fromImport: true, transcriptionJob: job.published_batches ? job : null });
-    openFailed = opened === false && yt.autoSelect;
-  }
   if (yt.opening === opening) yt.opening = null;
-  if (opening.start && yt.autoSelect && state.stage === 1 && state.activeClipId === targetClipId && !openFailed) {
-    if (opening.play) await startBlindOnActiveClip();
-    else await setStage(2);
-  }
+  if (state.stage === 1 && targetClipId && yt.autoSelect) {
+    const opened = await selectClip(targetClipId, {
+      fromImport: true, requested: opening.requested, transcriptionJob: job.published_batches ? job : null,
+    });
+    openFailed = opened === false && yt.autoSelect;
+  } else renderProgress();
   // Editing a slice can cancel auto-selection while details are loading.
   if (state.stage === 1 && (openFailed || !targetClipId || !yt.autoSelect)) {
     const saved = captureEditableFocus();
@@ -5130,6 +5161,7 @@ function renderStage3Context() {
     options.inert = true;
     card.querySelector('#save-note').setAttribute('aria-busy', 'true');
   }
+  syncTransportUi();
   updateSaveNoteButton();
 }
 
@@ -5904,12 +5936,8 @@ function updateStage4RecControls() {
   const recBtn = document.getElementById('record-btn');
   const playSelfBtn = document.getElementById('playback-self-btn');
   const rec = state.recording;
-  const capturing = isCapturingAudio();
   if (recBtn) {
-    document.getElementById('play-native-btn').disabled = capturing;
-    document.getElementById('chorusing-toggle').disabled = capturing;
     recBtn.className = 'btn';
-    recBtn.disabled = rec.status === 'starting' || rec.status === 'analyzing';
     if (rec.status === 'recording') {
       recBtn.classList.add('btn-danger-active');
       recBtn.textContent = t('stage4.recStop');
@@ -5921,7 +5949,6 @@ function updateStage4RecControls() {
     }
   }
   if (playSelfBtn) {
-    playSelfBtn.disabled = !rec.buffer || capturing;
     playSelfBtn.classList.toggle('btn-primary', rec.playingSelf);
     playSelfBtn.textContent = rec.playingSelf ? t('stage4.playingSelf') : t('stage4.playSelf');
   }
@@ -6275,6 +6302,19 @@ function highlightCommand(item, scroll = true) {
   if (scroll) item.scrollIntoView({ block: 'nearest' });
 }
 
+function syncPaletteTransport() {
+  const waiting = Boolean(pendingClipOpen());
+  const canStop = {
+    replay: false, rewind: false, 'play-self': false, 'next-seg': false, 'prev-seg': false,
+    'play-pause': audio.wantsPlayback, record: state.recording.status === 'recording',
+    chorusing: state.chorusing.enabled,
+  };
+  for (const [id, stopping] of Object.entries(canStop)) {
+    const item = dom.paletteList.querySelector(`[data-command-id="${id}"]`);
+    item?.setAttribute('aria-disabled', String(waiting && !stopping));
+  }
+}
+
 function renderPaletteList() {
   const list = getFilteredCommands();
   dom.paletteInput.removeAttribute('aria-activedescendant');
@@ -6297,7 +6337,9 @@ function renderPaletteList() {
           dataset: { commandId: cmd.id },
           onMousedown: event => event.preventDefault(),
           onMousemove: event => highlightCommand(event.currentTarget, false),
-          onClick: () => executePaletteCommand(cmd),
+          onClick: event => {
+            if (event.currentTarget.getAttribute('aria-disabled') !== 'true') executePaletteCommand(cmd);
+          },
         },
         [
           el('span', { className: 'palette-item-left' }, [
@@ -6309,6 +6351,7 @@ function renderPaletteList() {
       )
     );
   });
+  syncPaletteTransport();
   highlightCommand(dom.paletteList.firstElementChild);
 }
 

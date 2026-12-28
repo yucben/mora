@@ -262,25 +262,47 @@ def check_submission_recovery(browser, fault):
 
 def check_finish_keyboard(browser, action):
     with session(browser, existing=True) as (page, root, _):
+        play = page.get_by_test_id("play-toggle-btn")
+        audio = []
+        page.on("request", lambda r: audio.append(r.url) if "/audio.wav" in r.url else None)
         (root / "download").touch()
         save(page)
         expect(page.locator("#yt-import-pct-label")).to_have_text("15%")
+        # Downloading leaves the current lesson usable. Hold its audio response
+        # until the library refresh, when pause must still work but play must not.
+        old = []
+        if action == "click":
+            page.route(f"**/clips/{CLIP_FIXTURES[0]['id']}/segments/*/audio.wav*", old.append)
+            with page.expect_request("**/audio.wav*"):
+                page.keyboard.press("Control+Space")
         pending = []
         page.route("**/api/clips", pending.append, times=1)
         with page.expect_request("**/api/clips"):
             (root / "download").unlink()
         if action == "click":
+            expect(play).to_be_enabled()
+            play.click()
+            expect(play).to_be_disabled()
+            old.pop().continue_()
+            page.keyboard.press("Control+Space")
+            page.locator("#waveform-canvas-wrap").click()
             page.get_by_test_id("start-blind-btn").click()
         else:
             page.keyboard.press(action)
         expect(page.get_by_test_id("yt-import-progress")).to_be_visible()
         expect(page.get_by_test_id("dictation-input")).to_have_count(0)
-        pending.pop().continue_()
+        if action == "click":
+            with page.expect_request("**/audio.wav*"):
+                pending.pop().continue_()
+            assert len(audio) == 2 and f"/clips/{CLIP}/" in audio[-1], audio
+        else:
+            pending.pop().continue_()
         if action == "Enter":
             expect_saved(page, root)
         else:
             expect(page.get_by_test_id("dictation-input")).to_be_visible()
         expect(page.locator("#topbar-clip-title")).to_have_text("My interview")
+        expect(play).to_be_enabled()
 
 
 def check_disconnect(browser, failures):

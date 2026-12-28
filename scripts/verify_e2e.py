@@ -965,7 +965,9 @@ def verify_slice_during_import(page, base_url: str) -> None:
             with page.expect_request(detail_url):
                 pending[0].fulfill(json={"status": "running", "job_id": "slice", "progress_pct": 80})
                 expect(page.get_by_test_id("yt-import-progress")).to_be_visible()
+            expect(page.get_by_test_id("slice-submit-btn")).to_be_disabled()
             title.fill("My practice draft")
+            expect(page.get_by_test_id("slice-submit-btn")).to_be_enabled()
             title.evaluate("input => input.setSelectionRange(3, 11)")
             detail[0].continue_()
         else:

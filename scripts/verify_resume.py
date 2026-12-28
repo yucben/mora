@@ -39,6 +39,17 @@ def verify_selection(page, base):
     page.keyboard.press("Control+1")
     route = pending_open(page, base)
     item("start-blind-btn").click()  # Repeated starts must not replay twice.
+    expect(item("play-toggle-btn")).to_be_disabled()
+    page.keyboard.press("Control+Space")
+    page.keyboard.press("Alt+[")
+    page.locator("#waveform-canvas-wrap").click()
+    page.keyboard.press("Control+k")
+    for command in ("replay", "play-pause", "rewind", "chorusing", "record", "play-self"):
+        option = page.locator(f'[data-command-id="{command}"]')
+        expect(option).to_have_attribute("aria-disabled", "true")
+        option.dispatch_event("click")  # Even a synthetic activation cannot replace the queued start.
+    page.keyboard.press("Escape")
+    page.keyboard.press("Control+2")
     assert not audio
     with page.expect_response("**/audio.wav*"):
         route.continue_()
@@ -69,6 +80,58 @@ def verify_selection(page, base):
     pending_open(page, base, "keyboard").continue_()
     expect(field).to_have_value("A")
     assert len(audio) == 1
+
+
+def verify_palette_switch(page, base):
+    """No cached playback, old-clip recording, or automatic microphone on arrival."""
+    item = page.get_by_test_id
+    press = page.keyboard.press
+    page.evaluate("""() => {
+      window.started = [];
+      AudioBufferSourceNode.prototype.start = () => started.push('audio');
+      navigator.mediaDevices.getUserMedia = async () => {
+        started.push('mic');
+        throw Error('Unexpected microphone request');
+      };
+    }""")
+    sound_requests = []
+    page.on("request", lambda r: sound_requests.append(r.url) if "/audio.wav" in r.url else None)
+    url = base + "/api/clips/" + B["id"]
+    for stage, controls in [
+        (4, [item("record-btn"), page.locator("#play-native-btn"), item("chorusing-toggle")]),
+        (3, [item("play-sentence"), item("play-selection")]),
+        (2, []),
+    ]:
+        press(f"Control+{stage}")
+        if stage == 2:
+            item("dictation-input").fill("Keep this draft")
+        if stage == 3:
+            expect(item("play-sentence")).to_be_enabled()
+        held = []
+        page.route(url, held.append, times=1)
+        press("Control+k")
+        with page.expect_request(url):
+            page.locator(f'[data-command-id="clip-{B["id"]}"]').click()
+        for control in [item("play-toggle-btn"), item("next-seg-btn"), *controls]:
+            expect(control).to_be_disabled()
+        if stage == 2:
+            item("dictation-input").press("Tab")
+            press("Control+4")
+        for key in ("Control+Space", "Alt+r", "Alt+c", "Alt+m"):
+            press(key)
+        page.locator("#waveform-canvas-wrap").click()
+        if stage != 2:
+            held.pop().fulfill(status=503, json={"error": "busy"})
+            expect(item("play-toggle-btn")).to_be_enabled()
+        else:
+            expect(item("dictation-input")).not_to_be_editable()
+            expect(item("dictation-input")).to_have_value("Keep this draft")
+            held.pop().continue_()
+            expect(page.locator("#topbar-clip-title")).to_have_text(B["title"])
+            expect(item("record-btn")).to_be_enabled()
+        for control in controls:
+            expect(control).to_be_enabled()
+        assert not sound_requests and not page.evaluate("started")
 
 
 def verify_feedback(page, _base):
@@ -260,7 +323,7 @@ if __name__ == "__main__":
         for fixture in (A, B, C):
             create_fictional_clip(root, fixture)
         with host(root) as (base, _), pw.chromium.launch(executable_path=CHROME_BIN or None) as browser:
-            for run in (verify_selection, verify_feedback, verify_tabs, verify_pending_writes):
+            for run in (verify_selection, verify_palette_switch, verify_feedback, verify_tabs, verify_pending_writes):
                 with browser.new_context() as context:
                     errors = []
                     context.on("weberror", lambda err: errors.append(str(err.error)))

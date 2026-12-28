@@ -1960,6 +1960,12 @@ button.pill.is-accent { box-shadow: inset 0 0 0 1px var(--accent); }
 
 .palette-item.is-active { box-shadow: inset 3px 0 0 var(--accent); }
 
+.palette-item[aria-disabled="true"],
+.waveform-canvas-wrap[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
 .palette-item-left {
   display: flex;
   align-items: center;
