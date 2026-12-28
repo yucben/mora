@@ -401,7 +401,7 @@ impl ClipStore {
         comment: Option<&str>,
         status: Option<ReviewStatus>,
     ) -> Result<StudyNote, CoreError> {
-        self.update_note_checked(note_id, comment, status, None)
+        self.update_note_checked(note_id, comment, status, None, None)
     }
 
     pub fn update_note_checked(
@@ -410,6 +410,7 @@ impl ClipStore {
         comment: Option<&str>,
         status: Option<ReviewStatus>,
         expected_comment: Option<&str>,
+        expected_status: Option<ReviewStatus>,
     ) -> Result<StudyNote, CoreError> {
         if comment.is_none() && status.is_none() {
             return Err(CoreError::InvalidParameter(
@@ -427,6 +428,9 @@ impl ClipStore {
             note.comment = comment.to_owned();
         }
         if let Some(status) = status {
+            if status != note.status && expected_status.is_some_and(|old| old != note.status) {
+                return Err(CoreError::Conflict("study note status changed".into()));
+            }
             note.status = status;
         }
         // A previous interrupted edit must not block the next one.
@@ -737,6 +741,20 @@ mod tests {
         assert_eq!(reopened.save_note(&lib.id, 2, draft(1)).unwrap(), edited);
         assert_eq!(reopened.note_audio(&first.id).unwrap(), audio);
         assert_eq!(reopened.list_notes().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stale_status_prevents_partial_writes_and_accepts_identical_retries() {
+        use ReviewStatus::{Mastered, Pending, Reviewing};
+        let lib = Library::staged();
+        let note = lib.store.create_note(&lib.id, 2, None, None).unwrap();
+        let edit = |status, comment| {
+            lib.store.update_note_checked(&note.id, comment, Some(status), Some(""), Some(Pending))
+        };
+        let current = edit(Mastered, None).unwrap();
+        assert!(matches!(edit(Reviewing, Some("peer")), Err(CoreError::Conflict(_))));
+        assert_eq!(lib.store.list_notes().unwrap(), [current.clone()]);
+        assert_eq!(edit(Mastered, None).unwrap(), current);
     }
 
     #[test]

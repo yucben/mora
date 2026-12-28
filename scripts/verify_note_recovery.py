@@ -122,6 +122,48 @@ def check_conflict(page):
     first("note-use-current").click()
     expect(first("note-comment")).to_have_value("Stress on meeting")
     expect(first("note-update-btn")).to_be_disabled()
+
+    # A status conflict must not publish or discard the unrelated draft.
+    first("note-status").select_option("mastered")
+    second("note-status").select_option("reviewing")
+    second("note-comment").fill("Keep my comment")
+    first("note-update-btn").click()
+    expect(first("note-feedback")).to_have_text("已保存更改")
+    with peer.expect_response("**/api/notes/*") as edit:
+        second("note-update-btn").click()
+    assert edit.value.status == 409
+    expect(second("note-current-status")).to_contain_text("Mastered")
+    expect(second("note-current-comment")).to_have_count(0)
+    expect(second("note-status")).to_have_value("reviewing")
+    expect(second("note-use-current")).to_have_text("Use saved status")
+    assert saved_notes(page)[0]["comment"] == "Stress on meeting"
+    second("note-use-current").click()
+    expect(second("note-status")).to_have_value("mastered")
+    expect(second("note-comment")).to_have_value("Keep my comment")
+    second("note-update-btn").click()
+    expect(second("note-feedback")).to_have_text("Changes saved")
+
+    # Edits to distinct fields merge in either order.
+    first("note-status").select_option("reviewing")
+    first("note-update-btn").click()
+    expect(first("note-comment")).to_have_value("Keep my comment")
+    second("note-comment").fill("Saved elsewhere")
+    second("note-update-btn").click()
+    expect(second("note-status")).to_have_value("reviewing")
+
+    second("note-status").select_option("mastered")
+    second("note-update-btn").click()
+    expect(second("note-feedback")).to_have_text("Changes saved")
+    first("note-comment").fill("My version")
+    first("note-status").select_option("pending")
+    first("note-update-btn").click()
+    expect(first("note-current-comment")).to_have_value("Saved elsewhere")
+    expect(first("note-current-status")).to_contain_text("已掌握")
+    expect(first("note-use-current")).to_have_text("使用已保存的评论和状态")
+    first("note-save-mine").click()
+    expect(first("note-feedback")).to_have_text("已保存更改")
+    note = saved_notes(page)[0]
+    assert (note["comment"], note["status"]) == ("My version", "pending")
     peer.close()
 
 

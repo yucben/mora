@@ -129,38 +129,49 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
     ]);
     const actions = el('div', { className: 'section-head-actions' }, [remove, update]);
     const conflict = el('div', { className: 'note-conflict', hidden: true });
-    let latest = null;
 
-    function useCurrent() {
-      if (status.value === note.status) status.value = latest.status;
-      note = latest;
-      comment.value = note.comment;
-      savedComment = comment.value;
-      hideConflict();
-      trackChanges();
-      comment.focus();
-    }
-
-    function showConflict(found) {
-      latest = found;
+    function showConflict(found, changes) {
       const current = el('textarea', {
-        rows: 2, className: 'field-input', readonly: true, value: latest.comment,
+        rows: 2, className: 'field-input', readonly: true, value: found.comment,
         dataset: { testid: 'note-current-comment' }, 'aria-label': t('notes.currentComment'),
       });
-      conflict.replaceChildren(
-        el('div', { role: 'alert', text: t('notes.conflict') }),
-        current, el('div', { className: 'section-head-actions' }, [
-          button('useCurrent', 'note-use-current', useCurrent),
-          button('saveMine', 'note-save-mine', () => persist(false), 'btn-primary'),
-        ])
-      );
+      const currentStatus = el('div', {
+        role: 'alert', tabindex: '-1', dataset: { testid: 'note-current-status' },
+        text: t('notes.statusConflict', { status: t('notes.' + found.status) }),
+      });
+      // Adopt untouched fields. A retry must compare each edit with the
+      // version shown here, even if another window writes again meanwhile.
+      if (changes.comment === undefined) comment.value = current.value;
+      if (changes.status === undefined) status.value = found.status;
+      const commentConflict = found.comment !== note.comment && comment.value !== current.value;
+      const statusConflict = found.status !== note.status && status.value !== found.status;
+      note = found;
+      savedComment = current.value;
+      hideConflict();
+      trackChanges();
+      if (!commentConflict && !statusConflict) return;
+
+      function useCurrent() {
+        if (commentConflict) comment.value = savedComment;
+        if (statusConflict) status.value = note.status;
+        hideConflict();
+        trackChanges();
+        (commentConflict ? comment : status).focus();
+      }
+
+      if (commentConflict) conflict.append(el('div', { role: 'alert', text: t('notes.conflict') }), current);
+      if (statusConflict) conflict.append(currentStatus);
+      const accept = !statusConflict ? 'useCurrent' : commentConflict ? 'useCurrentBoth' : 'useCurrentStatus';
+      conflict.append(el('div', { className: 'section-head-actions' }, [
+        button(accept, 'note-use-current', useCurrent),
+        button(statusConflict ? 'saveMyChanges' : 'saveMine', 'note-save-mine', () => persist(false), 'btn-primary'),
+      ]));
       actions.hidden = true;
       conflict.hidden = false;
-      current.focus();
+      (commentConflict ? current : currentStatus).focus();
     }
 
     function hideConflict() {
-      latest = null;
       conflict.replaceChildren();
       conflict.hidden = true;
       actions.hidden = false;
@@ -174,9 +185,11 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
 
     function trackChanges() {
       feedback.textContent = '';
-      update.disabled = !latest && comment.value === savedComment && status.value === note.status;
-      if (update.disabled) dirty.delete(card);
-      else dirty.add(card);
+      update.disabled = comment.value === savedComment && status.value === note.status;
+      if (update.disabled) {
+        dirty.delete(card);
+        if (!conflict.hidden) hideConflict();
+      } else dirty.add(card);
     }
     comment.oninput = status.onchange = trackChanges;
     trackChanges();
@@ -197,20 +210,23 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
           return;
         }
         const changes = {};
-        if (latest || comment.value !== savedComment) {
+        if (comment.value !== savedComment) {
           changes.comment = comment.value;
           // Use the exact server text, including its original line endings.
-          changes.expected_comment = (latest ?? note).comment;
+          changes.expected_comment = note.comment;
         }
-        if (status.value !== note.status) changes.status = status.value;
+        if (status.value !== note.status) {
+          changes.status = status.value;
+          changes.expected_status = note.status;
+        }
         try {
           note = await api.updateNote(note.id, changes);
         } catch (err) {
-          if (err.status !== 409 || changes.comment === undefined) throw err;
+          if (err.status !== 409) throw err;
           const { notes } = await api.listNotes();
           const found = notes.find(item => item.id === note.id);
           if (!found) throw err;
-          showConflict(found);
+          showConflict(found, changes);
           return;
         }
         hideConflict();
