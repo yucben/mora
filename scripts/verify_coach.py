@@ -76,6 +76,13 @@ def verify_translation_cache(driver, clips, gateway):
 
         # Teaching language changes explanations, never the target of the Chinese translation.
         assert page.request.put(api, data=dict(config, enabled=False, language="en")).ok
+        coach = page.url + f'api/clips/{fixture["id"]}/segments/1/coach'
+        assert page.request.get(coach).json()["translation"] == LESSON["translation"]
+        # A transcript translation arriving later must not replace the one the learner just read.
+        path = clips / fixture["id"] / "segments.json"
+        data = json.loads(path.read_text())
+        data["segments"][0]["translation"] = "我当时快要迟到了。"
+        path.write_text(json.dumps(data))
         page.keyboard.press("Control+4")
         by_id("translation-toggle").click()
         expect(by_id("practice-translation")).to_have_text(LESSON["translation"])
@@ -90,11 +97,11 @@ def verify_translation_cache(driver, clips, gateway):
         assert [c["language"] for c in gateway.calls] == ["Simplified Chinese", "English"]
 
         # The same segment id with a new neighbor must not pick up either old translation.
-        path = clips / fixture["id"] / "segments.json"
-        data = json.loads(path.read_text())
         data["segments"].append(fixture["segments"][1])
         path.write_text(json.dumps(data))
-        coach = page.url + f'api/clips/{fixture["id"]}/segments/1/coach'
+        assert page.request.get(coach).json()["translation"] == data["segments"][0]["translation"]
+        del data["segments"][0]["translation"]
+        path.write_text(json.dumps(data))
         assert not page.request.get(coach).json()["translation"]
         assert len(gateway.calls) == 2
 

@@ -241,8 +241,9 @@ pub fn respond(
         data["examples"] = json!(lesson.examples);
         data["explanations"] = json!(lesson.sections());
     } else {
-        let translation = ctx.store.context_translation(&clip, seg_id, &context);
-        data["translation"] = json!(translation.or_else(other_translation));
+        let translation = other_translation()
+            .or_else(|| ctx.store.context_translation(&clip, seg_id, &context));
+        data["translation"] = json!(translation);
     }
     data["context"] = json!(context);
     HttpResponse::json(200, &data)
