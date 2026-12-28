@@ -143,7 +143,6 @@ const state = {
   palette: {
     open: false,
     query: '',
-    activeIndex: 0,
     previousFocus: null,
   },
 
@@ -157,6 +156,7 @@ const state = {
 // DOM References (Static Shell)
 // ============================================================================
 const dom = {
+  app: document.getElementById('app'),
   clipBadge: document.querySelector('[data-testid="active-clip-badge"]'),
   themeControls: document.getElementById('theme-controls'),
   theme: document.getElementById('theme'),
@@ -2355,9 +2355,9 @@ function applyStaticI18n() {
   dom.nextSegBtn.title = t('waveform.nextSegTitle');
   dom.nextSegBtn.setAttribute('aria-label', t('waveform.nextSegAria'));
 
-  if (dom.paletteDialog) {
-    dom.paletteDialog.setAttribute('aria-label', t('palette.aria'));
-  }
+  dom.paletteDialog.setAttribute('aria-label', t('palette.aria'));
+  dom.paletteInput.setAttribute('aria-label', t('palette.aria'));
+  dom.paletteList.setAttribute('aria-label', t('palette.aria'));
   dom.paletteInput.placeholder = t('palette.placeholder');
 
   syncTransportUi();
@@ -3300,17 +3300,24 @@ function renderStage1() {
     slicePanel.appendChild(rangeForm(state.clip));
     slicePanel.appendChild(el('h3', { className: 'section-title', text: t('stage1.sliceHeading') }));
 
+    function updateSlicePreview() {
+      state.ytImport.autoSelect = false;
+      state.previewSlice = true;
+      // Both selects are rebuilt. Keep the next arrow key in the same field.
+      const focus = captureEditableFocus();
+      renderStageContent();
+      restoreEditableFocus(focus);
+    }
+
     const startSelect = el(
       'select',
       {
         className: 'field-select mono',
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
-          state.ytImport.autoSelect = false;
-          state.previewSlice = true;
           state.sliceStartId = Number(e.target.value);
           if (sliceEnd < e.target.selectedIndex) state.sliceEndId = state.sliceStartId;
-          renderStageContent();
+          updateSlicePreview();
         },
       },
       segs.map((s, idx) =>
@@ -3328,11 +3335,9 @@ function renderStage1() {
         className: 'field-select mono',
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
-          state.ytImport.autoSelect = false;
-          state.previewSlice = true;
           state.sliceEndId = Number(e.target.value);
           if (sliceStart > e.target.selectedIndex) state.sliceStartId = state.sliceEndId;
-          renderStageContent();
+          updateSlicePreview();
         },
       },
       segs.map((s, idx) =>
@@ -5860,9 +5865,10 @@ function openPalette() {
   releasePeek(true);
   state.palette.open = true;
   state.palette.query = '';
-  state.palette.activeIndex = 0;
   state.palette.previousFocus = document.activeElement;
+  dom.app.inert = true;
   dom.paletteBackdrop.hidden = false;
+  dom.paletteInput.setAttribute('aria-expanded', 'true');
   dom.paletteInput.value = '';
   renderPaletteList();
   dom.paletteInput.focus();
@@ -5871,7 +5877,10 @@ function openPalette() {
 function closePalette() {
   if (!state.palette.open) return;
   state.palette.open = false;
+  dom.paletteInput.setAttribute('aria-expanded', 'false');
+  dom.paletteInput.removeAttribute('aria-activedescendant');
   dom.paletteBackdrop.hidden = true;
+  dom.app.inert = false;
   if (state.stage === 2) {
     focusDictationInput();
   } else if (state.palette.previousFocus && typeof state.palette.previousFocus.focus === 'function') {
@@ -5879,9 +5888,21 @@ function closePalette() {
   }
 }
 
+function highlightCommand(item, scroll = true) {
+  const previous = dom.paletteList.querySelector('.is-active');
+  if (previous !== item) {
+    previous?.classList.remove('is-active');
+    previous?.setAttribute('aria-selected', 'false');
+    item.classList.add('is-active');
+    item.setAttribute('aria-selected', 'true');
+    dom.paletteInput.setAttribute('aria-activedescendant', item.id);
+  }
+  if (scroll) item.scrollIntoView({ block: 'nearest' });
+}
+
 function renderPaletteList() {
   const list = getFilteredCommands();
-  state.palette.activeIndex = Math.max(0, Math.min(state.palette.activeIndex, Math.max(0, list.length - 1)));
+  dom.paletteInput.removeAttribute('aria-activedescendant');
   dom.paletteList.replaceChildren();
 
   if (list.length === 0) {
@@ -5890,22 +5911,17 @@ function renderPaletteList() {
   }
 
   list.forEach((cmd, idx) => {
-    const active = idx === state.palette.activeIndex;
     dom.paletteList.appendChild(
       el(
         'button',
         {
           type: 'button',
-          role: 'option',
-          'aria-selected': String(active),
-          className: `palette-item${active ? ' is-active' : ''}`,
+          role: 'option', id: 'cmd-option-' + idx, tabindex: '-1',
+          'aria-selected': 'false',
+          className: 'palette-item',
           dataset: { commandId: cmd.id },
-          onMouseenter: () => {
-            state.palette.activeIndex = idx;
-            dom.paletteList.querySelectorAll('.palette-item').forEach((n, i) => {
-              n.classList.toggle('is-active', i === idx);
-            });
-          },
+          onMousedown: event => event.preventDefault(),
+          onMousemove: event => highlightCommand(event.currentTarget, false),
           onClick: () => executePaletteCommand(cmd),
         },
         [
@@ -5918,6 +5934,7 @@ function renderPaletteList() {
       )
     );
   });
+  highlightCommand(dom.paletteList.firstElementChild);
 }
 
 function executePaletteCommand(cmd) {
@@ -6041,33 +6058,18 @@ function bindShellEvents() {
   });
   dom.paletteInput.addEventListener('input', (ev) => {
     state.palette.query = ev.target.value;
-    state.palette.activeIndex = 0;
     renderPaletteList();
   });
   dom.paletteInput.addEventListener('keydown', (ev) => {
     if (ev.isComposing || ev.keyCode === 229) return;
-    const list = getFilteredCommands();
-    if (ev.key === 'ArrowDown') {
-      ev.preventDefault();
-      if (list.length > 0) {
-        state.palette.activeIndex = (state.palette.activeIndex + 1) % list.length;
-        renderPaletteList();
-      }
-    } else if (ev.key === 'ArrowUp') {
-      ev.preventDefault();
-      if (list.length > 0) {
-        state.palette.activeIndex = (state.palette.activeIndex - 1 + list.length) % list.length;
-        renderPaletteList();
-      }
-    } else if (ev.key === 'Enter') {
-      ev.preventDefault();
-      if (list[state.palette.activeIndex]) {
-        executePaletteCommand(list[state.palette.activeIndex]);
-      }
-    } else if (ev.key === 'Escape') {
-      ev.preventDefault();
-      closePalette();
-    }
+    if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(ev.key)) return;
+    ev.preventDefault();
+    const active = dom.paletteList.querySelector('.is-active');
+    if (!active) return;
+    if (ev.key === 'Enter') return active.click();
+    highlightCommand(ev.key === 'ArrowDown'
+      ? active.nextElementSibling || dom.paletteList.firstElementChild
+      : active.previousElementSibling || dom.paletteList.lastElementChild);
   });
 
   // Zero-leakage safety: always clear peek on window blur or tab hidden
@@ -6103,14 +6105,17 @@ function bindGlobalKeyboard() {
     }
 
     if (state.palette.open) {
-      if (e.key === 'Escape') {
+      // The combobox owns focus. Tab in either direction must never reach a background action.
+      if (e.key === 'Tab' && !ctrlOrMeta && !e.altKey) {
+        e.preventDefault();
+        dom.paletteInput.focus();
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         closePalette();
       }
       return;
     }
 
-    if (e.key === 'Tab' && (e.target === dom.completion || e.target.id === 'mic-input' || e.target.closest?.('.topbar'))) return;
     if (e.target.tagName === 'SELECT' && e.altKey && ['Alt', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
 
     // Escape: cancel peek, close raw markdown drawer, or close idle import panel
@@ -6168,16 +6173,13 @@ function bindGlobalKeyboard() {
       return;
     }
 
-    // Tab: Replay current Segment (works inside #dictation-input without losing focus!)
+    // Keep Tab navigation on controls. After replay from the page, Tab can advance again.
     if (e.key === 'Tab' && !ctrlOrMeta && !e.altKey && !e.shiftKey) {
-      const target = e.target;
-      const inDictation = target && target.id === 'dictation-input';
-      const inAuxiliaryForm =
-        target && !inDictation && Boolean(target.closest('.deep-context-card, .lesson-questions, .word-card, .blindspot-form, .slice-form, .import-panel'));
-      if (inDictation || (state.stage >= 2 && !inAuxiliaryForm)) {
+      const idlePage = state.stage >= 2 && e.target === document.body;
+      if (e.target.id === 'dictation-input' || idlePage) {
         e.preventDefault();
         audio.replay();
-        if (inDictation) target.focus();
+        if (idlePage) dom.playToggleBtn.focus();
         return;
       }
     }
