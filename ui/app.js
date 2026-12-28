@@ -351,7 +351,9 @@ async function apiJson(url, options = {}) {
     } catch {
       detail = resp.statusText;
     }
-    throw new Error(`HTTP ${resp.status}: ${detail || resp.statusText}`);
+    const err = new Error(`HTTP ${resp.status}: ${detail || resp.statusText}`);
+    err.status = resp.status;
+    throw err;
   }
   return resp.json();
 }
@@ -5171,21 +5173,38 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
     return;
   }
 
+  const clipId = state.activeClipId;
+  const kind = kindSelect.value;
+  const normalized = (text) => text.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const prior = state.blindspots.find((b) => b.segment_id === seg.id &&
+    b.kind.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase() === kind &&
+    normalized(b.phrase) === normalized(phrase));
+  if (prior?.note && !note) {
+    noteInput.value = prior.note;
+    noteInput.focus();
+    setStatus(t('status.blindspotKept', { phrase }));
+    return;
+  }
+  if (prior?.note && prior.note !== note &&
+      !window.confirm(t('stage3.replaceNote', { phrase, previous: prior.note, next: note }))) return;
+
   try {
-    const clipId = state.activeClipId;
     const res = await api.addBlindspot(clipId, {
       segment_id: seg.id,
-      kind: kindSelect.value,
+      kind,
       phrase,
       note,
+      expected_note: prior?.note,
     });
     if (state.activeClipId !== clipId) return;
     if (Array.isArray(res.blindspots)) {
       state.blindspots = res.blindspots;
       updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
     }
-    phraseInput.value = '';
-    noteInput.value = '';
+    if (phraseInput.value.trim() === phrase && noteInput.value.trim() === note && kindSelect.value === kind) {
+      phraseInput.value = '';
+      noteInput.value = '';
+    }
     if (typeof res.markdown === 'string') {
       state.blindspotsMarkdown = res.markdown;
       renderStage3Blindspots();
@@ -5194,6 +5213,12 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
     }
     setStatus(t('status.blindspotSaved', { phrase }), 'ok', 2200);
   } catch (err) {
+    if (state.activeClipId !== clipId) return;
+    if (err.status === 409) {
+      await refreshBlindspots();
+      if (state.activeClipId === clipId) setStatus(t('status.blindspotChanged'), 'error');
+      return;
+    }
     setStatus(t('status.saveFailed', { error: err.message }), 'error');
   }
 }

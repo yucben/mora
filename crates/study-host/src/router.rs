@@ -204,7 +204,7 @@ impl HttpResponse {
             | CoreError::InvalidParameter(_)
             | CoreError::InvalidRange { .. } => 400,
             CoreError::NotFound(_) | CoreError::InvalidSegmentId(_) => 404,
-            CoreError::AlreadyExists(_) => 409,
+            CoreError::AlreadyExists(_) | CoreError::Conflict(_) => 409,
             CoreError::PartialDeletion { deleted, reason } => {
                 return Self::json(500, &serde_json::json!({ "error": reason, "deleted": deleted }));
             }
@@ -610,6 +610,7 @@ struct CreateBlindSpotRequest {
     phrase: String,
     #[serde(default)]
     note: String,
+    expected_note: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1090,7 +1091,7 @@ pub fn dispatch(
                 req.kind,
                 &req.phrase,
                 &req.note,
-                true,
+                req.expected_note.as_deref(),
             ) {
                 Ok(blindspots) => HttpResponse::json(200, &BlindSpotsListResponse { blindspots }),
                 Err(e) => HttpResponse::from_core_error(e),
