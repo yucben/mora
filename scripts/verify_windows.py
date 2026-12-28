@@ -166,7 +166,21 @@ def exercise(playwright, exe, profile, restart):
                 test("blindspot-submit-btn").click()
             expect(test("blindspot-list")).to_contain_text("重启测试")
             if not restart:
-                test("save-note-btn").click()
+                # Reverse Tab used to focus Delete behind the open palette in WebView2.
+                page.keyboard.press("Control+k")
+                expect(test("cmd-palette-input")).to_be_focused()
+                page.keyboard.press("Shift+Tab")
+                expect(test("cmd-palette-input")).to_be_focused()
+                page.keyboard.press("Enter")
+                expect(test("stage-view-1")).to_be_visible()
+                test("stage-tab-3").click()
+                expect(test("blindspot-list")).to_contain_text("重启测试")
+                test("blindspot-phrase-input").fill("HARBOR STUDIO")
+                test("blindspot-submit-btn").click()
+                expect(test("blindspot-note-input")).to_have_value("重启测试")
+                test("note-options").click()
+                test("new-note-comment").fill("记住原声")
+                test("new-note-comment").press("Control+s")
                 expect(test("status-message")).to_have_text(re.compile("已保存到学习笔记|Saved to Study Notes"))
             else:
                 verify_cambridge(page)
@@ -181,6 +195,7 @@ def exercise(playwright, exe, profile, restart):
                 expect(test("trash-list")).to_contain_text(re.compile("回收站为空|Trash is empty"))
             test("open-notes-btn").click()
             expect(test("note-sentence")).to_have_text(CLIP_FIXTURES[0]["segments"][0]["text"])
+            expect(test("note-comment")).to_have_value("记住原声")
             if restart:
                 play_start = time.monotonic()
                 test("note-play-btn").click()
