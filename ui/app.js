@@ -639,7 +639,9 @@ class AudioEngine {
 
   async playFrom(offsetSec = 0) {
     const seg = currentSegment();
-    if (!state.activeClipId || !seg) return;
+    if (!state.activeClipId || !seg || isCapturingAudio()) return;
+    // Manual play, seek and rewind all supersede a pending speaking gap.
+    if (state.chorusing.enabled) cancelChorusingTimer('playing');
     this.stopSelf();
     this.stopNative(false);
     this.pausedOffsetSec = offsetSec;
@@ -702,12 +704,7 @@ class AudioEngine {
   }
 
   async replay(passage = null) {
-    cancelChorusingTimer();
     this.passage = passage;
-    if (state.stage === 4 && state.chorusing.enabled) {
-      state.chorusing.phase = 'playing';
-      updateChorusingUi();
-    }
     await this.playFrom(0);
   }
 
@@ -955,6 +952,11 @@ function isPcmSilent(samples) {
 
 let micRefresh;
 
+function isCapturingAudio() {
+  const { status } = state.recording;
+  return status === 'starting' || status === 'recording';
+}
+
 function micInputState() {
   const { mic } = state.recording;
   return { ...state.micInput, activeLabel: mic?.track?.label || '', level: mic?.level || 0 };
@@ -963,7 +965,7 @@ function micInputState() {
 function selectMicInput(id) {
   const input = state.micInput;
   if (input.selected === id) return;
-  if (['starting', 'recording'].includes(state.recording.status)) cancelRecording();
+  if (isCapturingAudio()) cancelRecording();
   input.selected = id;
   input.missing = false;
   input.issue = '';
@@ -2087,13 +2089,13 @@ function buildInlineDiffTokens(report, hypothesis) {
 // ============================================================================
 // Stage 4: Chorusing Loop & Mic Recording / Fluency
 // ============================================================================
-function cancelChorusingTimer() {
-  if (state.chorusing.timerId) {
+function cancelChorusingTimer(nextPhase = 'idle') {
+  if (state.chorusing.timerId !== null) {
     clearTimeout(state.chorusing.timerId);
     state.chorusing.timerId = null;
   }
-  if (state.chorusing.phase === 'gap') {
-    state.chorusing.phase = 'idle';
+  if (state.chorusing.phase !== nextPhase) {
+    state.chorusing.phase = nextPhase;
     updateChorusingUi();
   }
 }
@@ -2106,7 +2108,7 @@ function stopChorusing() {
 }
 
 function onChorusingAudioEnd() {
-  if (!state.chorusing.enabled || state.stage !== 4 || state.recording.status === 'recording') {
+  if (!state.chorusing.enabled || state.stage !== 4 || isCapturingAudio()) {
     return;
   }
   const segMs = Math.max(800, Math.round(audio.getDuration() * 1000));
@@ -2118,25 +2120,21 @@ function onChorusingAudioEnd() {
 
   state.chorusing.timerId = setTimeout(() => {
     state.chorusing.timerId = null;
-    if (!state.chorusing.enabled || state.stage !== 4 || state.recording.status === 'recording') {
+    if (!state.chorusing.enabled || state.stage !== 4 || isCapturingAudio()) {
       return;
     }
-    state.chorusing.phase = 'playing';
-    updateChorusingUi();
     audio.playFrom(0);
   }, gapMs);
 }
 
 async function toggleChorusing() {
-  if (state.stage !== 4) return;
+  if (state.stage !== 4 || !currentSegment() || isCapturingAudio()) return;
   if (state.chorusing.enabled) {
     stopChorusing();
     audio.stopNative();
     return;
   }
   state.chorusing.enabled = true;
-  state.chorusing.phase = 'playing';
-  updateChorusingUi();
   await audio.playFrom(0);
 }
 
@@ -2205,9 +2203,12 @@ async function toggleRecording() {
 
   // Start recording
   if (rec.status !== 'idle' || document.hidden) return;
+  // Invalidate in-flight playback before the first device or permission wait.
+  stopChorusing();
+  audio.stopAll(false);
+  rec.status = 'starting';
   const input = state.micInput;
   if (input.missing) {
-    rec.status = 'starting';
     updateStage4RecControls();
     await refreshMicInputs();
     if (state.recording !== rec) return;
@@ -2217,9 +2218,6 @@ async function toggleRecording() {
     }
   }
   input.issue = '';
-  stopChorusing();
-  audio.stopAll(false);
-  rec.status = 'starting';
   rec.mic = new MicRecorder(() => {
     if (state.recording === rec && rec.status === 'recording') toggleRecording();
   }, () => {
@@ -2254,7 +2252,7 @@ async function toggleRecording() {
 }
 
 async function playSelfRecording() {
-  if (state.stage !== 4) return;
+  if (state.stage !== 4 || isCapturingAudio()) return;
   if (!state.recording.buffer) {
     setStatus(t('status.noRecording'), 'info', 2400);
     return;
@@ -2429,6 +2427,7 @@ function handleLocaleToggle() {
 }
 
 function syncTransportUi() {
+  dom.playToggleBtn.disabled = isCapturingAudio();
   dom.playToggleBtn.setAttribute('aria-label', audio.wantsPlayback ? t('waveform.pause') : t('waveform.play'));
   dom.playToggleBtn.classList.toggle('is-playing', audio.wantsPlayback);
 }
@@ -4671,7 +4670,7 @@ function includeOption(name, value, text, checked = false) {
 
 function openStudyNotes() {
   hideTranslation();
-  if (['starting', 'recording'].includes(state.recording.status)) {
+  if (isCapturingAudio()) {
     setStatus(t('notes.finishRecording'), 'info');
     return;
   }
@@ -5561,7 +5560,10 @@ function updateStage4RecControls() {
   const recBtn = document.getElementById('record-btn');
   const playSelfBtn = document.getElementById('playback-self-btn');
   const rec = state.recording;
+  const capturing = isCapturingAudio();
   if (recBtn) {
+    document.getElementById('play-native-btn').disabled = capturing;
+    document.getElementById('chorusing-toggle').disabled = capturing;
     recBtn.className = 'btn';
     recBtn.disabled = rec.status === 'starting' || rec.status === 'analyzing';
     if (rec.status === 'recording') {
@@ -5575,7 +5577,7 @@ function updateStage4RecControls() {
     }
   }
   if (playSelfBtn) {
-    playSelfBtn.disabled = !rec.buffer || rec.status === 'recording';
+    playSelfBtn.disabled = !rec.buffer || capturing;
     playSelfBtn.classList.toggle('btn-primary', rec.playingSelf);
     playSelfBtn.textContent = rec.playingSelf ? t('stage4.playingSelf') : t('stage4.playSelf');
   }
@@ -6112,8 +6114,7 @@ function bindShellEvents() {
     }
     releasePeek();
     hideTranslation();
-    const { status } = state.recording;
-    if (status === 'starting' || status === 'recording') cancelRecording();
+    if (isCapturingAudio()) cancelRecording();
   });
 }
 
