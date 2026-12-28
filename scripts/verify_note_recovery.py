@@ -1,0 +1,99 @@
+"""Check independent Study Note actions through the local host and two tabs."""
+import tempfile
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+from verify_e2e import CLIP_FIXTURES, create_fictional_clip
+from verify_notes import session
+
+
+def saved_notes(page):
+    return page.request.get(page.url + "api/notes").json()["notes"]
+
+
+def check_retry(page, committed, reload=False):
+    button = page.get_by_test_id("save-note-btn")
+    notice = page.get_by_test_id("status-message")
+    page.get_by_test_id("stage-tab-3").click()
+    before = len(saved_notes(page))
+
+    def lose_response(route):
+        if committed:
+            assert route.fetch().status == 201
+        route.abort("connectionreset")
+
+    page.route("**/segments/*/notes", lose_response, times=1)
+    button.click()
+    expect(notice).to_contain_text("再点保存")
+    assert len(saved_notes(page)) == before + int(committed)
+    if reload:
+        page.reload(wait_until="networkidle")
+        page.get_by_test_id("stage-tab-3").click()
+    button.click()
+    expect(notice).to_contain_text("已保存")
+    assert len(saved_notes(page)) == before + 1, "Retry created a duplicate Study Note"
+    with page.expect_response("**/segments/*/notes"):
+        button.click()
+    assert len(saved_notes(page)) == before + 2, "Deliberate repeated save was ignored"
+
+
+def check_conflict(page):
+    first = page.get_by_test_id
+    first("stage-tab-3").click()
+    first("save-note-btn").click()
+    expect(first("status-message")).to_contain_text("已保存")
+    with page.expect_popup() as popup:
+        page.evaluate("window.open(location.href, '_blank'); undefined")
+    peer = popup.value
+    peer.wait_for_load_state("networkidle")
+    second = peer.get_by_test_id
+    second("locale-toggle").click()
+    for tab in (first, second):
+        tab("open-notes-btn").click()
+        expect(tab("note-comment")).to_have_value("")
+    first("note-comment").fill("Listen to for")
+    second("note-comment").fill("Stress on meeting")
+    first("note-update-btn").click()
+    expect(first("note-feedback")).to_have_text("已保存更改")
+    with peer.expect_response("**/api/notes/*") as edit:
+        second("note-update-btn").click()
+    assert edit.value.status == 409, "A stale comment silently replaced a newer one"
+    expect(second("note-current-comment")).to_have_value("Listen to for")
+    expect(second("note-comment")).to_have_value("Stress on meeting")
+    expect(second("note-save-mine")).to_have_text("Replace with my draft")
+    assert saved_notes(page)[0]["comment"] == "Listen to for"
+
+    # A third edit during conflict resolution must be checked again.
+    first("note-comment").fill("Listen once more")
+    first("note-update-btn").click()
+    expect(first("note-feedback")).to_have_text("已保存更改")
+    second("note-save-mine").click()
+    expect(second("note-current-comment")).to_have_value("Listen once more")
+    second("note-save-mine").click()
+    expect(second("note-feedback")).to_have_text("Changes saved")
+    assert saved_notes(page)[0]["comment"] == "Stress on meeting"
+
+    first("note-comment").fill("My unfinished draft")
+    first("note-update-btn").click()
+    expect(first("note-use-current")).to_have_text("使用已保存的评论")
+    first("note-use-current").click()
+    expect(first("note-comment")).to_have_value("Stress on meeting")
+    expect(first("note-update-btn")).to_be_disabled()
+    peer.close()
+
+
+def main():
+    with sync_playwright() as driver, tempfile.TemporaryDirectory() as tmp:
+        clips = Path(tmp) / "clips"
+        create_fictional_clip(clips, CLIP_FIXTURES[0])
+        with session(driver, clips) as page:
+            check_conflict(page)
+        with session(driver, clips) as page:
+            check_retry(page, committed=True)
+            check_retry(page, committed=False)
+            check_retry(page, committed=True, reload=True)
+    print("PASS independent Study Note edits, retry after a lost response and deliberate repeat")
+
+
+if __name__ == "__main__":
+    main()

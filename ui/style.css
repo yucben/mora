@@ -2025,6 +2025,7 @@ button.pill.is-accent { box-shadow: inset 0 0 0 1px var(--accent); }
 .note-translation { color: var(--secondary); }
 .note-item .field-select { width: auto; max-width: 100%; }
 .note-item textarea { padding: .5rem; resize: vertical; }
+.note-conflict { display: flex; flex-direction: column; gap: .5rem; }
 .note-item .section-head-actions { margin-left: auto; }
 
 /* Adapt the controls before narrowing the reading area. */

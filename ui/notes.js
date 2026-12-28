@@ -1,6 +1,45 @@
 import { t } from './i18n.js';
 import { questionLabel } from './questions.js';
 
+// Retain only the current unacknowledged save. A successful save, even with
+// identical text, must never suppress a subsequent deliberate save.
+const retryKey = 'mora.noteSave.v1';
+let pendingSave;
+
+export async function saveNoteOnce(api, library, clipId, segmentId, draft) {
+  const body = JSON.stringify([library, clipId, segmentId, draft]);
+  let key = body;
+  if (crypto.subtle) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+    key = new Uint8Array(digest).join('.');
+    // Remember a retry across reloads without storing a copy of the comment.
+    try { pendingSave ??= JSON.parse(sessionStorage.getItem(retryKey)); } catch { /* memory only */ }
+  }
+  if (pendingSave?.key !== key || !pendingSave.id) {
+    const id = { time_ms: Date.now(), nonce: Array.from(crypto.getRandomValues(new Uint32Array(4))) };
+    pendingSave = { key, id };
+    if (crypto.subtle) {
+      try { sessionStorage.setItem(retryKey, JSON.stringify(pendingSave)); } catch { /* memory only */ }
+    }
+  }
+  const intent = pendingSave;
+  function clear() {
+    if (pendingSave !== intent) return;
+    pendingSave = null;
+    try { sessionStorage.removeItem(retryKey); } catch { /* memory only */ }
+  }
+  try {
+    await api.saveNote(clipId, segmentId, { ...draft, save_id: intent.id });
+  } catch (err) {
+    // A rejected identifier cannot be reused, unlike an uncertain write.
+    if (!err.status || err.status === 408 || err.status >= 500) return false;
+    clear();
+    throw err;
+  }
+  clear();
+  return true;
+}
+
 // Keep review independent of the current clip. All note text, drafts and audio
 // belong to this opening of the dialog and leave the DOM when it closes.
 export async function showStudyNotes(dialog, { api, el, formatMs }) {
@@ -88,6 +127,43 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
       t(note.example ? 'notes.confirmExample' : 'notes.confirm'), el('div', { className: 'section-head-actions' }, [cancel, confirm]),
     ]);
     const actions = el('div', { className: 'section-head-actions' }, [remove, update]);
+    const conflict = el('div', { className: 'note-conflict', hidden: true });
+    let latest = null;
+
+    function useCurrent() {
+      if (status.value === note.status) status.value = latest.status;
+      note = latest;
+      comment.value = note.comment;
+      savedComment = comment.value;
+      hideConflict();
+      trackChanges();
+      comment.focus();
+    }
+
+    function showConflict(found) {
+      latest = found;
+      const current = el('textarea', {
+        rows: 2, className: 'field-input', readonly: true, value: latest.comment,
+        dataset: { testid: 'note-current-comment' }, 'aria-label': t('notes.currentComment'),
+      });
+      conflict.replaceChildren(
+        el('div', { role: 'alert', text: t('notes.conflict') }),
+        current, el('div', { className: 'section-head-actions' }, [
+          button('useCurrent', 'note-use-current', useCurrent),
+          button('saveMine', 'note-save-mine', () => persist(false), 'btn-primary'),
+        ])
+      );
+      actions.hidden = true;
+      conflict.hidden = false;
+      current.focus();
+    }
+
+    function hideConflict() {
+      latest = null;
+      conflict.replaceChildren();
+      conflict.hidden = true;
+      actions.hidden = false;
+    }
 
     function confirmDelete(show) {
       actions.hidden = show;
@@ -97,7 +173,7 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
 
     function trackChanges() {
       feedback.textContent = '';
-      update.disabled = comment.value === savedComment && status.value === note.status;
+      update.disabled = !latest && comment.value === savedComment && status.value === note.status;
       if (update.disabled) dirty.delete(card);
       else dirty.add(card);
     }
@@ -106,7 +182,8 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
 
     async function persist(deleting) {
       card.setAttribute('aria-busy', 'true');
-      for (const control of [comment, status, update, remove, cancel, confirm]) control.disabled = true;
+      const controls = [comment, status, update, remove, cancel, confirm, ...conflict.querySelectorAll('button')];
+      for (const control of controls) control.disabled = true;
       try {
         if (deleting) {
           await api.deleteNote(note.id);
@@ -119,9 +196,23 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
           return;
         }
         const changes = {};
-        if (comment.value !== savedComment) changes.comment = comment.value;
+        if (latest || comment.value !== savedComment) {
+          changes.comment = comment.value;
+          // Use the exact server text, including its original line endings.
+          changes.expected_comment = (latest ?? note).comment;
+        }
         if (status.value !== note.status) changes.status = status.value;
-        note = await api.updateNote(note.id, changes);
+        try {
+          note = await api.updateNote(note.id, changes);
+        } catch (err) {
+          if (err.status !== 409 || changes.comment === undefined) throw err;
+          const { notes } = await api.listNotes();
+          const found = notes.find(item => item.id === note.id);
+          if (!found) throw err;
+          showConflict(found);
+          return;
+        }
+        hideConflict();
         comment.value = note.comment;
         savedComment = comment.value;
         status.value = note.status;
@@ -131,7 +222,7 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
         feedback.textContent = t(deleting ? 'status.deleteFailed' : 'status.saveFailed', { error: err.message });
       } finally {
         card.removeAttribute('aria-busy');
-        for (const control of [comment, status, remove, cancel, confirm]) control.disabled = false;
+        for (const control of controls) control.disabled = false;
         update.disabled = !dirty.has(card);
       }
     }
@@ -189,6 +280,7 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
     card.append(
       el('div', { className: 'section-head' }, note.example ? [status] : [play, player, status]),
       comment,
+      conflict,
       el('div', { className: 'section-head' }, [feedback, actions]),
       prompt
     );

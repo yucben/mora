@@ -6,7 +6,7 @@ import { showStorage } from './storage.js';
 import { lessonSelection, selectionWindow, neighborSource, inSentence } from './context.js';
 import { questionPanel } from './questions.js';
 import { attachDictionary } from './word-card.js';
-import { showStudyNotes } from './notes.js';
+import { saveNoteOnce, showStudyNotes } from './notes.js';
 import {
   getLocale,
   setLocale,
@@ -4618,7 +4618,11 @@ async function saveStudyNote() {
       draft.sentence = inSentence(selection, lesson.context, clip.segments).sentence;
       draft.translation = lesson.translation || null;
     }
-    await api.saveNote(clip.id, source?.id ?? seg.id, draft);
+    const confirmed = await saveNoteOnce(api, state.libraryKey, clip.id, source?.id ?? seg.id, draft);
+    if (!confirmed) {
+      setStatus(t('notes.unconfirmed'), 'error');
+      return;
+    }
     const saved = card.querySelector('#note-options') ?? card.draft ?? options;
     saved.querySelector('textarea').value = '';
     saved.savedRange = null;
