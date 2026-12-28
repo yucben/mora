@@ -242,8 +242,7 @@ def check_submission_recovery(browser, fault):
                 assert response.status == 202
             if fault == "early":
                 page.reload(wait_until="domcontentloaded")
-            else:
-                route.abort("connectionreset")
+            route.abort("connectionreset")
 
         page.route("**/api/import/clip", interrupt, times=1)
         el("yt-import-submit-btn").click()
