@@ -356,6 +356,16 @@ pub enum DiffTier {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffIssue {
     pub tier: DiffTier,
+    /// Zero-based word in the whitespace-split transcript. A normal insertion
+    /// goes before this word or at the end if it equals the transcript length.
+    pub ref_index: usize,
+    /// Number of normalized tokens in that word, e.g. two for "we're".
+    /// Zero for an insertion, which occupies a gap rather than a word.
+    pub ref_word_parts: usize,
+    /// Inside an expanded word, the answer word indices of the previous,
+    /// extra and next tokens. Hyphenated tokens can share a word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_word_extra: Option<[usize; 3]>,
     pub ref_tokens: Vec<String>,
     pub hyp_tokens: Vec<String>,
 }

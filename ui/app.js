@@ -2006,6 +2006,9 @@ async function submitDictationGrade() {
       updateClipBlindspotCount(state.activeClipId, data.blindspots.length);
     }
     renderStage2Diff();
+    if (document.activeElement === input && input.value.trim() === hypothesis) {
+      dom.stageViewport.querySelector('.diff-issue-chip')?.scrollIntoView({ block: 'nearest' });
+    }
   } catch (err) {
     if (!isCurrent()) return;
     setStatus(t('status.gradeFailed', { error: err.message }), 'error');
@@ -2025,10 +2028,12 @@ function formatAcceptedNote(raw) {
   return translateAcceptedNote(raw);
 }
 
-function cleanWordForMatch(word) {
-  return String(word || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
+function diffWords(words = []) {
+  return words.map((word) =>
+    word === 'is/has' || word === 'had/would'
+      ? word.replace('/', getLocale() === 'zh' ? ' 或 ' : ' or ')
+      : word
+  ).join(' ');
 }
 
 function buildInlineDiffTokens(report, hypothesis) {
@@ -2041,50 +2046,52 @@ function buildInlineDiffTokens(report, hypothesis) {
     return words.map((w) => ({ color: 'green', text: w }));
   }
 
-  if (refWords.length === 0) {
+  if (!refWords.length || issues.some((iss) => !Number.isInteger(iss.ref_index))) {
     return issues.map((iss) => {
       const meta = classifyDiffTier(iss.tier);
-      const refStr = (iss.ref_tokens || []).join(' ');
-      const hypStr = (iss.hyp_tokens || []).join(' ');
+      const refStr = diffWords(iss.ref_tokens);
+      const hypStr = diffWords(iss.hyp_tokens);
       return { color: meta.color, text: refStr || hypStr, strike: refStr && hypStr ? hypStr : '' };
     });
   }
 
-  const tokens = [];
-  const refIssues = issues.filter((i) => Array.isArray(i.ref_tokens) && i.ref_tokens.length > 0);
-  const extraIssues = issues.filter((i) => !i.ref_tokens || i.ref_tokens.length === 0);
-
-  let issueCursor = 0;
-  let i = 0;
-  while (i < refWords.length) {
-    const curIssue = refIssues[issueCursor];
-    if (curIssue) {
-      const firstRef = cleanWordForMatch(curIssue.ref_tokens[0]);
-      const curWordNorm = cleanWordForMatch(refWords[i]);
-      if (firstRef && curWordNorm === firstRef) {
-        const spanLen = Math.min(curIssue.ref_tokens.length, refWords.length - i);
-        const surface = refWords.slice(i, i + spanLen).join(' ');
-        const meta = classifyDiffTier(curIssue.tier);
-        const hypStr = (curIssue.hyp_tokens || []).join(' ');
-        if (hypStr) {
-          tokens.push({ color: meta.color, strike: hypStr, text: surface });
-        } else {
-          tokens.push({ color: meta.color, text: `+${surface}` });
-        }
-        issueCursor++;
-        i += spanLen;
-        continue;
-      }
-    }
-    tokens.push({ color: 'green', text: refWords[i] });
-    i++;
+  // The grader aligns normalized speech, so several edits may point to a
+  // single printed word. Keep that word intact and show each detail below.
+  const byWord = new Map();
+  for (const issue of issues) {
+    if (!byWord.has(issue.ref_index)) byWord.set(issue.ref_index, []);
+    byWord.get(issue.ref_index).push(issue);
   }
-
-  for (const extra of extraIssues) {
-    const hypStr = (extra.hyp_tokens || []).join(' ');
-    if (hypStr) {
-      tokens.push({ color: 'red', strike: hypStr, text: '' });
+  const tokens = [];
+  const entered = String(hypothesis || '').trim().split(/\s+/);
+  for (let i = 0; i <= refWords.length; i++) {
+    const edits = [];
+    for (const issue of byWord.get(i) || []) {
+      if (issue.ref_tokens.length || issue.in_word_extra) edits.push(issue);
+      else tokens.push({ color: 'red', strike: diffWords(issue.hyp_tokens) });
     }
+    if (i === refWords.length) break;
+    if (!edits.length) {
+      tokens.push({ color: 'green', text: refWords[i] });
+      continue;
+    }
+    // An insertion between "it" and "is" belongs inside "it's". Show the
+    // learner's actual phrasing alongside the original contraction.
+    const inner = edits.map((issue) => issue.in_word_extra).filter(Array.isArray);
+    if (inner.length) {
+      const start = inner[0][0];
+      const extras = new Set(inner.map(([, index]) => index));
+      const context = entered.slice(start, inner.at(-1)[2] + 1).map((word, j) => ({
+        word, extra: extras.has(start + j),
+      }));
+      tokens.push({ color: 'red', context, text: refWords[i] });
+      continue;
+    }
+    const colors = edits.map((issue) => classifyDiffTier(issue.tier).color);
+    const color = colors.includes('red') ? 'red' : colors.includes('orange') ? 'orange' : colors[0];
+    const strike = diffWords(edits.flatMap((issue) => issue.hyp_tokens));
+    const omitted = !strike && edits.length === edits[0].ref_word_parts;
+    tokens.push({ color, strike, text: omitted ? `+${refWords[i]}` : refWords[i] });
   }
   return tokens;
 }
@@ -4467,6 +4474,12 @@ function renderStage2Diff() {
           dataset: { tier: t.color },
         },
         [
+          t.context ? el('span', {}, [
+            ...t.context.map(({ word, extra }) =>
+              el('span', { className: extra ? 'diff-strike' : '', text: word + ' ' })
+            ),
+            '→ ',
+          ]) : null,
           t.strike ? el('span', { className: 'diff-strike', text: t.strike }) : null,
           t.text ? el('span', { text: t.text }) : null,
         ]
@@ -4483,8 +4496,8 @@ function renderStage2Diff() {
       { className: 'diff-issues-list' },
       issues.map((iss) => {
         const meta = classifyDiffTier(iss.tier);
-        const r = (iss.ref_tokens || []).join(' ');
-        const h = (iss.hyp_tokens || []).join(' ');
+        const r = diffWords(iss.ref_tokens);
+        const h = diffWords(iss.hyp_tokens);
         const detail = r && h ? `${h} -> ${r}` : r ? `+ ${r}` : `- ${h}`;
         return el(
           'span',

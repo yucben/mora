@@ -266,7 +266,7 @@ fn canonicalize(
 enum Op {
     Equal(usize, usize),
     Delete(usize),
-    Insert(usize),
+    Insert { before: usize, hyp: usize },
     Replace(usize, usize),
 }
 
@@ -306,7 +306,7 @@ fn align_tokens(r: &SpokenWords, h: &SpokenWords) -> Vec<Op> {
             ops.push(Op::Delete(i - 1));
             i -= 1;
         } else {
-            ops.push(Op::Insert(j - 1));
+            ops.push(Op::Insert { before: i, hyp: j - 1 });
             j -= 1;
         }
     }
@@ -319,8 +319,12 @@ pub fn grade_dictation(reference: &str, hypothesis: &str, proper_nouns: &[&str])
         .iter()
         .map(|p| p.to_ascii_lowercase())
         .collect();
-    let (r_toks, stutter_groups, r_notes, _) = canonicalize(reference, true);
-    let (h_toks, _, h_notes, _) = canonicalize(hypothesis, false);
+    let (r_toks, stutter_groups, r_notes, ref_words) = canonicalize(reference, true);
+    let (h_toks, _, h_notes, hyp_words) = canonicalize(hypothesis, false);
+    let mut word_parts = vec![0; reference.split_whitespace().count()];
+    for &word in &ref_words {
+        word_parts[word] += 1;
+    }
     let ops = align_tokens(&r_toks, &h_toks);
     let (r_toks, h_toks) = (r_toks.words, h_toks.words);
 
@@ -367,16 +371,28 @@ pub fn grade_dictation(reference: &str, hypothesis: &str, proper_nouns: &[&str])
                 hard_token_errors += 1;
                 issues.push(DiffIssue {
                     tier,
+                    ref_index: ref_words[i],
+                    ref_word_parts: word_parts[ref_words[i]],
+                    in_word_extra: None,
                     ref_tokens: vec![rw.clone()],
                     hyp_tokens: vec![],
                 });
             }
-            Op::Insert(j) => {
+            Op::Insert { before, hyp } => {
                 hard_token_errors += 1;
+                let inside = before > 0 && before < ref_words.len()
+                    && ref_words[before - 1] == ref_words[before];
                 issues.push(DiffIssue {
                     tier: DiffTier::ExtraWord,
+                    ref_index: ref_words.get(before).copied().unwrap_or(word_parts.len()),
+                    ref_word_parts: 0,
+                    in_word_extra: inside.then(|| [
+                        hyp_words[hyp.saturating_sub(1)],
+                        hyp_words[hyp],
+                        hyp_words[(hyp + 1).min(hyp_words.len() - 1)],
+                    ]),
                     ref_tokens: vec![],
-                    hyp_tokens: vec![h_toks[j].clone()],
+                    hyp_tokens: vec![h_toks[hyp].clone()],
                 });
             }
             Op::Replace(i, j) => {
@@ -396,6 +412,9 @@ pub fn grade_dictation(reference: &str, hypothesis: &str, proper_nouns: &[&str])
                 hard_token_errors += 1;
                 issues.push(DiffIssue {
                     tier,
+                    ref_index: ref_words[i],
+                    ref_word_parts: word_parts[ref_words[i]],
+                    in_word_extra: None,
                     ref_tokens: vec![rw.clone()],
                     hyp_tokens: vec![hw.clone()],
                 });
@@ -673,6 +692,39 @@ mod tests {
                 rep.issues
             );
         }
+    }
+
+    #[test]
+    fn corrections_follow_display_words_even_after_expansion() {
+        // The two contractions and the hyphenated word each occupy one place in the transcript.
+        let report = grade_dictation(
+            "We're at the two-story house and it's near the bridge.",
+            "We at the two story house and it is near bridge.",
+            &[],
+        );
+        assert_eq!(report.issues.len(), 2);
+        let first = &report.issues[0];
+        assert_eq!(first.ref_index, 0);
+        assert_eq!(first.ref_word_parts, 2);
+        assert_eq!(first.ref_tokens, ["are"]);
+        assert_eq!(report.issues[1].ref_index, 8);
+        assert_eq!(report.issues[1].ref_tokens, ["the"]);
+    }
+
+    #[test]
+    fn extra_words_point_to_the_gap_before_the_next_display_word() {
+        let report = grade_dictation("We can go.", "Now we really can go there.", &[]);
+        let gaps: Vec<_> = report.issues.iter().map(|issue| issue.ref_index).collect();
+        assert_eq!(gaps, [0, 1, 3]);
+        assert!(report.issues.iter().all(|issue| issue.tier == DiffTier::ExtraWord));
+        assert!(report.issues.iter().all(|issue| issue.in_word_extra.is_none()));
+
+        let report = grade_dictation("We ate twenty-four cookies.", "We ate twenty or four cookies.", &[]);
+        assert_eq!(report.issues[0].ref_index, 2);
+        assert_eq!(report.issues[0].in_word_extra, Some([2, 3, 4]));
+
+        let report = grade_dictation("We ate twenty-four cookies.", "We ate twenty-or-four cookies.", &[]);
+        assert_eq!(report.issues[0].in_word_extra, Some([2, 2, 2]));
     }
 
     #[test]
