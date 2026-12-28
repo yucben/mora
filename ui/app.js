@@ -4649,6 +4649,11 @@ function renderStage3() {
   const root = el('section', {
     className: 'stage-container',
     dataset: { testid: 'stage-view-3' },
+    onPointerdown: event => {
+      if (!event.target.closest('#note-options, button, input, label, textarea, select, a')) {
+        clearNoteSelection();
+      }
+    },
   });
 
   // Context card (Prev / Active with highlighted weak forms / Next)
@@ -4676,7 +4681,7 @@ function renderStage3() {
     pin: span => {
       const options = document.getElementById('note-options');
       if (!options) return;
-      options.savedRange = span;
+      options.savedRange = span || '';
       window.getSelection().removeAllRanges();
       updateSaveNoteButton();
     },
@@ -4786,14 +4791,22 @@ function onTranscriptContextChanged() {
   void loadStageResources();
 }
 
-// A textarea takes over the browser selection. Keep the selected occurrence
-// visible in the options until the learner clears it or selects another span.
+// Keep lessonSelection's three states when focus moves into the note form.
+// An ambiguous range (null) must never become a whole-sentence draft ('').
 function noteSelection() {
   const options = document.getElementById('note-options');
   const selection = lessonSelection();
   if (!options) return selection;
-  if (selection !== '') options.savedRange = null;
-  return selection === '' && options.savedRange ? options.savedRange : selection;
+  if (selection === '') return options.savedRange;
+  options.savedRange = '';
+  return selection;
+}
+
+function clearNoteSelection() {
+  const options = document.getElementById('note-options');
+  if (!options || options.savedRange === '') return;
+  options.savedRange = '';
+  updateSaveNoteButton();
 }
 
 function updateSaveNoteButton() {
@@ -4861,7 +4874,7 @@ async function saveStudyNote() {
     }
     const saved = card.querySelector('#note-options') ?? card.draft ?? options;
     saved.querySelector('textarea').value = '';
-    saved.savedRange = null;
+    saved.savedRange = '';
     saved.open = false;
     for (const input of saved.querySelectorAll('input')) input.checked = input.defaultChecked;
     setStatus(t('notes.saved'), 'ok');
@@ -4877,17 +4890,23 @@ async function saveStudyNote() {
 }
 
 function renderNoteOptions(translation) {
+  function keepSelection() {
+    const selection = lessonSelection();
+    if (selection === '') return;
+    options.savedRange = selection;
+    window.getSelection().removeAllRanges();
+  }
+
   const options = el('details', {
     id: 'note-options', className: 'note-options',
-    onPointerdown: () => {
-      const selection = lessonSelection();
-      if (selection) options.savedRange = selection;
-    },
+    onPointerdown: keepSelection,
+    onFocusin: keepSelection,
+    onToggle: () => { if (!options.open && options.isConnected) clearNoteSelection(); },
   }, [
     el('summary', { dataset: { testid: 'note-options' }, text: t('notes.options') }),
     el('button', {
       type: 'button', className: 'btn pinned-selection', hidden: true,
-      onClick: () => { options.savedRange = null; updateSaveNoteButton(); },
+      onClick: clearNoteSelection,
     }),
     translation ? includeOption('translation', translation, t('notes.translation'), true) : null,
     el('div', { className: 'note-extras' }),
@@ -4896,6 +4915,7 @@ function renderNoteOptions(translation) {
       placeholder: t('notes.comment'), 'aria-label': t('notes.comment'),
     }),
   ]);
+  options.savedRange = '';
   return options;
 }
 
@@ -4924,7 +4944,7 @@ function renderStage3Context() {
   // Keep the draft on this card only. Navigation mounts a fresh card.
   const previous = card.querySelector('#note-options');
   if (previous) {
-    previous.savedRange = noteSelection() || null;
+    previous.savedRange = noteSelection();
     card.draft = previous;
   }
   card.replaceChildren();
