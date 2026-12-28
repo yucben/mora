@@ -247,7 +247,13 @@ mod tests {
         for (stage, detail, logged_stage, expected, status) in [
             ("probe", "ERROR_CODE:too_short", "probe", TooShort, None),
             ("probe", "ERROR_CODE:live", "probe", Live, None),
-            ("probe", "ERROR_CODE:single_video", "probe", SingleVideo, None),
+            (
+                "probe",
+                "ERROR_CODE:single_video",
+                "probe",
+                SingleVideo,
+                None,
+            ),
             ("probe", "ERROR_CODE:unknown-code", "probe", Unknown, None),
             ("probe", "yt-dlp metadata extraction failed: HTTP 429", "probe", RateLimit, Some(429)),
             ("downloading", "Media download failed: HTTP 403", "downloading", Forbidden, Some(403)),

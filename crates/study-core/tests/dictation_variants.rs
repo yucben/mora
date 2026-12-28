@@ -16,7 +16,11 @@ fn check_pair(left: &str, right: &str, equivalent: bool) {
 #[test]
 fn perfect_and_modal_auxiliaries_depend_on_the_following_verb() {
     for (short, full, wrong) in [
-        ("She's been waiting.", "She has been waiting.", "She is been waiting."),
+        (
+            "She's been waiting.",
+            "She has been waiting.",
+            "She is been waiting.",
+        ),
         ("She's late.", "She is late.", "She has late."),
         ("He's never seen it.", "He has never seen it.", "He is never seen it."),
         ("She's eaten dinner.", "She has eaten dinner.", "She is eaten dinner."),
@@ -26,7 +30,11 @@ fn perfect_and_modal_auxiliaries_depend_on_the_following_verb() {
         ("She's being kind.", "She is being kind.", "She has being kind."),
         ("He's just arrived.", "He has just arrived.", "He is just arrived."),
         ("I'd had enough.", "I had had enough.", "I had enough."),
-        ("He'd already gone.", "He had already gone.", "He would already gone."),
+        (
+            "He'd already gone.",
+            "He had already gone.",
+            "He would already gone.",
+        ),
         ("I'd forgotten.", "I had forgotten.", "I would forgotten."),
         ("They'd written back.", "They had written back.", "They would written back."),
         ("We'd just finished.", "We had just finished.", "We would just finished."),
@@ -99,7 +107,7 @@ fn small_cardinals_work_in_both_directions_without_guessing_digit_strings() {
     for (n, word) in words.iter().enumerate() {
         check_pair(&n.to_string(), word, true);
         check_pair(&n.to_string(), &word.replace('-', " "), true);
-        check_pair(&n.to_string(), &words[(n+1)%100], false);
+        check_pair(&n.to_string(), &words[(n + 1) % 100], false);
     }
     check_pair("We saved 45%.", "We saved forty-five percent.", true);
     check_pair("A 24-hour trip.", "A twenty-four hour trip.", true);
@@ -130,7 +138,11 @@ fn offline_coach_preserves_both_uses_of_the_same_contraction() {
         padded_end_ms: 5000,
     };
     let report = OfflineHeuristicCoach::default().analyze_segment(&segment);
-    let expansions: Vec<_> = report.contractions.iter().map(|c| c.args[0].as_str()).collect();
+    let expansions: Vec<_> = report
+        .contractions
+        .iter()
+        .map(|c| c.args[0].as_str())
+        .collect();
     assert_eq!(expansions, ["she has", "she is"]);
     assert_eq!(report.contractions[0].phrase, "She’s");
 }
@@ -138,17 +150,23 @@ fn offline_coach_preserves_both_uses_of_the_same_contraction() {
 #[test]
 fn orig_positions_even_when_punctuation_splits_words() {
     for (reference, typed, index, parts, missing) in [
-        ("She’s — already been told — 24 times.", "She's already been told twenty five times.", 6, 2, "four"),
+        (
+            "She’s — already been told — 24 times.",
+            "She's already been told twenty five times.",
+            6,
+            2,
+            "four",
+        ),
         ("He’s been waiting.", "He's waiting.", 1, 1, "been"),
         ("We paid 45% — at the door.", "We paid 46% at the door.", 2, 3, "five"),
         ("I’ve seen it ... in the morning.", "I've seen it in morning.", 5, 1, "the"),
         ("I’d been working late.", "I'd be working late.", 1, 1, "been"),
     ] {
-        let report = grade_dictation(reference,typed,&[]);
+        let report = grade_dictation(reference, typed, &[]);
         assert_eq!(report.issues.len(), 1, "{reference:?} -> {report:?}");
-        let issue=&report.issues[0];
-        assert_eq!(issue.ref_index,index);
-        assert_eq!(issue.ref_word_parts,parts);
-        assert_eq!(issue.ref_tokens,[missing]);
+        let issue = &report.issues[0];
+        assert_eq!(issue.ref_index, index);
+        assert_eq!(issue.ref_word_parts, parts);
+        assert_eq!(issue.ref_tokens, [missing]);
     }
 }

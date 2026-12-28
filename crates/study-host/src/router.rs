@@ -1064,7 +1064,11 @@ pub fn dispatch(
                 Err(e) => return HttpResponse::error(400, format!("invalid JSON body: {e}")),
             };
             match ctx.store.update_note_checked(
-                &id, req.comment.as_deref(), req.status, req.expected_comment.as_deref(), req.expected_status,
+                &id,
+                req.comment.as_deref(),
+                req.status,
+                req.expected_comment.as_deref(),
+                req.expected_status,
             ) {
                 Ok(note) => HttpResponse::json(200, &note),
                 Err(e) => HttpResponse::from_core_error(e),

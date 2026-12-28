@@ -408,10 +408,16 @@ impl ImportManager {
         })
     }
 
-    pub fn start_import(&self, mut req: ImportClipRequest) -> Result<ImportJobSnapshot, ImportError> {
+    pub fn start_import(
+        &self,
+        mut req: ImportClipRequest,
+    ) -> Result<ImportJobSnapshot, ImportError> {
         let reuse_only = req.reuse_only;
         let library_key = req.library_key.take();
-        if library_key.as_ref().is_some_and(|key| *key != self.store.library_key()) {
+        if library_key
+            .as_ref()
+            .is_some_and(|key| *key != self.store.library_key())
+        {
             return Err(ImportError::Conflict("study library changed".into()));
         }
         let operation_id = req.operation_id.take();
@@ -429,8 +435,11 @@ impl ImportManager {
                 return Err(ImportError::BadRequest("Invalid import operation".into()));
             }
             let options = ImportOptions {
-                library_key, video_id: video_id.clone(), title: validated.title.clone(),
-                kind: validated.kind.clone(), keep_video: *keep_video,
+                library_key,
+                video_id: video_id.clone(),
+                title: validated.title.clone(),
+                kind: validated.kind.clone(),
+                keep_video: *keep_video,
             };
             if let Some(existing) = self.get_job(&id) {
                 return existing.replay(&options);
@@ -518,7 +527,9 @@ impl ImportManager {
                             return Ok(existing.clone());
                         }
                         if matches!(validated.scope, ImportScope::Whole { .. }) {
-                            return Err(ImportError::Busy("This video is already being imported".into()));
+                            return Err(ImportError::Busy(
+                                "This video is already being imported".into(),
+                            ));
                         }
                         return Err(ImportError::Conflict(format!(
                             "an import job is already running for clip '{}'",
@@ -537,9 +548,14 @@ impl ImportManager {
             } else {
                 let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
                 // A tab may still be watching the first job of the previous host.
-                let started = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default().as_nanos();
-                (format!("imp-{:x}-{started:x}-{seq:x}", std::process::id()), None)
+                let started = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                (
+                    format!("imp-{:x}-{started:x}-{seq:x}", std::process::id()),
+                    None,
+                )
             };
             let snapshot = ImportJobSnapshot {
                 job_id: job_id.clone(),
@@ -1100,7 +1116,11 @@ fn extract_video_slug(url: &str) -> String {
 
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if host.eq_ignore_ascii_case("youtu.be") {
-        return if segments.len() == 1 { segments[0].into() } else { String::new() };
+        return if segments.len() == 1 {
+            segments[0].into()
+        } else {
+            String::new()
+        };
     }
     if segments.len() >= 2 && matches!(segments[0], "shorts" | "embed" | "live" | "v") {
         return segments[1].to_string();
@@ -1384,7 +1404,10 @@ mod tests {
             assert_eq!(extract_video_slug(&encoded.url), "-Ab_cd12345");
         }
         for bad in ["abc%2Fdef", "abc%26def", "abc%252Ddef", "abc%3", "abc%zz"] {
-            assert!(validate_import_request(whole(&format!("https://youtube.com/watch?v={bad}"))).is_err());
+            assert!(
+                validate_import_request(whole(&format!("https://youtube.com/watch?v={bad}")))
+                    .is_err()
+            );
         }
         for alias in ["-ab_cd12345", "-Ab-cd12345", "_Ab_cd12345"] {
             let req = whole(&format!("https://youtube.com/shorts/{alias}"));

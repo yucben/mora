@@ -229,7 +229,12 @@ fn char_similarity(a: &str, b: &str) -> f32 {
 fn canonicalize(
     text: &str,
     detect_stutters: bool,
-) -> (SpokenWords, Vec<(Vec<usize>, Vec<usize>)>, Vec<String>, Vec<usize>) {
+) -> (
+    SpokenWords,
+    Vec<(Vec<usize>, Vec<usize>)>,
+    Vec<String>,
+    Vec<usize>,
+) {
     let (spoken, notes, surface) = normalize(text);
     let out = &spoken.words;
 
@@ -306,7 +311,10 @@ fn align_tokens(r: &SpokenWords, h: &SpokenWords) -> Vec<Op> {
             ops.push(Op::Delete(i - 1));
             i -= 1;
         } else {
-            ops.push(Op::Insert { before: i, hyp: j - 1 });
+            ops.push(Op::Insert {
+                before: i,
+                hyp: j - 1,
+            });
             j -= 1;
         }
     }
@@ -380,17 +388,20 @@ pub fn grade_dictation(reference: &str, hypothesis: &str, proper_nouns: &[&str])
             }
             Op::Insert { before, hyp } => {
                 hard_token_errors += 1;
-                let inside = before > 0 && before < ref_words.len()
+                let inside = before > 0
+                    && before < ref_words.len()
                     && ref_words[before - 1] == ref_words[before];
                 issues.push(DiffIssue {
                     tier: DiffTier::ExtraWord,
                     ref_index: ref_words.get(before).copied().unwrap_or(word_parts.len()),
                     ref_word_parts: 0,
-                    in_word_extra: inside.then(|| [
-                        hyp_words[hyp.saturating_sub(1)],
-                        hyp_words[hyp],
-                        hyp_words[(hyp + 1).min(hyp_words.len() - 1)],
-                    ]),
+                    in_word_extra: inside.then(|| {
+                        [
+                            hyp_words[hyp.saturating_sub(1)],
+                            hyp_words[hyp],
+                            hyp_words[(hyp + 1).min(hyp_words.len() - 1)],
+                        ]
+                    }),
                     ref_tokens: vec![],
                     hyp_tokens: vec![h_toks[hyp].clone()],
                 });
@@ -716,14 +727,28 @@ mod tests {
         let report = grade_dictation("We can go.", "Now we really can go there.", &[]);
         let gaps: Vec<_> = report.issues.iter().map(|issue| issue.ref_index).collect();
         assert_eq!(gaps, [0, 1, 3]);
-        assert!(report.issues.iter().all(|issue| issue.tier == DiffTier::ExtraWord));
-        assert!(report.issues.iter().all(|issue| issue.in_word_extra.is_none()));
+        assert!(report
+            .issues
+            .iter()
+            .all(|issue| issue.tier == DiffTier::ExtraWord));
+        assert!(report
+            .issues
+            .iter()
+            .all(|issue| issue.in_word_extra.is_none()));
 
-        let report = grade_dictation("We ate twenty-four cookies.", "We ate twenty or four cookies.", &[]);
+        let report = grade_dictation(
+            "We ate twenty-four cookies.",
+            "We ate twenty or four cookies.",
+            &[],
+        );
         assert_eq!(report.issues[0].ref_index, 2);
         assert_eq!(report.issues[0].in_word_extra, Some([2, 3, 4]));
 
-        let report = grade_dictation("We ate twenty-four cookies.", "We ate twenty-or-four cookies.", &[]);
+        let report = grade_dictation(
+            "We ate twenty-four cookies.",
+            "We ate twenty-or-four cookies.",
+            &[],
+        );
         assert_eq!(report.issues[0].in_word_extra, Some([2, 2, 2]));
     }
 

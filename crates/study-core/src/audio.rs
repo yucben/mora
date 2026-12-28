@@ -850,7 +850,11 @@ mod tests {
         let sr = 16_000;
         let speech: Vec<f32> = (0..6720)
             .map(|i| {
-                let gain = if (1280..5440).contains(&i) { 0.3 } else { 0.008 };
+                let gain = if (1280..5440).contains(&i) {
+                    0.3
+                } else {
+                    0.008
+                };
                 (i as f32 * 0.08).sin() * gain
             })
             .collect();
@@ -892,7 +896,10 @@ mod tests {
             let report = analyze_fluency(&original, &take, sr);
             assert!(!report.passed);
             assert!((report.pace_ratio - ratio).abs() < 0.01);
-            assert!(report.structured_flags.iter().any(|f| f.code == "pace_deviation"));
+            assert!(report
+                .structured_flags
+                .iter()
+                .any(|f| f.code == "pace_deviation"));
         }
     }
 

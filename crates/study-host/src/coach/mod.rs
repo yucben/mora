@@ -197,7 +197,11 @@ pub fn respond(
     // Both teaching languages target Simplified Chinese for the translation.
     // Borrow just that field, never the explanation or its readiness state.
     let other_translation = || {
-        let other = if settings.language == "zh" { "en" } else { "zh" };
+        let other = if settings.language == "zh" {
+            "en"
+        } else {
+            "zh"
+        };
         let other_key = lesson_key(&id, &context, other);
         let cache = ctx.store.lesson_cache(&id, &other_key).ok()?;
         cache.load().ok()?.map(|lesson| lesson.translation)
@@ -241,8 +245,8 @@ pub fn respond(
         data["examples"] = json!(lesson.examples);
         data["explanations"] = json!(lesson.sections());
     } else {
-        let translation = other_translation()
-            .or_else(|| ctx.store.context_translation(&clip, seg_id, &context));
+        let translation =
+            other_translation().or_else(|| ctx.store.context_translation(&clip, seg_id, &context));
         data["translation"] = json!(translation);
     }
     data["context"] = json!(context);

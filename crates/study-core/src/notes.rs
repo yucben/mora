@@ -170,14 +170,19 @@ fn save_identity(
     segment_id: u32,
     draft: &NoteDraft,
 ) -> Result<Option<(String, String)>, CoreError> {
-    let Some(save) = &draft.save_id else { return Ok(None) };
+    let Some(save) = &draft.save_id else {
+        return Ok(None);
+    };
     if save.time_ms >= 100_000_000_000_000 {
         return Err(CoreError::InvalidParameter("invalid note save time".into()));
     }
     let note_id = format!("note-{:014}{:06}", save.time_ms, save.nonce[0] % 1_000_000);
     // A lesson can finish loading between a save and a retry. Only the user's
     // choice to include the translation matters, not the generated text.
-    let intent = NoteDraft { translation: None, ..draft.clone() };
+    let intent = NoteDraft {
+        translation: None,
+        ..draft.clone()
+    };
     let bytes = serde_json::to_vec(&(id, segment_id, intent))
         .map_err(|e| CoreError::Parse(e.to_string()))?;
     Ok(Some((note_id, format!("{:016x}", fnv1a64(&bytes)))))
@@ -187,13 +192,17 @@ fn committed_save(
     root: &Path,
     identity: &Option<(String, String)>,
 ) -> Result<Option<StudyNote>, CoreError> {
-    let Some((id, fingerprint)) = identity else { return Ok(None) };
+    let Some((id, fingerprint)) = identity else {
+        return Ok(None);
+    };
     if !root.join(id).try_exists()? {
         return Ok(None);
     }
     let note = read_note(root, id)?;
     if note.save_fingerprint.as_ref() != Some(fingerprint) {
-        return Err(CoreError::Conflict("study note save id already used".into()));
+        return Err(CoreError::Conflict(
+            "study note save id already used".into(),
+        ));
     }
     Ok(Some(note))
 }
@@ -708,10 +717,13 @@ mod tests {
     #[test]
     fn retries_find_one_committed_note_after_concurrent_saves_edits_and_restart() {
         let lib = Library::staged();
-        let draft = |nonce| serde_json::from_value::<NoteDraft>(serde_json::json!({
-            "selected_text": "running", "comment": "original",
-            "save_id": { "time_ms": 1729000000000_u64, "nonce": [nonce, 2, 3, 4] }
-        })).unwrap();
+        let draft = |nonce| {
+            serde_json::from_value::<NoteDraft>(serde_json::json!({
+                "selected_text": "running", "comment": "original",
+                "save_id": { "time_ms": 1729000000000_u64, "nonce": [nonce, 2, 3, 4] }
+            }))
+            .unwrap()
+        };
         thread::scope(|scope| {
             for _ in 0..3 {
                 scope.spawn(|| {
@@ -725,17 +737,29 @@ mod tests {
         let first = &notes[0];
         let mut late = draft(1);
         late.translation = Some("A late translation".into());
-        assert_eq!(lib.store.save_note(&lib.id, 2, late.clone()).unwrap(), *first);
+        assert_eq!(
+            lib.store.save_note(&lib.id, 2, late.clone()).unwrap(),
+            *first
+        );
         late.omit_translation = true;
-        assert!(matches!(lib.store.save_note(&lib.id, 2, late), Err(CoreError::Conflict(_))));
+        assert!(matches!(
+            lib.store.save_note(&lib.id, 2, late),
+            Err(CoreError::Conflict(_))
+        ));
         let audio = lib.store.note_audio(&first.id).unwrap();
         let second = lib.store.save_note(&lib.id, 2, draft(2)).unwrap();
         assert_ne!(first.id, second.id);
         let mut different = draft(1);
         different.comment = "an unrelated save".into();
-        assert!(matches!(lib.store.save_note(&lib.id, 2, different), Err(CoreError::Conflict(_))));
+        assert!(matches!(
+            lib.store.save_note(&lib.id, 2, different),
+            Err(CoreError::Conflict(_))
+        ));
 
-        let edited = lib.store.update_note(&first.id, Some("reviewed"), None).unwrap();
+        let edited = lib
+            .store
+            .update_note(&first.id, Some("reviewed"), None)
+            .unwrap();
         fs::remove_dir_all(lib.store.clip_dir(&lib.id)).unwrap();
         let reopened = ClipStore::new(lib.store.clips_root());
         assert_eq!(reopened.save_note(&lib.id, 2, draft(1)).unwrap(), edited);
@@ -749,10 +773,14 @@ mod tests {
         let lib = Library::staged();
         let note = lib.store.create_note(&lib.id, 2, None, None).unwrap();
         let edit = |status, comment| {
-            lib.store.update_note_checked(&note.id, comment, Some(status), Some(""), Some(Pending))
+            lib.store
+                .update_note_checked(&note.id, comment, Some(status), Some(""), Some(Pending))
         };
         let current = edit(Mastered, None).unwrap();
-        assert!(matches!(edit(Reviewing, Some("peer")), Err(CoreError::Conflict(_))));
+        assert!(matches!(
+            edit(Reviewing, Some("peer")),
+            Err(CoreError::Conflict(_))
+        ));
         assert_eq!(lib.store.list_notes().unwrap(), [current.clone()]);
         assert_eq!(edit(Mastered, None).unwrap(), current);
     }

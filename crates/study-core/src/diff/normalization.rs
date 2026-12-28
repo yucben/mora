@@ -15,7 +15,10 @@ fn words(text: &str) -> Vec<Word<'_>> {
     for (surface, chunk) in text.split_whitespace().enumerate() {
         let bytes = chunk.as_bytes();
         let mut start = None;
-        for (i, ch) in chunk.char_indices().chain(std::iter::once((chunk.len(), ' '))) {
+        for (i, ch) in chunk
+            .char_indices()
+            .chain(std::iter::once((chunk.len(), ' ')))
+        {
             let prev = i.checked_sub(1).and_then(|j| bytes.get(j));
             let next = bytes.get(i + ch.len_utf8());
             let apostrophe = matches!(ch, '\'' | '’' | '‘' | 'ʼ' | '＇')
@@ -28,12 +31,15 @@ fn words(text: &str) -> Vec<Word<'_>> {
                 && ((matches!(ch, '.' | ',' | ':' | '/' | '-')
                     && prev.is_some_and(u8::is_ascii_digit))
                     || (start.is_none() && matches!(ch, '-' | '−' | '.')));
-            let initial = start.is_some_and(|j| i == j + 1)
-                && prev.is_some_and(u8::is_ascii_alphabetic);
-            let abbreviation = initial && ch == '.' && next.is_some_and(u8::is_ascii_alphabetic)
+            let initial =
+                start.is_some_and(|j| i == j + 1) && prev.is_some_and(u8::is_ascii_alphabetic);
+            let abbreviation = initial
+                && ch == '.'
+                && next.is_some_and(u8::is_ascii_alphabetic)
                 && bytes.get(i + 2) == Some(&b'.');
             let code = initial && ch == '-' && before_digit;
-            if ch.is_ascii_alphanumeric() || apostrophe || number_separator || abbreviation || code {
+            if ch.is_ascii_alphanumeric() || apostrophe || number_separator || abbreviation || code
+            {
                 start.get_or_insert(i);
                 continue;
             }
@@ -48,10 +54,20 @@ fn words(text: &str) -> Vec<Word<'_>> {
                 {
                     key.remove(1); // U.S. and G-20
                 }
-                words.push(Word { original, key, surface, ends_clause: false });
+                words.push(Word {
+                    original,
+                    key,
+                    surface,
+                    ends_clause: false,
+                });
             }
             if ch == '%' {
-                words.push(Word { original: "%", key: "percent".into(), surface, ends_clause: false });
+                words.push(Word {
+                    original: "%",
+                    key: "percent".into(),
+                    surface,
+                    ends_clause: false,
+                });
             } else if matches!(ch, '.' | '!' | '?' | ';' | ':' | ',') {
                 if let Some(last) = words.last_mut() {
                     last.ends_clause = true;
@@ -120,8 +136,10 @@ impl SpokenWords {
             return true;
         }
         match pair {
-            (IS_OR_HAS, "is" | "has") | ("is" | "has", IS_OR_HAS)
-            | (HAD_OR_WOULD, "had" | "would") | ("had" | "would", HAD_OR_WOULD) => true,
+            (IS_OR_HAS, "is" | "has")
+            | ("is" | "has", IS_OR_HAS)
+            | (HAD_OR_WOULD, "had" | "would")
+            | ("had" | "would", HAD_OR_WOULD) => true,
             // Omitting "been" from "she's been waiting" changes the inferred
             // auxiliary, even though the learner typed the same contraction.
             ("is", "has") | ("has", "is") | ("would", "had") | ("had", "would") => {
@@ -149,7 +167,9 @@ fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
         return None;
     }
     // Look through a short adverb phrase without borrowing a verb from the next clause.
-    let mut following = rest.windows(2).take(5)
+    let mut following = rest
+        .windows(2)
+        .take(5)
         .take_while(|pair| !pair[0].ends_clause)
         .map(|pair| pair[1].key.as_str());
     let verb = following.find(|s| !matches!(*s, "already" | "always" | "also" | "ever" | "finally"
@@ -158,12 +178,21 @@ fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
     let after = following.next().unwrap_or("");
     let Some(&[subject, auxiliary]) = expansion else {
         // A noun's possessive ending alone is no evidence of an auxiliary.
-        return word.strip_suffix("'s").filter(|_| verb == "been").map(|noun| (noun, "has"));
+        return word
+            .strip_suffix("'s")
+            .filter(|_| verb == "been")
+            .map(|noun| (noun, "has"));
     };
     let auxiliary = match auxiliary {
         "would" if unchanged_participle(verb) => HAD_OR_WOULD,
         "would" if verb == "better" || participle(verb) => "had",
-        "is" if matches!(verb, "been" | "had" | "got" | "gotten" | "fallen" | "risen" | "arrived") => "has",
+        "is" if matches!(
+            verb,
+            "been" | "had" | "got" | "gotten" | "fallen" | "risen" | "arrived"
+        ) =>
+        {
+            "has"
+        }
         "is" if participle(verb) => match after {
             "by" => "is",
             // In "he's sent them a link" the recipient is already present.
@@ -172,9 +201,9 @@ fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
             _ if matches!(verb, "given" | "told" | "shown" | "offered" | "awarded" | "sent"
                 | "paid" | "promised" | "asked" | "taught") => IS_OR_HAS,
             _ if is_bare_object(verb, after) => "has",
-            "her" | "it" | "a" | "an" | "the"
-            | "my" | "our" | "his" | "your" | "their" | "this" | "that" | "these" | "those"
-            | "anything" | "something" | "nothing" | "everything" => "has",
+            "her" | "it" | "a" | "an" | "the" | "my" | "our" | "his" | "your" | "their"
+            | "this" | "that" | "these" | "those" | "anything" | "something" | "nothing"
+            | "everything" => "has",
             _ if matches!(verb, "tired" | "excited" | "bored" | "worried" | "married") => "is",
             _ => IS_OR_HAS, // Active perfect or passive/adjective, e.g. "she's gone".
         },
@@ -188,8 +217,11 @@ pub(crate) fn spoken_contractions(text: &str) -> Vec<(&str, String)> {
     let mut notes = Vec::new();
     for (i, word) in words.iter().enumerate() {
         if let Some((subject, auxiliary)) = contraction(&words[i..]) {
-            let readings = auxiliary.split('/').map(|v| format!("{subject} {v}"))
-                .collect::<Vec<_>>().join(" / ");
+            let readings = auxiliary
+                .split('/')
+                .map(|v| format!("{subject} {v}"))
+                .collect::<Vec<_>>()
+                .join(" / ");
             notes.push((word.original, readings));
         }
     }
@@ -220,5 +252,12 @@ pub(super) fn normalize(text: &str) -> (SpokenWords, Vec<String>, Vec<usize>) {
         surface.resize(tokens.len(), word.surface);
         contracted.resize(tokens.len(), false);
     }
-    (SpokenWords { words: tokens, contracted }, notes, surface)
+    (
+        SpokenWords {
+            words: tokens,
+            contracted,
+        },
+        notes,
+        surface,
+    )
 }
