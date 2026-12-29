@@ -4160,8 +4160,10 @@ function youtubeImportTitle(yt) {
 function matchesYoutubeJob(expected, job) {
   if (!expected.clip_id) return true;
   const yt = state.ytImport;
-  if (job.job_id !== expected.job_id || job.clip_id !== expected.clip_id ||
-      (job.clip && job.clip.id !== expected.clip_id) ||
+  const reuseSaved = job.status === 'done' && job.stage === 'saved' &&
+    job.clip?.id === job.clip_id && job.clip?.youtube?.video_id === yt.probe.video_id;
+  if (job.job_id !== expected.job_id ||
+      (!reuseSaved && (job.clip_id !== expected.clip_id || (job.clip && job.clip.id !== expected.clip_id))) ||
       (job.clip?.youtube && job.clip.youtube.video_id !== yt.probe.video_id)) return false;
   if (!expected.job_id.startsWith('web-')) return true;
   const options = job.options;
@@ -5249,7 +5251,7 @@ function renderStage3Coach() {
       const detail = translateCoachNote(c, phrase);
       const prev = renderedMap.get(key);
       const ipa = t('stage3.contractionTag');
-      const reading = prev?.ipa === ipa && prev.detail !== detail ? `${key}\0${detail}` : key;
+      const reading = detail && prev?.ipa === ipa && prev.detail !== detail ? `${key}\0${detail}` : key;
       renderedMap.set(reading, {
         phrase,
         ipa,

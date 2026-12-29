@@ -6,7 +6,10 @@ const unsavedDrafts = new Set();
 function warnBeforeLeaving(event) {
   let unresolved = false;
   for (const entry of [...unsavedDrafts]) {
-    if (typeof entry === 'string' || entry.checkUnload()) unresolved = true;
+    if (typeof entry !== 'string' && entry.checkUnload()) unresolved = true;
+  }
+  for (const entry of unsavedDrafts) {
+    if (typeof entry === 'string') unresolved = true;
   }
   if (!unresolved) return;
   event.preventDefault();
@@ -131,8 +134,8 @@ export function studySession(libraryKey, onWriteFailure) {
     function accept(current) {
       text = base = current;
       memory.delete(name);
+      trackUnsaved(key, false);
       if (key && (other !== null || local != null)) {
-        trackUnsaved(key, false);
         try { sessionStorage.removeItem(key); } catch { warnOnce(); }
         local = null;
       }
@@ -176,8 +179,12 @@ export function studySession(libraryKey, onWriteFailure) {
         if (writing.get(name) !== pending) return false;
         const current = shared();
         if (current !== undefined && current !== expected && current !== text) return true;
-        commit();
-        return memory.has(name);
+        write(name, text || null);
+        if (memory.has(name)) return true;
+        writing.delete(name);
+        accept(text);
+        trackUnsaved(pending, false);
+        return false;
       }
 
       function commit() {
@@ -189,6 +196,7 @@ export function studySession(libraryKey, onWriteFailure) {
         else {
           write(name, text || null);
           if (!memory.has(name)) accept(text);
+          else trackUnsaved(key, true);
         }
         trackUnsaved(pending, false);
       }

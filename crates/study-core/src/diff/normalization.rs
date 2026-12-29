@@ -139,9 +139,15 @@ fn unchanged_participle(word: &str) -> bool {
 }
 
 fn participle(word: &str) -> bool {
-    (word.len() >= 4 && word.ends_with("ed")
-        && !matches!(word, "shed" | "need" | "feed" | "bleed" | "breed" | "heed" | "seed"
-            | "speed" | "weed" | "exceed" | "proceed" | "succeed"))
+    (word.len() >= 4
+        && word.ends_with("ed")
+        && word != "shed"
+        && (!word.ends_with("eed")
+            || matches!(
+                word,
+                "agreed" | "disagreed" | "freed" | "guaranteed" | "decreed" | "refereed"
+                    | "kneed" | "teed" | "peed"
+            )))
         || unchanged_participle(word)
         || matches!(word, "beaten" | "been" | "begun" | "bitten" | "blown" | "born" | "borne"
             | "bought" | "broken" | "brought" | "built" | "caught" | "chosen" | "done" | "drawn"
@@ -190,7 +196,7 @@ fn is_bare_object(verb: &str, after: &str) -> bool {
         && !matches!(after, "" | "as" | "at" | "by" | "on" | "to" | "of" | "off"
             | "from" | "in" | "for" | "with" | "without" | "before" | "after" | "since"
             | "and" | "or" | "but" | "here" | "there" | "now" | "again" | "today" | "often"
-            | "every" | "each" | "all" | "once" | "twice" | "last" | "next" | "this" | "that")
+            | "every" | "each" | "once" | "twice" | "last" | "next" | "this" | "that")
 }
 
 fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
@@ -202,7 +208,7 @@ fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
     // Look through a short adverb phrase without borrowing a verb from the next clause.
     let mut following = rest
         .windows(2)
-        .take(5)
+        .take(6)
         .take_while(|pair| !pair[0].ends_clause)
         .map(|pair| pair[1].key.as_str());
     let verb = following.find(|s| !matches!(*s, "already" | "always" | "also" | "ever" | "finally"
@@ -234,13 +240,31 @@ fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
             _ if matches!(verb, "given" | "told" | "shown" | "offered" | "awarded" | "sent"
                 | "paid" | "promised" | "asked" | "taught" | "called" | "considered" | "named"
                 | "elected" | "appointed" | "deemed" | "labeled" | "labelled") => IS_OR_HAS,
-            // In "worried a lot" the article introduces a degree, not an object.
+            // In "worried a lot" the article introduces a degree, unless an object follows
+            // (e.g. "scared a little girl" or "worried a lot of people").
             "a" if matches!(verb, "tired" | "excited" | "bored" | "worried" | "scared")
-                && matches!(following.next(), Some("lot" | "bit" | "little")) => "is",
+                && matches!(following.next(), Some("lot" | "bit" | "little")) =>
+            {
+                if following.next().is_some() {
+                    IS_OR_HAS
+                } else {
+                    "is"
+                }
+            }
+            // "Seen this week / all day / all over" may be passive, while "seen this film / eaten all the cake" has an object.
+            "this" | "that" | "all"
+                if matches!(
+                    following.next(),
+                    Some(
+                        "morning" | "afternoon" | "evening" | "night" | "day" | "week"
+                            | "month" | "year" | "time" | "over" | "around" | "across"
+                            | "through" | "throughout"
+                    )
+                ) =>
+            {
+                IS_OR_HAS
+            }
             _ if is_bare_object(verb, after) => "has",
-            // "Seen this week" may be passive, while "seen this film" has an object.
-            "this" | "that" if matches!(following.next(), Some("morning" | "afternoon" | "evening"
-                | "night" | "day" | "week" | "month" | "year" | "time")) => IS_OR_HAS,
             "her" | "it" | "a" | "an" | "the" | "my" | "our" | "his" | "your" | "their"
             | "this" | "that" | "these" | "those" | "anything" | "something" | "nothing"
             | "everything" => if verb == "married" { IS_OR_HAS } else { "has" },

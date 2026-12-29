@@ -56,6 +56,49 @@ test('a pending draft guards close before pagehide can discover a conflict', asy
   assert.equal(first.draft(clip, target), 'saved');
   await clean;
   assert.ok(!guarded());
+
+  // A temporary storage failure during unload must keep the queued write and close warning alive.
+  const retryGate = Promise.withResolvers();
+  window.navigator = { locks: { request: (_, commit) => retryGate.promise.then(commit) } };
+  const originalSetItem = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('quota'); };
+  const failing = second.openDraft(clip, target).edit('recovered');
+  assert.ok(guarded(), 'failed unload flush must still warn before closing');
+  localStorage.setItem = originalSetItem;
+  retryGate.resolve();
+  await failing;
+  assert.equal(first.draft(clip, target), 'recovered');
+  assert.ok(!guarded());
+
+  // A persistent storage failure through lock completion must also keep the close guard active.
+  const failGate = Promise.withResolvers();
+  window.navigator = { locks: { request: (_, commit) => failGate.promise.then(commit) } };
+  localStorage.setItem = () => { throw new Error('quota'); };
+  const persistentEditor = second.openDraft(clip, target);
+  const persistentFail = persistentEditor.edit('still-unsaved');
+  assert.ok(guarded(), 'first close attempt warns while storage fails');
+  failGate.resolve();
+  await persistentFail;
+  assert.ok(guarded(), 'second close attempt still warns after failed lock commit');
+  localStorage.setItem = originalSetItem;
+  await persistentEditor.edit('recovered-later');
+  assert.equal(first.draft(clip, target), 'recovered-later');
+  assert.ok(!guarded());
+
+  // Choosing Keep Mine and immediately reloading must commit cleanly without a stale conflict prompt.
+  const tab = studySession('library');
+  const conflicted = tab.openDraft(clip, target);
+  first.saveDraft(clip, target, 'peer');
+  await conflicted.edit('mine');
+  assert.equal(conflicted.other, 'peer');
+  const resolveGate = Promise.withResolvers();
+  window.navigator = { locks: { request: (_, commit) => resolveGate.promise.then(commit) } };
+  const keeping = conflicted.resolve(true);
+  assert.ok(!guarded(), 'resolving Keep Mine on unload must not prompt once committed');
+  assert.equal(first.draft(clip, target), 'mine');
+  resolveGate.resolve();
+  await keeping;
+  assert.ok(!guarded());
 });
 
 test('editing before a storage event preserves both drafts and rechecks a stale choice', () => {

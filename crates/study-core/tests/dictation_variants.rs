@@ -56,8 +56,8 @@ fn eed_participles_and_bare_verbs_take_different_auxiliaries() {
         check_pair(&format!("I'd {verb}."), &format!("I would {verb}."), false);
     }
     for verb in [
-        "need", "feed", "bleed", "breed", "heed", "seed", "speed", "weed", "exceed", "proceed",
-        "succeed",
+        "need", "feed", "overfeed", "bleed", "breed", "crossbreed", "heed", "seed", "reseed",
+        "speed", "weed", "exceed", "proceed", "succeed",
     ] {
         check_pair(&format!("I'd {verb}."), &format!("I would {verb}."), true);
         check_pair(&format!("I'd {verb}."), &format!("I had {verb}."), false);
@@ -87,6 +87,11 @@ fn states_and_passives_can_precede_an_article_or_a_time_expression() {
     }
     check_pair("He's called by name.", "He is called by name.", true);
     check_pair("He's called by name.", "He has called by name.", false);
+    check_pair("He's scared a little girl.", "He has scared a little girl.", true);
+    check_pair("He's worried a lot of people.", "He has worried a lot of people.", true);
+    check_pair("It's seen all over the world.", "It is seen all over the world.", true);
+    check_pair("He's eaten all the cake.", "He has eaten all the cake.", true);
+    check_pair("He's eaten all the cake.", "He is eaten all the cake.", false);
     check_pair("He's seen this.", "He is seen this.", false);
     check_pair("He's seen that film.", "He is seen that film.", false);
     for time in [
