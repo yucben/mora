@@ -21,6 +21,7 @@ fn words(text: &str) -> Vec<Word<'_>> {
         {
             let prev = i.checked_sub(1).and_then(|j| bytes.get(j));
             let next = bytes.get(i + ch.len_utf8());
+            let ch = if ch == '−' { '-' } else { ch };
             let apostrophe = matches!(ch, '\'' | '’' | '‘' | 'ʼ' | '＇')
                 && prev.is_some_and(u8::is_ascii_alphabetic)
                 && next.is_some_and(u8::is_ascii_alphabetic);
@@ -30,7 +31,7 @@ fn words(text: &str) -> Vec<Word<'_>> {
             let number_separator = before_digit
                 && ((matches!(ch, '.' | ',' | ':' | '/' | '-')
                     && prev.is_some_and(u8::is_ascii_digit))
-                    || (start.is_none() && matches!(ch, '-' | '−' | '.')));
+                    || (start.is_none() && matches!(ch, '-' | '.')));
             let initial =
                 start.is_some_and(|j| i == j + 1) && prev.is_some_and(u8::is_ascii_alphabetic);
             let abbreviation = initial
@@ -48,6 +49,9 @@ fn words(text: &str) -> Vec<Word<'_>> {
                 let mut key = original.to_ascii_lowercase();
                 if key.contains(['’', '‘', 'ʼ', '＇']) {
                     key = key.replace(['’', '‘', 'ʼ', '＇'], "'");
+                }
+                if key.contains('−') {
+                    key = key.replace('−', "-");
                 }
                 if key.as_bytes()[0].is_ascii_alphabetic()
                     && matches!(key.as_bytes().get(1), Some(b'.' | b'-'))
@@ -87,13 +91,39 @@ fn number_words(word: &str) -> Option<(&'static str, Option<&'static str>)> {
     const TENS: [&str; 8] = [
         "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
     ];
-    if word == "22nd" {
-        return Some(("twenty", Some("second"))); // Existing ordinal support.
-    }
-    if word.len() > 2 || (word.len() == 2 && word.starts_with('0')) {
+    const ORDINALS: [&str; 19] = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+        "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth",
+        "seventeenth", "eighteenth", "nineteenth",
+    ];
+    const ORDINAL_TENS: [&str; 8] = [
+        "twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth", "seventieth", "eightieth",
+        "ninetieth",
+    ];
+    let (digits, suffix) = word.split_at(word.bytes().take_while(u8::is_ascii_digit).count());
+    if digits.len() > 2 || (digits.len() == 2 && digits.starts_with('0')) {
         return None;
     }
-    let n = word.parse::<usize>().ok()?;
+    let n = digits.parse::<usize>().ok()?;
+    if !suffix.is_empty() {
+        let unit = if n < 20 { n } else { n % 10 };
+        let expected = match unit {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        };
+        if n == 0 || suffix != expected {
+            return None;
+        }
+        return Some(if n < 20 {
+            (ORDINALS[n - 1], None)
+        } else if unit == 0 {
+            (ORDINAL_TENS[n / 10 - 2], None)
+        } else {
+            (TENS[n / 10 - 2], Some(ORDINALS[unit - 1]))
+        });
+    }
     if n < SMALL.len() {
         Some((SMALL[n], None))
     } else {
@@ -109,7 +139,9 @@ fn unchanged_participle(word: &str) -> bool {
 }
 
 fn participle(word: &str) -> bool {
-    (word.len() >= 4 && word.ends_with("ed") && !word.ends_with("eed") && word != "shed")
+    (word.len() >= 4 && word.ends_with("ed")
+        && !matches!(word, "shed" | "need" | "feed" | "bleed" | "breed" | "heed" | "seed"
+            | "speed" | "weed" | "exceed" | "proceed" | "succeed"))
         || unchanged_participle(word)
         || matches!(word, "beaten" | "been" | "begun" | "bitten" | "blown" | "born" | "borne"
             | "bought" | "broken" | "brought" | "built" | "caught" | "chosen" | "done" | "drawn"
@@ -157,7 +189,8 @@ fn is_bare_object(verb: &str, after: &str) -> bool {
         && !after.ends_with("ly")
         && !matches!(after, "" | "as" | "at" | "by" | "on" | "to" | "of" | "off"
             | "from" | "in" | "for" | "with" | "without" | "before" | "after" | "since"
-            | "and" | "or" | "but" | "here" | "there" | "now" | "again" | "today" | "often")
+            | "and" | "or" | "but" | "here" | "there" | "now" | "again" | "today" | "often"
+            | "every" | "each" | "all" | "once" | "twice" | "last" | "next" | "this" | "that")
 }
 
 fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
@@ -199,12 +232,19 @@ fn contraction<'a>(rest: &'a [Word<'_>]) -> Option<(&'a str, &'static str)> {
             "me" | "you" | "him" | "us" | "them" => "has",
             // "She's given a medal" allows a passive or an active perfect.
             _ if matches!(verb, "given" | "told" | "shown" | "offered" | "awarded" | "sent"
-                | "paid" | "promised" | "asked" | "taught") => IS_OR_HAS,
+                | "paid" | "promised" | "asked" | "taught" | "called" | "considered" | "named"
+                | "elected" | "appointed" | "deemed" | "labeled" | "labelled") => IS_OR_HAS,
+            // In "worried a lot" the article introduces a degree, not an object.
+            "a" if matches!(verb, "tired" | "excited" | "bored" | "worried" | "scared")
+                && matches!(following.next(), Some("lot" | "bit" | "little")) => "is",
             _ if is_bare_object(verb, after) => "has",
+            // "Seen this week" may be passive, while "seen this film" has an object.
+            "this" | "that" if matches!(following.next(), Some("morning" | "afternoon" | "evening"
+                | "night" | "day" | "week" | "month" | "year" | "time")) => IS_OR_HAS,
             "her" | "it" | "a" | "an" | "the" | "my" | "our" | "his" | "your" | "their"
             | "this" | "that" | "these" | "those" | "anything" | "something" | "nothing"
-            | "everything" => "has",
-            _ if matches!(verb, "tired" | "excited" | "bored" | "worried" | "married") => "is",
+            | "everything" => if verb == "married" { IS_OR_HAS } else { "has" },
+            _ if matches!(verb, "tired" | "excited" | "bored" | "worried" | "married" | "scared") => "is",
             _ => IS_OR_HAS, // Active perfect or passive/adjective, e.g. "she's gone".
         },
         _ => auxiliary,

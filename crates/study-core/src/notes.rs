@@ -177,12 +177,13 @@ fn save_identity(
         return Err(CoreError::InvalidParameter("invalid note save time".into()));
     }
     let note_id = format!("note-{:014}{:06}", save.time_ms, save.nonce[0] % 1_000_000);
-    // A lesson can finish loading between a save and a retry. Only the user's
-    // choice to include the translation matters, not the generated text.
-    let intent = NoteDraft {
-        translation: None,
-        ..draft.clone()
-    };
+    // The lesson can supply context and translation after the first attempt.
+    // An example has no source sentence, so its text is part of the intent.
+    let mut intent = draft.clone();
+    intent.translation = None;
+    if !intent.example {
+        intent.sentence = None;
+    }
     let bytes = serde_json::to_vec(&(id, segment_id, intent))
         .map_err(|e| CoreError::Parse(e.to_string()))?;
     Ok(Some((note_id, format!("{:016x}", fnv1a64(&bytes)))))
@@ -712,6 +713,27 @@ mod tests {
         assert!(reopened.note_audio(&saved.id).is_ok());
         assert!(reopened.note_audio(&example.id).is_err());
         reopened.delete_note(&example.id).unwrap();
+    }
+
+    #[test]
+    fn retries_ignore_late_context_but_keep_the_example_sentence() {
+        let lib = Library::staged();
+        let mut draft = NoteDraft {
+            selected_text: "running".into(),
+            save_id: Some(NoteSaveId { time_ms: 1729000000000, nonce: [1, 2, 3, 4] }),
+            ..NoteDraft::default()
+        };
+        let save = |draft: &NoteDraft| lib.store.save_note(&lib.id, 2, draft.clone());
+        let first = save(&draft).unwrap();
+        draft.sentence = Some(first.sentence.clone());
+        assert_eq!(save(&draft).unwrap(), first);
+        assert_eq!(lib.store.list_notes().unwrap(), [first]);
+
+        draft.example = true;
+        draft.save_id.as_mut().unwrap().nonce[0] += 1;
+        save(&draft).unwrap();
+        draft.sentence = Some("We are running late.".into());
+        assert!(matches!(save(&draft), Err(CoreError::Conflict(_))));
     }
 
     #[test]

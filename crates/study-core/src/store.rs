@@ -248,7 +248,16 @@ impl ClipStore {
 
         let (mut entries, _) = self.read_blindspots(id, &clip.title)?;
         let key = BlindSpot::stable_id(segment_id, kind, &clean_phrase);
-        if let Some(existing) = entries.iter_mut().find(|b| b.id == key) {
+        // Prefer the stable ID over a matching legacy Markdown entry.
+        let index = entries.iter().position(|b| b.id == key).or_else(|| {
+            entries.iter().position(|b| {
+                b.segment_id == segment_id
+                    && b.kind == kind
+                    && b.phrase.trim().eq_ignore_ascii_case(&clean_phrase)
+            })
+        });
+        if let Some(index) = index {
+            let existing = &mut entries[index];
             // A repeated Add (including a retry after a lost response) is a no-op.
             if clean_note.is_empty() || existing.note == clean_note {
                 return Ok(entries);
@@ -1009,6 +1018,41 @@ mod tests {
         fs::create_dir_all(base.join("clips")).unwrap();
         assert_eq!(key, ClipStore::new(dir).library_key());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn editing_a_legacy_blindspot_preserves_its_id_and_checks_the_previous_note() {
+        let (dir, store) = make_temp_store("legacy-blindspot");
+        seed_test_clip(&dir, "demo-clip");
+        let id = ClipId::parse("demo-clip").unwrap();
+        fs::write(
+            store.clip_dir(&id).join("blindspots.md"),
+            "- [manual] **S02** · `vocabulary` · **Keep It** — original\n",
+        )
+        .unwrap();
+        let edit = |note| {
+            store.upsert_blindspot(
+                &id, 2, BlindSpotKind::Vocabulary, " keep it ", note, Some("original"),
+            )
+        };
+        edit("updated").unwrap();
+        assert!(matches!(edit("stale"), Err(CoreError::Conflict(_))));
+        let (entries, markdown) = store.load_blindspots(&id).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "manual");
+        assert_eq!(entries[0].note, "updated");
+
+        // A stable entry later in the file takes precedence over the legacy spelling.
+        let key = BlindSpot::stable_id(2, BlindSpotKind::Vocabulary, "keep it");
+        fs::write(
+            store.clip_dir(&id).join("blindspots.md"),
+            format!("{markdown}- [{key}] **S02** · `vocabulary` · **keep it** — original\n"),
+        )
+        .unwrap();
+        let updated = edit("current").unwrap();
+        assert!(updated.iter().any(|b| b.id == key && b.note == "current"));
+        assert!(updated.contains(&entries[0]));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

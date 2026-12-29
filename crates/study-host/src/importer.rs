@@ -453,7 +453,7 @@ impl ImportManager {
                 if *keep_video && !clip.youtube.as_ref().is_some_and(|y| y.has_video) {
                     return Err(ImportError::Conflict("Already saved as audio and transcript".into()));
                 }
-                return Ok(ImportJobSnapshot {
+                let mut saved = ImportJobSnapshot {
                     job_id: String::new(),
                     options: None,
                     clip_id: clip.id.to_string(),
@@ -464,7 +464,17 @@ impl ImportManager {
                     clip: Some(clip),
                     error: None,
                     error_code: None,
-                });
+                };
+                if let Some((id, options)) = operation {
+                    let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = jobs.get(&id) {
+                        return existing.replay(&options);
+                    }
+                    saved.job_id = id.clone();
+                    saved.options = Some(options);
+                    jobs.insert(id, saved.clone());
+                }
+                return Ok(saved);
             }
         }
 
@@ -1421,6 +1431,51 @@ mod tests {
         assert!(cmd.get_args().any(|a| a == "--video-id=-Ab_cd12345"));
         assert!(cmd.get_args().any(|a| a == "--title=-Demo title"));
         assert!(!cmd.get_args().any(|a| a == "--keep-video" || a == "--end"));
+    }
+
+    #[test]
+    fn saved_video_registers_the_operation_and_rejects_changed_options() {
+        let root = std::env::temp_dir().join(format!("mora-saved-import-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let store = ClipStore::new(&root);
+        let id = "web-0123456789abcdef0123456789abcdef";
+        let request = ImportClipRequest {
+            url: "https://youtu.be/studio00001".into(),
+            library_key: Some(store.library_key()),
+            operation_id: Some(id.into()),
+            start_sec: None,
+            end_sec: None,
+            ..valid_import_req()
+        };
+        let dir = root.join("saved");
+        fs::create_dir(&dir).unwrap();
+        let detail = serde_json::json!({
+            "id": "saved", "title": "Original", "source": request.url, "kind": "podcast",
+            "duration_ms": 1000,
+            "youtube": {
+                "video_id": "studio00001", "url": request.url, "title": "Original",
+                "channel": "Studio", "duration_sec": 1, "has_video": false
+            },
+            "segments": [{"id": 1, "original_start_ms": 0, "original_end_ms": 1000, "text": "Hello."}]
+        });
+        fs::write(dir.join("segments.json"), detail.to_string()).unwrap();
+        let wav = study_core::audio::encode_wav_16bit(&[0.0; 16000], 16000);
+        fs::write(dir.join("audio.wav"), wav).unwrap();
+        let manager = ImportManager::new(store, ImportConfig::default());
+        let reopen = manager.start_import(ImportClipRequest {
+            operation_id: None, reuse_only: true, ..request.clone()
+        }).unwrap();
+        assert!(reopen.job_id.is_empty() && reopen.options.is_none());
+        let saved = manager.start_import(request.clone()).unwrap();
+        assert_eq!(saved.job_id, id);
+        assert_eq!(saved.status, ImportJobStatus::Done);
+        assert_eq!(saved.stage, "saved");
+        assert_eq!(saved.options.as_ref().unwrap().title, request.title);
+        assert_eq!(manager.get_job(id).as_ref(), Some(&saved));
+        assert_eq!(manager.start_import(request.clone()).unwrap(), saved);
+        let changed = ImportClipRequest { title: "Different".into(), ..request };
+        assert!(matches!(manager.start_import(changed), Err(ImportError::Conflict(_))));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

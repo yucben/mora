@@ -1,17 +1,23 @@
 // A tab can have unresolved edits in several segments or libraries.
 const studyPrefix = 'mora.study.v1.';
-const conflicts = new Set();
+// Track pending writes by object and unresolved conflicts by storage key.
+const unsavedDrafts = new Set();
 
 function warnBeforeLeaving(event) {
+  let unresolved = false;
+  for (const entry of [...unsavedDrafts]) {
+    if (typeof entry === 'string' || entry.checkUnload()) unresolved = true;
+  }
+  if (!unresolved) return;
   event.preventDefault();
   event.returnValue = true;
 }
 
-function trackConflict(key, unresolved) {
-  if (!key || !globalThis.window || conflicts.has(key) === unresolved) return;
-  if (unresolved) conflicts.add(key);
-  else conflicts.delete(key);
-  if (conflicts.size) window.addEventListener('beforeunload', warnBeforeLeaving);
+function trackUnsaved(key, unresolved) {
+  if (!key || !globalThis.window || unsavedDrafts.has(key) === unresolved) return;
+  if (unresolved) unsavedDrafts.add(key);
+  else unsavedDrafts.delete(key);
+  if (unsavedDrafts.size) window.addEventListener('beforeunload', warnBeforeLeaving);
   else window.removeEventListener('beforeunload', warnBeforeLeaving);
 }
 
@@ -20,7 +26,7 @@ if (globalThis.window) {
   try {
     for (let i = 0; i < sessionStorage.length; i++) {
       const key = sessionStorage.key(i);
-      if (key?.startsWith(studyPrefix) && key.includes('.draft.')) trackConflict(key, true);
+      if (key?.startsWith(studyPrefix) && key.includes('.draft.')) trackUnsaved(key, true);
     }
   } catch { /* Session storage may be disabled. */ }
 }
@@ -116,7 +122,7 @@ export function studySession(libraryKey, onWriteFailure) {
     function hold(current) {
       other = current;
       memory.set(name, text);
-      trackConflict(key, true);
+      trackUnsaved(key, true);
       if (key) {
         try { sessionStorage.setItem(key, text); } catch { warnOnce(); }
       }
@@ -126,7 +132,7 @@ export function studySession(libraryKey, onWriteFailure) {
       text = base = current;
       memory.delete(name);
       if (key && (other !== null || local != null)) {
-        trackConflict(key, false);
+        trackUnsaved(key, false);
         try { sessionStorage.removeItem(key); } catch { warnOnce(); }
         local = null;
       }
@@ -160,10 +166,19 @@ export function studySession(libraryKey, onWriteFailure) {
     function persist(expected) {
       memory.set(name, text);
       if (writing.has(name)) return writing.get(name).ready;
-      const pending = { editor, commit };
+      const pending = { editor, commit, checkUnload };
       writing.set(name, pending);
+      trackUnsaved(pending, true);
       pending.ready = locked(commit);
       return pending.ready;
+
+      function checkUnload() {
+        if (writing.get(name) !== pending) return false;
+        const current = shared();
+        if (current !== undefined && current !== expected && current !== text) return true;
+        commit();
+        return memory.has(name);
+      }
 
       function commit() {
         if (writing.get(name) !== pending) return;
@@ -175,6 +190,7 @@ export function studySession(libraryKey, onWriteFailure) {
           write(name, text || null);
           if (!memory.has(name)) accept(text);
         }
+        trackUnsaved(pending, false);
       }
     }
 
@@ -324,8 +340,9 @@ export function studySession(libraryKey, onWriteFailure) {
         if (!old) continue;
         forgetUnchanged(old.pending, current.pending, name => {
           memory.delete(name);
+          trackUnsaved(writing.get(name), false);
           writing.delete(name);
-          trackConflict(prefix + name, false);
+          trackUnsaved(prefix + name, false);
         });
         for (const [source, area] of storageAreas) {
           if (!old[source] || !current[source]) continue;
@@ -335,7 +352,7 @@ export function studySession(libraryKey, onWriteFailure) {
               const storage = globalThis[area];
               if (storage.getItem(key) !== raw) return;
               storage.removeItem(key);
-              if (source === 'tab') trackConflict(key, false);
+              if (source === 'tab') trackUnsaved(key, false);
             } catch {
               warnOnce();
             }

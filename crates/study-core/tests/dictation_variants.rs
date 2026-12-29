@@ -50,6 +50,56 @@ fn perfect_and_modal_auxiliaries_depend_on_the_following_verb() {
 }
 
 #[test]
+fn eed_participles_and_bare_verbs_take_different_auxiliaries() {
+    for verb in ["agreed", "disagreed", "freed", "guaranteed", "decreed"] {
+        check_pair(&format!("I'd {verb}."), &format!("I had {verb}."), true);
+        check_pair(&format!("I'd {verb}."), &format!("I would {verb}."), false);
+    }
+    for verb in [
+        "need", "feed", "bleed", "breed", "heed", "seed", "speed", "weed", "exceed", "proceed",
+        "succeed",
+    ] {
+        check_pair(&format!("I'd {verb}."), &format!("I would {verb}."), true);
+        check_pair(&format!("I'd {verb}."), &format!("I had {verb}."), false);
+    }
+    check_pair("She's agreed.", "She has agreed.", true);
+    check_pair("He's freed.", "He has freed.", true);
+    check_pair("They'd guaranteed it.", "They had guaranteed it.", true);
+}
+
+#[test]
+fn states_and_passives_can_precede_an_article_or_a_time_expression() {
+    for phrase in ["worried a lot", "tired a bit", "scared a little", "excited a bit", "bored a lot"] {
+        check_pair(&format!("He's {phrase}."), &format!("He is {phrase}."), true);
+        check_pair(&format!("He's {phrase}."), &format!("He has {phrase}."), false);
+    }
+    for phrase in [
+        "married a doctor", "called a genius", "called a taxi", "considered a hero",
+        "named the winner", "elected the chair", "appointed a judge", "deemed a success",
+        "labeled a genius", "labelled a genius",
+    ] {
+        let short = format!("She's {phrase}.");
+        let active = format!("She has {phrase}.");
+        let passive = format!("She is {phrase}.");
+        check_pair(&short, &active, true);
+        check_pair(&short, &passive, true);
+        check_pair(&active, &passive, false);
+    }
+    check_pair("He's called by name.", "He is called by name.", true);
+    check_pair("He's called by name.", "He has called by name.", false);
+    check_pair("He's seen this.", "He is seen this.", false);
+    check_pair("He's seen that film.", "He is seen that film.", false);
+    for time in [
+        "every day", "each week", "all day", "once", "twice", "last week", "next week",
+        "this week", "that day",
+    ] {
+        let short = format!("She's seen {time} by her doctor.");
+        check_pair(&short, &format!("She is seen {time} by her doctor."), true);
+        check_pair(&short, &format!("She was seen {time} by her doctor."), false);
+    }
+}
+
+#[test]
 fn only_a_contraction_can_have_two_possible_readings() {
     check_pair("She's gone.", "She is gone.", true);
     check_pair("She's gone.", "She has gone.", true);
@@ -121,6 +171,41 @@ fn small_cardinals_work_in_both_directions_without_guessing_digit_strings() {
         ("12:34", "twelve thirty four"),
         ("A24", "a twenty four"),
         ("2026-12-28", "2026 twelve twenty eight"),
+    ] {
+        check_pair(literal, guessed, false);
+    }
+}
+
+#[test]
+fn ordinals_require_the_right_suffix_and_preserve_literal_numbers() {
+    let small = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth";
+    let mut words: Vec<_> = small.split_whitespace().map(str::to_owned).collect();
+    for tens in "twenty thirty forty fifty sixty seventy eighty ninety".split_whitespace() {
+        words.push(format!("{}ieth", tens.trim_end_matches('y')));
+        for unit in small.split_whitespace().take(9) {
+            words.push(format!("{tens}-{unit}"));
+        }
+    }
+    for (index, word) in words.iter().enumerate() {
+        let n = index + 1;
+        let suffix = match word.split('-').next_back().unwrap() {
+            "first" => "st",
+            "second" => "nd",
+            "third" => "rd",
+            _ => "th",
+        };
+        let ordinal = format!("{n}{suffix}");
+        check_pair(&ordinal, word, true);
+        check_pair(&ordinal, &word.replace('-', " "), true);
+        check_pair(&ordinal, &n.to_string(), false);
+    }
+    check_pair("−5", "-5", true);
+    check_pair("3−5", "3-5", true);
+    check_pair("−5", "five", false);
+    for (literal, guessed) in [
+        ("0th", "zero"), ("01st", "first"), ("11st", "eleventh"), ("12nd", "twelfth"),
+        ("13rd", "thirteenth"), ("21th", "twenty first"), ("A24th", "a twenty fourth"),
+        ("100th", "one hundredth"), ("1.2nd", "one second"),
     ] {
         check_pair(literal, guessed, false);
     }

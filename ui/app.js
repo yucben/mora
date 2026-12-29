@@ -86,6 +86,7 @@ const state = {
     title: '',
     kind: 'podcast',
     submitting: false,
+    submitSeq: 0,
     autoSelect: false,
     opening: null,
     error: null, // { key, code? } | null
@@ -4017,7 +4018,13 @@ function newYoutubeImport(title) {
 
 function rememberYoutubeImport(saved) {
   try {
-    localStorage.setItem(importStorageKey(), JSON.stringify(saved));
+    const key = importStorageKey();
+    // Another tab can finish this job and start the next before our 202 arrives.
+    if (!saved.unconfirmed) {
+      const current = localStorage.getItem(key);
+      if (current !== null && JSON.parse(current)?.job_id !== saved.job_id) return;
+    }
+    localStorage.setItem(key, JSON.stringify(saved));
   } catch { /* Private profiles can disable storage. */ }
 }
 
@@ -4044,6 +4051,7 @@ function restoreYoutubeImport() {
 }
 
 function watchYoutubeImport(saved, autoSelect, preserveForm = false) {
+  state.ytImport.submitSeq++;
   const { job_id, clip_id, video_id, title, kind, keepVideo, unconfirmed } = saved;
   const url = 'https://youtu.be/' + video_id;
   if (!preserveForm) Object.assign(state.ytImport, {
@@ -4226,6 +4234,7 @@ async function handleYoutubeImportSubmit(url) {
     return;
   }
 
+  const seq = ++yt.submitSeq;
   const operation = newYoutubeImport(clipTitle);
   if (operation && !pending) rememberYoutubeImport(operation);
   stopYoutubeImportPoll();
@@ -4251,6 +4260,7 @@ async function handleYoutubeImportSubmit(url) {
       kind: yt.kind || 'podcast',
     });
 
+    if (seq !== yt.submitSeq) return;
     if (operation && job.job_id && job.clip_id && !matchesYoutubeJob(operation, job)) {
       watchYoutubeImport(operation, yt.autoSelect, true);
       return;
@@ -4280,6 +4290,7 @@ async function handleYoutubeImportSubmit(url) {
       scheduleYoutubeImportPoll(job.job_id);
     }
   } catch (err) {
+    if (seq !== yt.submitSeq) return;
     if (operation && !err.status) {
       watchYoutubeImport(operation, yt.autoSelect, true);
       return;
@@ -4343,15 +4354,19 @@ function updateDraftEditor(input) {
   showDraftConflict(input);
 }
 
-async function editDictation(input) {
-  if (!input.draft || !input.isConnected || input.composing) return;
+// A pending write can outlive the textarea that started it.
+function watchDraftWrite(input) {
   const draft = input.draft;
-  const pending = draft.edit(input.value);
+  draft?.ready?.then(() => {
+    if (input.isConnected && input.draft === draft) showDraftConflict(input);
+  });
+}
+
+function editDictation(input) {
+  if (!input.draft || !input.isConnected || input.composing) return;
+  input.draft.edit(input.value);
   updateDraftEditor(input);
-  if (pending) {
-    await pending;
-    if (input.isConnected && input.draft === draft && draft.other !== null) showDraftConflict(input);
-  }
+  watchDraftWrite(input);
 }
 
 function refreshDictation(event) {
@@ -4514,6 +4529,7 @@ function renderStage2() {
 
   autoResizeTextarea(textarea);
   showDraftConflict(textarea);
+  watchDraftWrite(textarea);
   updateStage2SpoilerDom();
   updateStage2ClozeDom();
   renderStage2Diff();
@@ -4567,6 +4583,7 @@ function syncStage2OnSegmentChange() {
     ta.draft = state.session.openDraft(state.clip, currentSegment(), state.practiceRange);
     ta.value = ta.draft?.text ?? '';
     showDraftConflict(ta);
+    watchDraftWrite(ta);
     autoResizeTextarea(ta);
     ta.focus();
   }
@@ -5051,7 +5068,12 @@ function openStudyNotes() {
   releasePeek();
   stopChorusing();
   audio.stopAll();
-  showStudyNotes(dom.notesDialog, { api, el, formatMs });
+  showStudyNotes(dom.notesDialog, {
+    api, el, formatMs,
+    onDeletedNote(_id, clearedPending) {
+      if (clearedPending && dom.statusMessage.textContent === t('notes.unconfirmed')) setStatus('');
+    },
+  });
 }
 
 function renderStage3Context() {
@@ -5226,9 +5248,11 @@ function renderStage3Coach() {
       const key = phrase.toLowerCase();
       const detail = translateCoachNote(c, phrase);
       const prev = renderedMap.get(key);
-      renderedMap.set(key, {
+      const ipa = t('stage3.contractionTag');
+      const reading = prev?.ipa === ipa && prev.detail !== detail ? `${key}\0${detail}` : key;
+      renderedMap.set(reading, {
         phrase,
-        ipa: t('stage3.contractionTag'),
+        ipa,
         detail: detail || prev?.detail || '',
       });
     }

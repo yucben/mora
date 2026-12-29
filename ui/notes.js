@@ -3,13 +3,42 @@ import { questionLabel } from './questions.js';
 
 // Other notes may be saved before an uncertain write is retried.
 const pendingSaves = new Map();
+const savePrefix = 'mora.noteSave.v1.';
+
+// Match the timestamp and nonce suffix used by the host's save_identity.
+function pendingNoteId(id) {
+  if (!id?.nonce) return null;
+  return `note-${String(id.time_ms).padStart(14, '0')}${String(id.nonce[0] % 1_000_000).padStart(6, '0')}`;
+}
+
+function clearDeletedSave(noteId) {
+  let cleared = false;
+  for (const [key, id] of pendingSaves) {
+    if (pendingNoteId(id) !== noteId) continue;
+    pendingSaves.delete(key);
+    cleared = true;
+  }
+  // After a reload, the retry may exist only in session storage.
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i);
+      if (!key?.startsWith(savePrefix)) continue;
+      let id;
+      try { id = JSON.parse(sessionStorage.getItem(key)); } catch { continue; }
+      if (pendingNoteId(id) !== noteId) continue;
+      sessionStorage.removeItem(key);
+      cleared = true;
+    }
+  } catch { /* Session storage may be disabled. */ }
+  return cleared;
+}
 
 export async function saveNoteOnce(api, library, clipId, segmentId, draft) {
-  // Match the host's save_identity. The lesson may supply a translation late,
-  // but choosing to omit it or changing a comment is a different intent.
-  const body = JSON.stringify([library, clipId, segmentId, { ...draft, translation: undefined }]);
+  // Match save_identity even if the lesson supplies context or translation late.
+  const intent = { ...draft, translation: undefined, sentence: draft.example ? draft.sentence : undefined };
+  const body = JSON.stringify([library, clipId, segmentId, intent]);
   const digest = crypto.subtle && await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
-  const key = digest ? 'mora.noteSave.v1.' + new Uint8Array(digest).join('.') : body;
+  const key = digest ? savePrefix + new Uint8Array(digest).join('.') : body;
   let id = pendingSaves.get(key);
   // Remember each pending retry for this tab without storing any note text.
   if (!id && digest) {
@@ -43,7 +72,7 @@ export async function saveNoteOnce(api, library, clipId, segmentId, draft) {
 
 // Keep review independent of the current clip. All note text, drafts and audio
 // belong to this opening of the dialog and leave the DOM when it closes.
-export async function showStudyNotes(dialog, { api, el, formatMs }) {
+export async function showStudyNotes(dialog, { api, el, formatMs, onDeletedNote }) {
   const dirty = new Set();
   const list = el('div', { className: 'notes-list', text: t('notes.loading') });
   const close = button('close', 'close-notes-btn', requestClose);
@@ -201,6 +230,8 @@ export async function showStudyNotes(dialog, { api, el, formatMs }) {
       try {
         if (deleting) {
           await api.deleteNote(note.id);
+          const clearedPending = clearDeletedSave(note.id);
+          onDeletedNote?.(note.id, clearedPending);
           if (currentPlayer === player) releasePlayer();
           dirty.delete(card);
           const neighbor = card.nextElementSibling || card.previousElementSibling;

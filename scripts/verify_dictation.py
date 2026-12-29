@@ -76,6 +76,13 @@ def verify(page):
     expect(item("diff-output")).to_contain_text("is or has")
     expect(item("diff-output")).to_contain_text("had or would")
 
+    item("next-seg-btn").click()
+    page.keyboard.press("Control+3")
+    expect(item("deep-segment-text")).to_have_text("She’s been here and she’s ready.")
+    readings = item("coach-weak-forms").locator(".weak-form-note")
+    for expansion in ("she has", "she is"):
+        expect(readings.filter(has_text=expansion)).to_have_count(1)
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as driver:
@@ -83,6 +90,9 @@ if __name__ == "__main__":
         clip = deepcopy(CLIP_FIXTURES[0])
         clip["segments"][2]["text"] = LONG_SENTENCE
         clip["segments"][3]["text"] = "She's gone, but I'd read it."
+        clip["duration_ms"] = 16000
+        clip["segments"].append(dict(id=5, text="She’s been here and she’s ready.",
+                                     original_start_ms=13400, original_end_ms=15900))
         create_fictional_clip(clips, clip)
         with session(driver, clips) as page:
             verify(page)

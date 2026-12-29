@@ -37,6 +37,70 @@ def check_retry(page, committed, reload=False):
     assert len(saved_notes(page)) == before + 2, "Deliberate repeated save was ignored"
 
 
+def lose_committed_response(route):
+    assert route.fetch().status == 201
+    route.abort("connectionreset")
+
+
+def check_late_sentence(page):
+    by_id = page.get_by_test_id
+    endpoint = "**/segments/*/notes"
+    before = len(saved_notes(page))
+    page.route("**/segments/1/coach", lambda r: r.fulfill(status=503, json={"error": "busy"}), times=1)
+    by_id("stage-tab-3").click()
+    expect(by_id("coach-weak-forms")).to_contain_text("精解教练暂不可用")
+    page.route(endpoint, lose_committed_response, times=1)
+    with page.expect_request(endpoint) as first:
+        by_id("save-note-btn").click()
+    expect(by_id("status-message")).to_contain_text("再点保存")
+    assert "sentence" not in first.value.post_data_json
+    assert len(saved_notes(page)) == before + 1
+
+    page.reload(wait_until="networkidle")
+    by_id("stage-tab-3").click()
+    expect(by_id("coach-weak-forms").locator(".weak-form-item").first).to_be_visible()
+    with page.expect_response(endpoint) as retry:
+        by_id("save-note-btn").click()
+    assert retry.value.status == 201
+    payload = retry.value.request.post_data_json
+    assert payload["sentence"] == CLIP_FIXTURES[0]["segments"][0]["text"]
+    assert payload["save_id"] == first.value.post_data_json["save_id"]
+    expect(by_id("status-message")).to_contain_text("已保存")
+    assert len(saved_notes(page)) == before + 1
+
+
+def check_delete_pending(page, reload=False):
+    by_id = page.get_by_test_id
+    endpoint = "**/segments/*/notes"
+    pending = "Object.keys(sessionStorage).filter(k => k.startsWith('mora.noteSave.v1.'))"
+    before = {note["id"] for note in saved_notes(page)}
+    page.route(endpoint, lose_committed_response, times=1)
+    with page.expect_request(endpoint) as first:
+        by_id("save-note-btn").click()
+    expect(by_id("status-message")).to_contain_text("再点保存")
+    deleted, = {note["id"] for note in saved_notes(page)} - before
+    assert len(page.evaluate(pending)) == 1
+    if reload:
+        page.reload(wait_until="networkidle")
+        by_id("stage-tab-3").click()
+    by_id("open-notes-btn").click()
+    card = page.locator(f'[data-note-id="{deleted}"]')
+    card.get_by_test_id("note-delete-btn").click()
+    if not reload:
+        assert "再点保存" in by_id("status-message").text_content()
+    card.get_by_test_id("note-confirm-delete-btn").click()
+    expect(card).to_have_count(0)
+    assert not page.evaluate(pending)
+    assert "再点保存" not in by_id("status-message").text_content()
+    by_id("close-notes-btn").click()
+    with page.expect_response(endpoint) as fresh:
+        by_id("save-note-btn").click()
+    assert fresh.value.status == 201
+    assert fresh.value.request.post_data_json["save_id"] != first.value.post_data_json["save_id"]
+    assert fresh.value.json()["id"] != deleted
+    assert {note["id"] for note in saved_notes(page)} == before | {fresh.value.json()["id"]}
+
+
 def check_interleaved(page, reload=False):
     by_id = page.get_by_test_id
     endpoint = "**/segments/*/notes"
@@ -51,11 +115,7 @@ def check_interleaved(page, reload=False):
             assert request.value.response().status == 201
         return request.value.post_data_json["save_id"]
 
-    def lose_response(route):
-        assert route.fetch().status == 201
-        route.abort("connectionreset")
-
-    page.route(endpoint, lose_response, times=1)
+    page.route(endpoint, lose_committed_response, times=1)
     first = save("再点保存")
     page.keyboard.press("Alt+ArrowRight")
     expect(by_id("deep-segment-text")).to_have_text(CLIP_FIXTURES[0]["segments"][1]["text"])
@@ -174,6 +234,9 @@ def main():
         with session(driver, clips) as page:
             check_conflict(page)
         with session(driver, clips) as page:
+            check_late_sentence(page)
+            check_delete_pending(page)
+            check_delete_pending(page, reload=True)
             check_retry(page, committed=True)
             check_retry(page, committed=False)
             check_retry(page, committed=True, reload=True)

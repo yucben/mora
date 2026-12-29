@@ -21,6 +21,43 @@ function mockStorage(area) {
   } });
 }
 
+test('a pending draft guards close before pagehide can discover a conflict', async t => {
+  resetStorage();
+  const held = Promise.withResolvers();
+  globalThis.window = new EventTarget();
+  t.after(() => { delete globalThis.window; });
+  window.navigator = { locks: { request: (_, commit) => held.promise.then(commit) } };
+  const guarded = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+  const first = studySession('library');
+  const second = studySession('library');
+  const mine = second.openDraft(clip, target);
+  const writes = [first.openDraft(clip, target).edit('first'), mine.edit('second')];
+  first.flushDrafts(); // First tab's pagehide runs while both lock requests are queued.
+  assert.equal(first.draft(clip, target), 'first');
+  assert.equal(mine.other, null);
+  assert.ok(guarded(), 'second tab must warn before its own pagehide');
+  second.flushDrafts();
+  assert.equal(mine.other, 'first');
+  assert.equal(sessionStorage.getItem(mine.key), 'second');
+  held.resolve();
+  await Promise.all(writes);
+  assert.ok(guarded(), 'late lock callbacks must not drop the conflict');
+  mine.resolve(false);
+  assert.ok(!guarded());
+
+  const pending = mine.edit('removed');
+  const removed = new Set([clip.id]);
+  second.forgetClips(removed, second.snapshotClips(removed));
+  assert.ok(!guarded());
+  await pending;
+  assert.equal(first.draft(clip, target), '');
+  const clean = second.openDraft(clip, target).edit('saved');
+  assert.ok(!guarded(), 'non-conflicting pending write must commit cleanly without blocking reload');
+  assert.equal(first.draft(clip, target), 'saved');
+  await clean;
+  assert.ok(!guarded());
+});
+
 test('editing before a storage event preserves both drafts and rechecks a stale choice', () => {
   resetStorage();
   const tab = studySession('library');

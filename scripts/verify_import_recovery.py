@@ -228,6 +228,41 @@ def check_reload(browser):
         assert len(submissions) == 1
 
 
+def check_late_confirmation(browser):
+    with session(browser) as (page, root, _):
+        # Keep the first 202 in flight while a second tab finishes the job.
+        (root / "download").touch()
+        prepare(page)
+        held = []
+        page.route("**/api/import/clip", held.append, times=1)
+        with page.expect_request("**/api/import/clip"):
+            page.get_by_test_id("yt-import-submit-btn").click()
+        route = held.pop()
+        response = route.fetch()
+        assert response.status == 202
+        other = page.context.new_page()
+        other.goto(page.url)
+        expect(other.locator("#yt-import-pct-label")).to_have_text("15%")
+        (root / "download").unlink()
+        expect_saved(other, root)
+
+        (root / "download").touch()
+        other.get_by_test_id("toggle-import-btn").click()
+        probe(other, "https://youtu.be/studio00002")
+        other.get_by_test_id("yt-title-input").fill("Next interview")
+        other.get_by_test_id("yt-import-submit-btn").click()
+        expect(other.locator("#yt-import-pct-label")).to_have_text("15%")
+        route.fulfill(response=response)
+        expect_saved(page, root, downloads=2)
+        # Finishing the delayed job must leave the next job resumable.
+        other.reload()
+        expect(other.locator("#yt-import-pct-label")).to_have_text("15%")
+        expect(other.get_by_test_id("yt-title-input")).to_have_value("Next interview")
+        (root / "download").unlink()
+        next_clip = "yt-full-" + b"studio00002".hex()
+        expect(other.get_by_test_id("clip-item-" + next_clip)).to_be_visible(timeout=10000)
+
+
 def check_submission_recovery(browser, fault):
     with session(browser) as (page, root, _):
         el = page.get_by_test_id
@@ -401,6 +436,7 @@ if __name__ == "__main__":
             for action in ("Enter", "click", "Control+2"):
                 check_finish_keyboard(browser, action)
             check_reload(browser)
+            check_late_confirmation(browser)
             for failures in (1, 3, 20):
                 check_disconnect(browser, failures)
             check_restart(browser)

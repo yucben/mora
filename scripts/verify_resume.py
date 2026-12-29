@@ -275,6 +275,32 @@ def verify_pending_writes(page, base):
     other.get_by_test_id("draft-use").click()
     expect(remote).to_have_value("Local")
 
+    # Close the writer first, then try to leave the other tab before its
+    # queued write can discover the conflict. Remount that editor while waiting.
+    lock()
+    field.fill("Flushed on pagehide")
+    remote.fill("Still typing")
+    page.wait_for_function("async () => (await navigator.locks.query()).pending.length === 2")
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide'))")
+    remote.press("End")
+    with other.expect_event("dialog") as leaving:
+        other.close(run_before_unload=True)
+    assert leaving.value.type == "beforeunload"
+    leaving.value.dismiss()
+    other.keyboard.press("Control+3")
+    expect(other.get_by_test_id("stage-view-3")).to_be_visible()
+    other.keyboard.press("Control+2")
+    expect(remote).to_have_value("Still typing")
+    expect(other.get_by_test_id("draft-conflict")).to_be_hidden()
+    page.evaluate("releaseDraft()")
+    expect(other.get_by_test_id("draft-conflict")).to_be_visible()
+    expect(other.get_by_test_id("draft-other")).to_have_text("Flushed on pagehide")
+    expect(other.get_by_test_id("grade-submit-btn")).to_be_disabled()
+    expect(remote).to_have_value("Still typing")
+    other.get_by_test_id("draft-use").click()
+    expect(remote).to_have_value("Flushed on pagehide")
+    expect(other.get_by_test_id("grade-submit-btn")).to_be_enabled()
+
     lock()
     field.fill("Unfinished")
     page.keyboard.press("Alt+ArrowRight")
