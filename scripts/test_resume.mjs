@@ -6,8 +6,13 @@ const target = { id: 2, original_start_ms: 60000, original_end_ms: 63960, text: 
 const clip = { id: 'demo', source: 'Interview', segments: [target] };
 
 function resetStorage() {
+  mockStorage('localStorage');
+  mockStorage('sessionStorage');
+}
+
+function mockStorage(area) {
   const storage = new Map();
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+  Object.defineProperty(globalThis, area, { configurable: true, value: {
     get length() { return storage.size; },
     key: i => [...storage.keys()][i],
     getItem: key => storage.get(key) ?? null,
@@ -15,6 +20,124 @@ function resetStorage() {
     removeItem: key => storage.delete(key),
   } });
 }
+
+test('a pending draft guards close before pagehide can discover a conflict', async t => {
+  resetStorage();
+  const held = Promise.withResolvers();
+  globalThis.window = new EventTarget();
+  t.after(() => { delete globalThis.window; });
+  window.navigator = { locks: { request: (_, commit) => held.promise.then(commit) } };
+  const guarded = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+  const first = studySession('library');
+  const second = studySession('library');
+  const mine = second.openDraft(clip, target);
+  const writes = [first.openDraft(clip, target).edit('first'), mine.edit('second')];
+  first.flushDrafts(); // First tab's pagehide runs while both lock requests are queued.
+  assert.equal(first.draft(clip, target), 'first');
+  assert.equal(mine.other, null);
+  assert.ok(guarded(), 'second tab must warn before its own pagehide');
+  second.flushDrafts();
+  assert.equal(mine.other, 'first');
+  assert.equal(sessionStorage.getItem(mine.key), 'second');
+  held.resolve();
+  await Promise.all(writes);
+  assert.ok(guarded(), 'late lock callbacks must not drop the conflict');
+  mine.resolve(false);
+  assert.ok(!guarded());
+
+  const pending = mine.edit('removed');
+  const removed = new Set([clip.id]);
+  second.forgetClips(removed, second.snapshotClips(removed));
+  assert.ok(!guarded());
+  await pending;
+  assert.equal(first.draft(clip, target), '');
+  const clean = second.openDraft(clip, target).edit('saved');
+  assert.ok(!guarded(), 'non-conflicting pending write must commit cleanly without blocking reload');
+  assert.equal(first.draft(clip, target), 'saved');
+  await clean;
+  assert.ok(!guarded());
+
+  // A temporary storage failure during unload must keep the queued write and close warning alive.
+  const retryGate = Promise.withResolvers();
+  window.navigator = { locks: { request: (_, commit) => retryGate.promise.then(commit) } };
+  const originalSetItem = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('quota'); };
+  const failing = second.openDraft(clip, target).edit('recovered');
+  assert.ok(guarded(), 'failed unload flush must still warn before closing');
+  localStorage.setItem = originalSetItem;
+  retryGate.resolve();
+  await failing;
+  assert.equal(first.draft(clip, target), 'recovered');
+  assert.ok(!guarded());
+
+  // A persistent storage failure through lock completion must also keep the close guard active.
+  const failGate = Promise.withResolvers();
+  window.navigator = { locks: { request: (_, commit) => failGate.promise.then(commit) } };
+  localStorage.setItem = () => { throw new Error('quota'); };
+  const persistentEditor = second.openDraft(clip, target);
+  const persistentFail = persistentEditor.edit('still-unsaved');
+  assert.ok(guarded(), 'first close attempt warns while storage fails');
+  failGate.resolve();
+  await persistentFail;
+  assert.ok(guarded(), 'second close attempt still warns after failed lock commit');
+  localStorage.setItem = originalSetItem;
+  await persistentEditor.edit('recovered-later');
+  assert.equal(first.draft(clip, target), 'recovered-later');
+  assert.ok(!guarded());
+
+  // Choosing Keep Mine and immediately reloading must commit cleanly without a stale conflict prompt.
+  const tab = studySession('library');
+  const conflicted = tab.openDraft(clip, target);
+  first.saveDraft(clip, target, 'peer');
+  await conflicted.edit('mine');
+  assert.equal(conflicted.other, 'peer');
+  const resolveGate = Promise.withResolvers();
+  window.navigator = { locks: { request: (_, commit) => resolveGate.promise.then(commit) } };
+  const keeping = conflicted.resolve(true);
+  assert.ok(!guarded(), 'resolving Keep Mine on unload must not prompt once committed');
+  assert.equal(first.draft(clip, target), 'mine');
+  resolveGate.resolve();
+  await keeping;
+  assert.ok(!guarded());
+});
+
+test('editing before a storage event preserves both drafts and rechecks a stale choice', () => {
+  resetStorage();
+  const tab = studySession('library');
+  const editor = tab.openDraft(clip, target);
+  const other = studySession('library');
+  editor.edit('start');
+  other.saveDraft(clip, target, 'from another tab');
+  editor.edit('keep mine');
+  assert.equal(editor.other, 'from another tab');
+  assert.equal(other.draft(clip, target), 'from another tab');
+
+  const reopened = studySession('library').openDraft(clip, target);
+  assert.equal(reopened.text, 'keep mine');
+  assert.equal(reopened.other, 'from another tab');
+  other.saveDraft(clip, target, '');
+  reopened.resolve(true);
+  assert.equal(other.draft(clip, target), '');
+  assert.equal(reopened.other, '');
+  reopened.resolve(true);
+  assert.equal(other.draft(clip, target), 'keep mine');
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('conflicting drafts stay scoped to the library, clip and range through Trash cleanup', () => {
+  resetStorage();
+  const tab = studySession('library');
+  const range = { startMs: 50000, endMs: 65000 };
+  const editor = tab.openDraft(clip, target, range);
+  studySession('library').saveDraft(clip, target, 'shared', range);
+  editor.edit('conflicting');
+  assert.equal(studySession('library').openDraft(clip, target).text, '');
+  assert.equal(studySession('elsewhere').openDraft(clip, target, range).text, '');
+  const removed = new Set([clip.id]);
+  tab.forgetClips(removed, tab.snapshotClips(removed));
+  assert.equal(studySession('library').openDraft(clip, target, range).text, '');
+  assert.equal(sessionStorage.length, 0);
+});
 
 test('drafts and positions follow the same sentence across renumbering only', () => {
   resetStorage();

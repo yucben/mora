@@ -25,7 +25,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-US pronunciations converted from CMUdict to broad IPA
+US pronunciations converted from CMUdict to broad IPA, with curated readings for common heteronyms
 https://github.com/cmusphinx/cmudict/tree/74790861f652b15e4ac49015a90074ad62a27690
 
 Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.

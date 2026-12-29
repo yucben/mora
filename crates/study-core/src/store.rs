@@ -224,7 +224,7 @@ impl ClipStore {
         Ok((entries, markdown))
     }
 
-    /// Idempotently inserts or updates a single blind spot entry in `{clip}/blindspots.md`.
+    /// Add a blind spot, or replace a note only if the learner confirmed its current text.
     pub fn upsert_blindspot(
         &self,
         id: &ClipId,
@@ -232,7 +232,7 @@ impl ClipStore {
         kind: BlindSpotKind,
         phrase: &str,
         note: &str,
-        overwrite_existing_note: bool,
+        expected_note: Option<&str>,
     ) -> Result<Vec<BlindSpot>, CoreError> {
         let _lock = self.lock_blindspots(id)?;
         let clip = self.load_clip(id)?;
@@ -246,18 +246,38 @@ impl ClipStore {
         }
         let clean_note = sanitize_note(note);
 
-        let (mut entries, _) = self.load_blindspots(id)?;
-        merge_blindspot(
-            &mut entries,
-            BlindSpot {
-                id: BlindSpot::stable_id(segment_id, kind, &clean_phrase),
+        let (mut entries, _) = self.read_blindspots(id, &clip.title)?;
+        let key = BlindSpot::stable_id(segment_id, kind, &clean_phrase);
+        // Prefer the stable ID over a matching legacy Markdown entry.
+        let index = entries.iter().position(|b| b.id == key).or_else(|| {
+            entries.iter().position(|b| {
+                b.segment_id == segment_id
+                    && b.kind == kind
+                    && b.phrase.trim().eq_ignore_ascii_case(&clean_phrase)
+            })
+        });
+        if let Some(index) = index {
+            let existing = &mut entries[index];
+            // A repeated Add (including a retry after a lost response) is a no-op.
+            if clean_note.is_empty() || existing.note == clean_note {
+                return Ok(entries);
+            }
+            if expected_note.unwrap_or_default() != existing.note {
+                return Err(CoreError::Conflict("blind spot note changed".into()));
+            }
+            existing.note = clean_note;
+        } else {
+            if expected_note.is_some() {
+                return Err(CoreError::Conflict("blind spot was removed".into()));
+            }
+            entries.push(BlindSpot {
+                id: key,
                 segment_id,
                 kind,
                 phrase: clean_phrase,
                 note: clean_note,
-            },
-            overwrite_existing_note,
-        );
+            });
+        }
         self.write_blindspots_atomic(id, &clip.title, &mut entries)?;
         Ok(entries)
     }
@@ -291,7 +311,8 @@ impl ClipStore {
                 phrase: clean_phrase,
                 note: sanitize_note(&note),
             };
-            if merge_blindspot(&mut entries, bs, false) {
+            if !entries.iter().any(|entry| entry.id == bs.id) {
+                entries.push(bs);
                 changed = true;
             }
         }
@@ -554,22 +575,6 @@ fn issue_to_blindspot_parts(
         }
         DiffTier::EquivalentNote | DiffTier::ExtraWord => None,
     }
-}
-
-fn merge_blindspot(
-    entries: &mut Vec<BlindSpot>,
-    incoming: BlindSpot,
-    overwrite_existing_note: bool,
-) -> bool {
-    if let Some(existing) = entries.iter_mut().find(|e| e.id == incoming.id) {
-        if overwrite_existing_note && existing.note != incoming.note {
-            existing.note = incoming.note;
-            return true;
-        }
-        return false;
-    }
-    entries.push(incoming);
-    true
 }
 
 fn sanitize_phrase(s: &str) -> String {
@@ -1016,6 +1021,41 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_legacy_blindspot_preserves_its_id_and_checks_the_previous_note() {
+        let (dir, store) = make_temp_store("legacy-blindspot");
+        seed_test_clip(&dir, "demo-clip");
+        let id = ClipId::parse("demo-clip").unwrap();
+        fs::write(
+            store.clip_dir(&id).join("blindspots.md"),
+            "- [manual] **S02** · `vocabulary` · **Keep It** — original\n",
+        )
+        .unwrap();
+        let edit = |note| {
+            store.upsert_blindspot(
+                &id, 2, BlindSpotKind::Vocabulary, " keep it ", note, Some("original"),
+            )
+        };
+        edit("updated").unwrap();
+        assert!(matches!(edit("stale"), Err(CoreError::Conflict(_))));
+        let (entries, markdown) = store.load_blindspots(&id).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "manual");
+        assert_eq!(entries[0].note, "updated");
+
+        // A stable entry later in the file takes precedence over the legacy spelling.
+        let key = BlindSpot::stable_id(2, BlindSpotKind::Vocabulary, "keep it");
+        fs::write(
+            store.clip_dir(&id).join("blindspots.md"),
+            format!("{markdown}- [{key}] **S02** · `vocabulary` · **keep it** — original\n"),
+        )
+        .unwrap();
+        let updated = edit("current").unwrap();
+        assert!(updated.iter().any(|b| b.id == key && b.note == "current"));
+        assert!(updated.contains(&entries[0]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn blindspots_store_is_idempotent_human_readable_and_deletable() {
         let (dir, store) = make_temp_store("blindspots");
         seed_test_clip(&dir, "demo-clip");
@@ -1038,6 +1078,7 @@ mod tests {
         assert_eq!(first.len(), 2); // demoralizing (Vocabulary) + that (WeakForm)
 
         // Manual upsert updates note without duplicating.
+        let previous = first.iter().find(|b| b.phrase == "demoralizing").unwrap();
         let updated = store
             .upsert_blindspot(
                 &cid,
@@ -1045,7 +1086,7 @@ mod tests {
                 BlindSpotKind::Vocabulary,
                 "demoralizing",
                 "Custom learner note",
-                true,
+                Some(&previous.note),
             )
             .unwrap();
         assert_eq!(updated.len(), 2);
@@ -1084,7 +1125,7 @@ mod tests {
                 BlindSpotKind::Vocabulary,
                 "seed-only",
                 "seed",
-                false,
+                None,
             )
             .unwrap();
         let seed_id = seed[0].id.clone();
@@ -1108,7 +1149,7 @@ mod tests {
                             BlindSpotKind::Vocabulary,
                             &format!("manual-{worker}-{i}"),
                             &format!("note-{worker}-{i}"),
-                            false,
+                            None,
                         )
                         .unwrap();
                 }

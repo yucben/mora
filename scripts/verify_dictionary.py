@@ -9,6 +9,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
+from build_dictionary import HETERONYMS
 from verify_e2e import CLIP_FIXTURES, SHOT_DIR, UI_DIR, create_fictional_clip
 from verify_notes import session
 from verify_theme import expect_theme
@@ -54,6 +55,8 @@ def main():
     assets = UI_DIR / 'assets'
     dictionary = (assets / 'dictionary.json').read_bytes()
     data = json.loads(dictionary)
+    for word, readings in HETERONYMS.items():
+        assert data[word][0] == [list(pair) for pair in readings], word
     combined = dictionary + (assets / 'dictionary.txt').read_bytes()
     print(f"{len(data)} forms, {sum(not row[1] for row in data.values())} headwords")
     print(f"Dictionary {len(dictionary)} bytes, gzip {len(gzip.compress(dictionary, 9))}")
@@ -160,6 +163,22 @@ def main():
             expect(by_id('word-replay')).to_have_count(0)
             expect(by_id('word-cambridge')).to_have_attribute('href', CAMBRIDGE + 'meant')
             page.keyboard.press('Escape')
+            # A word can have multiple dictionary readings. Show the senses
+            # together, without claiming to know which one the speaker used.
+            for word, readings in [
+                ('wind', [('wɪnd', '风'), ('waɪnd', '缠绕')]),
+                ('live', [('lɪv', '居住'), ('laɪv', '直播')]),
+                ('read', [('ɹiːd', '原形'), ('ɹɛd', '过去式')]),
+                ('close', [('kloʊs', '靠近'), ('kloʊz', '关闭')]),
+                ('lead', [('liːd', '带领'), ('lɛd', '铅')]),
+            ]:
+                example.evaluate('(el, word) => el.textContent = word', word)
+                click_word(page, example, word)
+                sounds = card.locator('.word-phonetics')
+                for ipa, meaning in readings:
+                    expect(sounds.get_by_text(re.compile(f'/{ipa}/.*{meaning}'))).to_be_visible()
+                expect(by_id('word-cambridge')).to_have_attribute('href', CAMBRIDGE + word)
+                page.keyboard.press('Escape')
             for word, slug in [('Don’t', 'don-t'), ("I'm", 'i-m'), ('went', 'went'), ('cats', 'cats'),
                                ('U.S.', 'us'), ('well-known', 'well-known')]:
                 example.evaluate('(el, word) => el.textContent = "“" + word + "?” #extra"', word)

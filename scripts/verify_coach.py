@@ -37,7 +37,10 @@ class Gateway(BaseHTTPRequestHandler):
         message = json.loads(body["messages"][1]["content"])
         self.server.calls.append(message)
         sleep(.18)
-        content = "这里的 early 表示时间提前。" if "question" in message else json.dumps(LESSON)
+        lesson = LESSON
+        if message["language"] == "English":
+            lesson = dict(LESSON, translation="我就要迟到了。", meaning="Running late means behind schedule.")
+        content = "这里的 early 表示时间提前。" if "question" in message else json.dumps(lesson)
         if self.server.echo:
             content = TOKEN
         response = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
@@ -55,6 +58,52 @@ def wait_calls(page, calls, n):
         page.wait_for_timeout(50)
     page.wait_for_timeout(300)
     assert len(calls) == n, calls
+
+
+def verify_translation_cache(driver, clips, gateway):
+    fixture = CLIP_FIXTURES[0]
+    segment = {**fixture["segments"][0], "text": "I was running late."}
+    create_fictional_clip(clips, {**fixture, "segments": [segment]})
+    with session(driver, clips) as page:
+        by_id = page.get_by_test_id
+        api = page.url + "api/coach"
+        config = dict(model="fiction", endpoint=f"http://127.0.0.1:{gateway.server_port}/v1")
+        assert page.request.put(api, data=dict(config, enabled=True, language="zh", api_key=TOKEN)).ok
+        page.keyboard.press("Control+2")
+        by_id("translation-toggle").click()
+        expect(by_id("practice-translation")).to_have_text(LESSON["translation"])
+        assert len(gateway.calls) == 1
+
+        # Teaching language changes explanations, never the target of the Chinese translation.
+        assert page.request.put(api, data=dict(config, enabled=False, language="en")).ok
+        coach = page.url + f'api/clips/{fixture["id"]}/segments/1/coach'
+        assert page.request.get(coach).json()["translation"] == LESSON["translation"]
+        # A transcript translation arriving later must not replace the one the learner just read.
+        path = clips / fixture["id"] / "segments.json"
+        data = json.loads(path.read_text())
+        data["segments"][0]["translation"] = "我当时快要迟到了。"
+        path.write_text(json.dumps(data))
+        page.keyboard.press("Control+4")
+        by_id("translation-toggle").click()
+        expect(by_id("practice-translation")).to_have_text(LESSON["translation"])
+        assert page.request.put(api, data=dict(config, enabled=True, language="en", api_key=TOKEN)).ok
+        page.keyboard.press("Control+2")
+        by_id("translation-toggle").click()
+        expect(by_id("practice-translation")).to_have_text(LESSON["translation"])
+        assert len(gateway.calls) == 1
+        page.keyboard.press("Control+3")
+        expect(by_id("coach-section-0")).to_contain_text("behind schedule")
+        expect(page.locator(".note-translation")).to_have_text(LESSON["translation"])
+        assert [c["language"] for c in gateway.calls] == ["Simplified Chinese", "English"]
+
+        # The same segment id with a new neighbor must not pick up either old translation.
+        data["segments"].append(fixture["segments"][1])
+        path.write_text(json.dumps(data))
+        assert page.request.get(coach).json()["translation"] == data["segments"][0]["translation"]
+        del data["segments"][0]["translation"]
+        path.write_text(json.dumps(data))
+        assert not page.request.get(coach).json()["translation"]
+        assert len(gateway.calls) == 2
 
 
 def verify(driver, clips, gateway):
@@ -218,6 +267,8 @@ def main():
         server.echo = False
         Thread(target=server.serve_forever, daemon=True).start()
         try:
+            verify_translation_cache(driver, Path(tmp) / "translations", server)
+            server.calls.clear()
             verify(driver, Path(tmp) / "clips", server)
         finally:
             server.shutdown()

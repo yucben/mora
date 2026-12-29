@@ -130,7 +130,8 @@ def main():
             note = saved.value.json()
             assert note["example"] and note["sentence"] == EXAMPLE
             assert note["selected_text"] == "meant to"
-            assert note["answers"] == [dict(question=replies[1]["question"], answer=ANSWER)]
+            assert note["answers"] == [dict(question=replies[1]["question"], answer=ANSWER,
+                                            selection=dict(text="meant to", segment_id=1, example=True))]
             assert note["comment"] == "private note"
             by_id("locale-toggle").click()
             select_text(by_id("question-answer").last, "expresses intent")

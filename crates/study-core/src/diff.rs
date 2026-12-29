@@ -11,6 +11,10 @@ use crate::model::{DiffIssue, DiffTier, GradeReport};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+mod normalization;
+pub(crate) use normalization::spoken_contractions;
+use normalization::{normalize, SpokenWords};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClozeMaskMode {
     WeakForms,
@@ -34,6 +38,9 @@ pub struct ClozePrompt {
 }
 
 pub fn expand_contraction(tok: &str) -> Option<&'static [&'static str]> {
+    if tok.contains(['’', '‘', 'ʼ', '＇']) {
+        return expand_contraction(&tok.replace(['’', '‘', 'ʼ', '＇'], "'"));
+    }
     Some(match tok {
         "i'm" => &["i", "am"],
         "you're" => &["you", "are"],
@@ -51,11 +58,27 @@ pub fn expand_contraction(tok: &str) -> Option<&'static [&'static str]> {
         "you've" => &["you", "have"],
         "we've" => &["we", "have"],
         "they've" => &["they", "have"],
+        "could've" => &["could", "have"],
+        "should've" => &["should", "have"],
+        "would've" => &["would", "have"],
+        "might've" => &["might", "have"],
+        "must've" => &["must", "have"],
         "i'd" => &["i", "would"],
         "you'd" => &["you", "would"],
         "he'd" => &["he", "would"],
         "she'd" => &["she", "would"],
+        "we'd" => &["we", "would"],
+        "they'd" => &["they", "would"],
+        "it'd" => &["it", "would"],
+        "there'd" => &["there", "would"],
+        "that'd" => &["that", "would"],
         "i'll" => &["i", "will"],
+        "he'll" => &["he", "will"],
+        "she'll" => &["she", "will"],
+        "it'll" => &["it", "will"],
+        "there'll" => &["there", "will"],
+        "that'll" => &["that", "will"],
+        "let's" => &["let", "us"],
         "you'll" => &["you", "will"],
         "we'll" => &["we", "will"],
         "they'll" => &["they", "will"],
@@ -74,6 +97,9 @@ pub fn expand_contraction(tok: &str) -> Option<&'static [&'static str]> {
         "can't" => &["can", "not"],
         "couldn't" => &["could", "not"],
         "shouldn't" => &["should", "not"],
+        "mustn't" => &["must", "not"],
+        "needn't" => &["need", "not"],
+        "mightn't" => &["might", "not"],
         "gonna" => &["going", "to"],
         "wanna" => &["want", "to"],
         "kinda" => &["kind", "of"],
@@ -99,28 +125,6 @@ fn normalize_uk_us(tok: &str) -> &str {
     }
 }
 
-fn expand_number(tok: &str) -> Option<&'static [&'static str]> {
-    Some(match tok {
-        "0" => &["zero"],
-        "1" => &["one"],
-        "2" => &["two"],
-        "3" => &["three"],
-        "4" => &["four"],
-        "5" => &["five"],
-        "6" => &["six"],
-        "7" => &["seven"],
-        "8" => &["eight"],
-        "9" => &["nine"],
-        "10" => &["ten"],
-        "20" => &["twenty"],
-        "22" => &["twenty", "two"],
-        "22nd" => &["twenty", "second"],
-        "27" => &["twenty", "seven"],
-        "35" => &["thirty", "five"],
-        _ => return None,
-    })
-}
-
 pub fn is_weak_function_word(w: &str) -> bool {
     matches!(
         w,
@@ -128,6 +132,7 @@ pub fn is_weak_function_word(w: &str) -> bool {
             | "as" | "and" | "or" | "but" | "that" | "if" | "so" | "is" | "are" | "was" | "were"
             | "be" | "been" | "have" | "has" | "had" | "do" | "does" | "did" | "her" | "his"
             | "their" | "your" | "our" | "my" | "it" | "he" | "she" | "we" | "they" | "you"
+            | "is/has" | "had/would"
     )
 }
 
@@ -220,84 +225,18 @@ fn char_similarity(a: &str, b: &str) -> f32 {
     1.0 - (dist as f32) / (n.max(m) as f32)
 }
 
-/// Canonicalizes text into normalized tokens plus optional symmetric stutter pairs `(span1, span2)`.
+/// Each expanded token maps back to its whitespace-delimited reference word.
 fn canonicalize(
     text: &str,
     detect_stutters: bool,
-) -> (Vec<String>, Vec<(Vec<usize>, Vec<usize>)>, Vec<String>) {
-    let mut pre = String::with_capacity(text.len() + 16);
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if i + 3 < chars.len()
-            && chars[i].is_ascii_alphabetic()
-            && chars[i + 1] == '.'
-            && chars[i + 2].is_ascii_alphabetic()
-            && chars[i + 3] == '.'
-            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
-            && (i + 4 == chars.len() || !chars[i + 4].is_ascii_alphanumeric())
-        {
-            pre.push(chars[i].to_ascii_lowercase());
-            pre.push(chars[i + 2].to_ascii_lowercase());
-            i += 4;
-            continue;
-        }
-        let c = chars[i];
-        if c == '%' {
-            pre.push_str(" percent ");
-        } else if c == '-' {
-            pre.push(' ');
-        } else {
-            pre.push(c.to_ascii_lowercase());
-        }
-        i += 1;
-    }
-
-    let mut raw_tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in pre.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '\'' {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            raw_tokens.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        raw_tokens.push(cur);
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    for raw in raw_tokens {
-        let trimmed = raw.trim_matches('\'');
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
-        {
-            out.push(trimmed[..1].to_string());
-            let digits = &trimmed[1..];
-            if let Some(words) = expand_number(digits) {
-                out.extend(words.iter().map(|s| (*s).to_string()));
-            } else {
-                out.push(digits.to_string());
-            }
-            continue;
-        }
-
-        let mapped = normalize_uk_us(trimmed);
-        if let Some(words) = expand_number(mapped) {
-            out.extend(words.iter().map(|s| (*s).to_string()));
-            notes.push(format!("num:{mapped}"));
-        } else if let Some(words) = expand_contraction(mapped) {
-            out.extend(words.iter().map(|s| (*s).to_string()));
-            notes.push(format!("contraction:{mapped}"));
-        } else {
-            out.push(mapped.replace('\'', ""));
-        }
-    }
+) -> (
+    SpokenWords,
+    Vec<(Vec<usize>, Vec<usize>)>,
+    Vec<String>,
+    Vec<usize>,
+) {
+    let (spoken, notes, surface) = normalize(text);
+    let out = &spoken.words;
 
     let mut stutter_groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
     if detect_stutters {
@@ -305,6 +244,10 @@ fn canonicalize(
         while idx < out.len() {
             let mut found = false;
             for k in (1..=3).rev() {
+                // "I'd had enough" contains an auxiliary and a main verb.
+                if k == 1 && out[idx] == "had" {
+                    continue;
+                }
                 if idx + 2 * k <= out.len() && out[idx..idx + k] == out[idx + k..idx + 2 * k] {
                     stutter_groups.push((
                         (idx..idx + k).collect(),
@@ -321,19 +264,19 @@ fn canonicalize(
         }
     }
 
-    (out, stutter_groups, notes)
+    (spoken, stutter_groups, notes, surface)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
     Equal(usize, usize),
     Delete(usize),
-    Insert(usize),
+    Insert { before: usize, hyp: usize },
     Replace(usize, usize),
 }
 
-fn align_tokens(r: &[String], h: &[String]) -> Vec<Op> {
-    let (n, m) = (r.len(), h.len());
+fn align_tokens(r: &SpokenWords, h: &SpokenWords) -> Vec<Op> {
+    let (n, m) = (r.words.len(), h.words.len());
     let mut dp = vec![vec![0usize; m + 1]; n + 1];
     for (i, row) in dp.iter_mut().enumerate().take(n + 1) {
         row[0] = i;
@@ -343,7 +286,7 @@ fn align_tokens(r: &[String], h: &[String]) -> Vec<Op> {
     }
     for i in 1..=n {
         for j in 1..=m {
-            if r[i - 1] == h[j - 1] {
+            if r.matches(i - 1, h, j - 1) {
                 dp[i][j] = dp[i - 1][j - 1];
             } else {
                 dp[i][j] = (dp[i - 1][j - 1] + 1)
@@ -356,7 +299,7 @@ fn align_tokens(r: &[String], h: &[String]) -> Vec<Op> {
     let mut ops = Vec::with_capacity(n + m);
     let (mut i, mut j) = (n, m);
     while i > 0 || j > 0 {
-        if i > 0 && j > 0 && r[i - 1] == h[j - 1] && dp[i][j] == dp[i - 1][j - 1] {
+        if i > 0 && j > 0 && r.matches(i - 1, h, j - 1) && dp[i][j] == dp[i - 1][j - 1] {
             ops.push(Op::Equal(i - 1, j - 1));
             i -= 1;
             j -= 1;
@@ -368,7 +311,10 @@ fn align_tokens(r: &[String], h: &[String]) -> Vec<Op> {
             ops.push(Op::Delete(i - 1));
             i -= 1;
         } else {
-            ops.push(Op::Insert(j - 1));
+            ops.push(Op::Insert {
+                before: i,
+                hyp: j - 1,
+            });
             j -= 1;
         }
     }
@@ -381,9 +327,14 @@ pub fn grade_dictation(reference: &str, hypothesis: &str, proper_nouns: &[&str])
         .iter()
         .map(|p| p.to_ascii_lowercase())
         .collect();
-    let (r_toks, stutter_groups, r_notes) = canonicalize(reference, true);
-    let (h_toks, _, h_notes) = canonicalize(hypothesis, false);
+    let (r_toks, stutter_groups, r_notes, ref_words) = canonicalize(reference, true);
+    let (h_toks, _, h_notes, hyp_words) = canonicalize(hypothesis, false);
+    let mut word_parts = vec![0; reference.split_whitespace().count()];
+    for &word in &ref_words {
+        word_parts[word] += 1;
+    }
     let ops = align_tokens(&r_toks, &h_toks);
+    let (r_toks, h_toks) = (r_toks.words, h_toks.words);
 
     let deleted: HashSet<usize> = ops
         .iter()
@@ -428,16 +379,31 @@ pub fn grade_dictation(reference: &str, hypothesis: &str, proper_nouns: &[&str])
                 hard_token_errors += 1;
                 issues.push(DiffIssue {
                     tier,
+                    ref_index: ref_words[i],
+                    ref_word_parts: word_parts[ref_words[i]],
+                    in_word_extra: None,
                     ref_tokens: vec![rw.clone()],
                     hyp_tokens: vec![],
                 });
             }
-            Op::Insert(j) => {
+            Op::Insert { before, hyp } => {
                 hard_token_errors += 1;
+                let inside = before > 0
+                    && before < ref_words.len()
+                    && ref_words[before - 1] == ref_words[before];
                 issues.push(DiffIssue {
                     tier: DiffTier::ExtraWord,
+                    ref_index: ref_words.get(before).copied().unwrap_or(word_parts.len()),
+                    ref_word_parts: 0,
+                    in_word_extra: inside.then(|| {
+                        [
+                            hyp_words[hyp.saturating_sub(1)],
+                            hyp_words[hyp],
+                            hyp_words[(hyp + 1).min(hyp_words.len() - 1)],
+                        ]
+                    }),
                     ref_tokens: vec![],
-                    hyp_tokens: vec![h_toks[j].clone()],
+                    hyp_tokens: vec![h_toks[hyp].clone()],
                 });
             }
             Op::Replace(i, j) => {
@@ -457,6 +423,9 @@ pub fn grade_dictation(reference: &str, hypothesis: &str, proper_nouns: &[&str])
                 hard_token_errors += 1;
                 issues.push(DiffIssue {
                     tier,
+                    ref_index: ref_words[i],
+                    ref_word_parts: word_parts[ref_words[i]],
+                    in_word_extra: None,
                     ref_tokens: vec![rw.clone()],
                     hyp_tokens: vec![hw.clone()],
                 });
@@ -734,6 +703,53 @@ mod tests {
                 rep.issues
             );
         }
+    }
+
+    #[test]
+    fn corrections_follow_display_words_even_after_expansion() {
+        // The two contractions and the hyphenated word each occupy one place in the transcript.
+        let report = grade_dictation(
+            "We're at the two-story house and it's near the bridge.",
+            "We at the two story house and it is near bridge.",
+            &[],
+        );
+        assert_eq!(report.issues.len(), 2);
+        let first = &report.issues[0];
+        assert_eq!(first.ref_index, 0);
+        assert_eq!(first.ref_word_parts, 2);
+        assert_eq!(first.ref_tokens, ["are"]);
+        assert_eq!(report.issues[1].ref_index, 8);
+        assert_eq!(report.issues[1].ref_tokens, ["the"]);
+    }
+
+    #[test]
+    fn extra_words_point_to_the_gap_before_the_next_display_word() {
+        let report = grade_dictation("We can go.", "Now we really can go there.", &[]);
+        let gaps: Vec<_> = report.issues.iter().map(|issue| issue.ref_index).collect();
+        assert_eq!(gaps, [0, 1, 3]);
+        assert!(report
+            .issues
+            .iter()
+            .all(|issue| issue.tier == DiffTier::ExtraWord));
+        assert!(report
+            .issues
+            .iter()
+            .all(|issue| issue.in_word_extra.is_none()));
+
+        let report = grade_dictation(
+            "We ate twenty-four cookies.",
+            "We ate twenty or four cookies.",
+            &[],
+        );
+        assert_eq!(report.issues[0].ref_index, 2);
+        assert_eq!(report.issues[0].in_word_extra, Some([2, 3, 4]));
+
+        let report = grade_dictation(
+            "We ate twenty-four cookies.",
+            "We ate twenty-or-four cookies.",
+            &[],
+        );
+        assert_eq!(report.issues[0].in_word_extra, Some([2, 2, 2]));
     }
 
     #[test]

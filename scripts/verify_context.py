@@ -170,6 +170,7 @@ def main():
             expect(by_id("note-translation")).to_have_text(translation)
             expect(by_id("note-comment").last).to_have_value(comment)
             expect(by_id("note-answer")).to_contain_text("这里说的是时间。")
+            expect(by_id("note-answer").locator("strong")).to_have_text("Why running?")
             expect(by_id("note-explanation")).to_contain_text(phrase)
             expect(by_id("notes-dialog")).not_to_contain_text("Leave this out.")
             with page.expect_response("**/api/notes/*/audio.wav") as response:

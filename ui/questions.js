@@ -1,5 +1,9 @@
 import { t } from './i18n.js';
 
+export function questionLabel(question, selection) {
+  return selection?.text ? '“' + selection.text + '” · ' + question : question;
+}
+
 // The panel belongs to one mounted segment. Keep the conversation out of
 // session storage and the reusable coach report, even after a note is saved.
 export function questionPanel({ el, ask, selection, pin, includeOption }) {
@@ -40,6 +44,7 @@ export function questionPanel({ el, ask, selection, pin, includeOption }) {
   });
 
   let lessonKey;
+  let segmentId;
   let pending;
   let message;
   function feedback(key) {
@@ -68,6 +73,7 @@ export function questionPanel({ el, ask, selection, pin, includeOption }) {
       pending = null;
     }
     lessonKey = data?.lesson_key;
+    segmentId = data?.segment_id;
     if (panel.hidden) return;
     presets.forEach((button, i) => { button.textContent = t('questions.' + topics[i]); });
     feedback(message);
@@ -84,6 +90,10 @@ export function questionPanel({ el, ask, selection, pin, includeOption }) {
     if (!question || pending || panel.hidden) return;
     const span = selection();
     if (span === null) return;
+    // A later selection or a whole-sentence save must not retarget this reply.
+    const answerSelection = span ? {
+      text: span.text, segment_id: span.source?.id ?? segmentId, example: span.example,
+    } : undefined;
     const request = {};
     const scope = JSON.stringify(span);
     const history = turns.filter(turn => turn.scope === scope).slice(-8).map(turn => turn.pair);
@@ -95,10 +105,10 @@ export function questionPanel({ el, ask, selection, pin, includeOption }) {
       if (!panel.isConnected || pending !== request) return;
       if (!answer?.trim()) throw new Error('Empty answer');
       if (typed && input.value.trim() === question) input.value = '';
-      const label = span ? '“' + span.text + '” · ' + question : question;
+      const label = questionLabel(question, answerSelection);
       const option = includeOption('answer', turns.length, label);
       const pair = { question, answer };
-      option.querySelector('input').reply = pair;
+      option.querySelector('input').reply = { ...pair, selection: answerSelection };
       turns.push({ scope, pair, option });
       document.querySelector('#note-options .note-extras')?.append(option);
       replies.append(el('div', {}, [

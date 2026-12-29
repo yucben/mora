@@ -56,7 +56,9 @@ Go to **Select** (`Ctrl+1`), find the video and click **Resume** to return to yo
 
 ### Imports and longer videos
 
-Mora retries interrupted downloads automatically. If the download still fails, click **Retry Import**. After restarting Mora, import the same link again. For supported segmented videos, Mora reuses verified parts cached within the last seven days. Changing the video version or download options starts a fresh download. Clearing the temporary cache also removes saved download parts.
+Press `Enter` in the link field to probe the video. Check the title and options, then press `Enter` again to save it. After a page reload, Mora tries to find the current library’s import. Choose **Check Import Progress** if the status is unavailable. If the job has stopped, choose **Retry Import**.
+
+Mora retries interrupted downloads automatically. For supported segmented videos, Mora reuses verified parts cached within the last seven days. Changing the video version or download options starts a fresh download. Clearing the temporary cache also removes saved download parts.
 
 Mora transcribes on your CPU while you practice the first sentences. If the initial model download stops, check your connection to Hugging Face and click **Retry Import**. Importing the same video again, even with a timestamp, lets you open the saved copy. If it’s in **Trash**, restore it first.
 
@@ -67,6 +69,8 @@ Under **Practice range**, choose a chapter or enter start and end times. To jump
 In **Select** (`Ctrl+1`), search the Study Library by title, channel or source. Star a clip to find it under **Favorites only**. Open **Details** to rename it.
 
 Mora reopens your last clip, segment and stage with hints hidden and the microphone off. Your position, dictation drafts, favorites and custom titles live in local storage for the current browser or desktop profile and library directory. Clearing site data, changing the site address or moving the library can prevent recovery.
+
+If two tabs edit the same dictation draft at once, compare both versions before closing the tab. To combine them, copy what you need into the editor and choose **Keep this version**.
 
 Clear **Segment complete** to undo a mark. Overlapping clips cut from the same source share those marks. Each segment counts once per stage. Include `clips/.mora-progress-v1.json` in your backup.
 
@@ -87,6 +91,8 @@ In **Blind** and **Recite**, **Show translation** reveals the translation for te
 ## Study Notes
 
 In **Deep** (`Ctrl+3`), select an expression in the active segment and press `Ctrl+S`. With no selection, the same shortcut saves the sentence. Choose which translations, explanations and replies to save. Notes from recordings include the source, playback position and sentence audio. Generated examples are text only.
+
+You can also press `Ctrl+S` while writing a comment. If a weak form occurs several times, select the occurrence you want in the sentence. If Mora cannot confirm a save, retry with the same content in the same tab. Saving again after confirmation creates a separate note.
 
 Open **Study Notes** in the top bar to replay the sentence, add a comment or change its review status. Notes stay available offline even after the original clip is gone. Mora keeps note audio in `clips/.study-notes/`. Include this hidden directory in backups. Deleting a note also removes its audio.
 
@@ -151,15 +157,27 @@ Build the release binary first. The checks also use Node.js and Chromium. On Lin
 
 ```bash
 RUSTFLAGS="-D warnings" cargo test --workspace --locked
-uv run --with numpy python3 -m unittest scripts/test_ingest_worker.py
+uv run --with numpy --with yt-dlp==2026.12.12 python3 -m unittest scripts/test_ingest_worker.py scripts/test_download_recovery.py
 node --check ui/i18n.js
 node --check ui/app.js
 node --test scripts/test*.mjs
 uv run --with playwright playwright install chromium
 uv run --with playwright python3 scripts/verify_e2e.py
+uv run --with playwright python3 scripts/verify_keyboard.py
+uv run --with playwright python3 scripts/verify_resume.py
+uv run --with playwright python3 scripts/verify_dictation.py
 uv run --with playwright python3 scripts/verify_theme.py
+uv run --with playwright python3 scripts/verify_storage.py
 uv run --with playwright python3 scripts/verify_notes.py
+uv run --with playwright python3 scripts/verify_note_recovery.py
+uv run --with playwright python3 scripts/verify_blindspots.py
+uv run --with playwright python3 scripts/verify_ranges.py
+uv run --with playwright python3 scripts/verify_context.py
+uv run --with playwright python3 scripts/verify_dictionary.py
 uv run --with playwright --with numpy python3 scripts/verify_transcription.py
+uv run --with playwright --with numpy python3 scripts/verify_import_recovery.py
+uv run --with playwright python3 scripts/verify_coach.py
+uv run --with playwright python3 scripts/verify_questions.py
 uv run --with playwright python3 scripts/verify_question_sources.py
 ```
 

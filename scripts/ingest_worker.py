@@ -212,6 +212,14 @@ class ValidationError(IngestError, ValueError):
     """Input validation failed at a system boundary."""
 
 
+class VideoValidationError(ValidationError):
+    """A video the learner can replace with a supported one."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class ClipExistsError(IngestError, FileExistsError):
     """Destination clip directory already exists."""
 
@@ -315,7 +323,7 @@ def validate_youtube_url(url: str) -> str:
         qs = urllib.parse.parse_qs(parsed.query)
         vid = (qs.get("v") or [""])[0]
         if not YOUTUBE_ID_RE.match(vid):
-            raise ValidationError("YouTube watch URL is missing a valid 'v' parameter")
+            raise VideoValidationError("single_video", "YouTube watch URL is missing a valid 'v' parameter")
         # Drop playlist/radio params such as list/index so yt-dlp handles this
         # strictly as a single video even if noplaylist is ever overridden.
         return urllib.parse.urlunsplit((
@@ -331,7 +339,7 @@ def validate_youtube_url(url: str) -> str:
             raise ValidationError(f"YouTube /{first}/ URL is missing a valid video ID")
         return url
 
-    raise ValidationError(f"Unsupported YouTube URL path: '{parsed.path}'")
+    raise VideoValidationError("single_video", "Expected a link to a single YouTube video")
 
 
 def validate_clip_id(clip_id: str) -> str:
@@ -395,7 +403,7 @@ def validate_import_window(start_sec: float, end_sec: float) -> tuple[float, flo
 
 def build_probe_result(info: dict[str, Any]) -> dict[str, Any]:
     if info.get("is_live"):
-        raise ValidationError("Live streams are not supported")
+        raise VideoValidationError("live", "Live streams are not supported")
 
     video_id = str(info.get("id") or "").strip()
     if not YOUTUBE_ID_RE.fullmatch(video_id):
@@ -407,9 +415,11 @@ def build_probe_result(info: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError) as exc:
         raise MediaError(f"Invalid video duration: {raw_dur!r}") from exc
 
+    if duration_sec <= 0:
+        raise ValidationError("Video duration is unavailable")
     if duration_sec < int(MIN_CLIP_SEC):
-        raise ValidationError(
-            f"Video duration ({duration_sec}s) is shorter than minimum {int(MIN_CLIP_SEC)}s or unavailable"
+        raise VideoValidationError(
+            "too_short", f"Video duration ({duration_sec}s) is shorter than minimum {int(MIN_CLIP_SEC)}s"
         )
 
     title = str(info.get("title") or "").strip() or video_id
@@ -2319,7 +2329,7 @@ def cmd_import(args: argparse.Namespace) -> dict[str, Any]:
 
     info = _extract_youtube_info(url)
     if info.get("is_live"):
-        raise ValidationError("Live streams are not supported")
+        raise VideoValidationError("live", "Live streams are not supported")
     channel = str(info.get("channel") or info.get("uploader") or "YouTube").strip() or "YouTube"
 
     youtube = None
@@ -2543,6 +2553,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValidationError(f"Unknown command: {args.command}")
     except IngestError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        # The host consumes the last diagnostic line in both probe and import.
+        if isinstance(exc, VideoValidationError):
+            print(f"ERROR_CODE:{exc.code}", file=sys.stderr, flush=True)
         return 1
     except Exception as exc:
         print(f"ERROR: unexpected failure: {exc}", file=sys.stderr, flush=True)

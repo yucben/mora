@@ -95,6 +95,8 @@
           class="cmd-trigger mono"
           id="cmd-palette-trigger"
           data-testid="cmd-palette-trigger"
+          aria-haspopup="dialog"
+          aria-controls="cmd-palette-dialog"
           title="打开命令面板 (Ctrl+K)"
         >
           <kbd>Ctrl+K</kbd>
@@ -178,6 +180,10 @@
           type="text"
           id="cmd-palette-input"
           class="palette-input"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-controls="cmd-palette-list"
+          aria-expanded="false"
           data-testid="cmd-palette-input"
           placeholder="输入命令、阶段、片段或语速（支持中英文检索）..."
           autocomplete="off"

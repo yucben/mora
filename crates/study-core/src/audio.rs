@@ -510,6 +510,35 @@ fn percentile(vals: &[f32], p: f32) -> f32 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// Keep the complete span between the first and last sustained sounds.
+fn speech_span(samples: &[f32], sr: u32) -> &[f32] {
+    let (rms, _) = frame_rms(samples, sr, 10);
+    if rms.len() < 2 {
+        return samples;
+    }
+    // Leave some headroom over the room tone. Either edge can contain
+    // speech, so cap the gate at -46 dBFS and below the loud syllables
+    // even on low-gain microphones. Use the same floor as internal_pauses.
+    let room = rms[0].max(rms[rms.len() - 1]);
+    let threshold = (room * 1.5)
+        .min(0.005)
+        .min(percentile(&rms, 0.98) * 0.30)
+        .max(1e-4 / 0.16);
+    let audible = |pair: &[f32]| pair.iter().all(|&level| level >= threshold);
+    let Some(first) = rms.windows(2).position(audible) else {
+        // Let the existing silence check report empty or inaudible attempts.
+        return samples;
+    };
+    let last = rms.windows(2).rposition(audible).unwrap_or(first) + 2;
+    let step = (sr / 100).max(1) as usize;
+    let end = if last == rms.len() {
+        samples.len()
+    } else {
+        last * step
+    };
+    &samples[first * step..end]
+}
+
 fn internal_pauses(samples: &[f32], sr: u32, min_pause_s: f32) -> (Vec<f32>, f32) {
     let (rms, dt) = frame_rms(samples, sr, 20);
     if rms.len() < 4 {
@@ -602,6 +631,10 @@ pub fn analyze_fluency(ref_pcm: &[f32], hyp_pcm: &[f32], sr: u32) -> FluencyRepo
         };
     }
 
+    // Compare the same spoken interval for pace, pauses and rhythm. These
+    // borrowed slices leave both complete recordings available for replay.
+    let ref_pcm = speech_span(ref_pcm, sr);
+    let hyp_pcm = speech_span(hyp_pcm, sr);
     let (ref_pauses, ref_art) = internal_pauses(ref_pcm, sr, 0.20);
     let (hyp_pauses, hyp_art) = internal_pauses(hyp_pcm, sr, 0.20);
     let pace_ratio = (hyp_pcm.len() as f32) / (ref_pcm.len().max(1) as f32);
@@ -809,6 +842,65 @@ mod tests {
         let peaks = extract_waveform_peaks(&tone, 240);
         assert_eq!(peaks.len(), 240);
         assert!(peaks.iter().all(|&p| (0.0..=1.0).contains(&p)));
+    }
+
+    #[test]
+    fn fluency_compares_speech_even_with_different_record_button_timing() {
+        // Quiet sounds at both ends are much softer than the stressed middle.
+        let sr = 16_000;
+        let speech: Vec<f32> = (0..6720)
+            .map(|i| {
+                let gain = if (1280..5440).contains(&i) {
+                    0.3
+                } else {
+                    0.008
+                };
+                (i as f32 * 0.08).sin() * gain
+            })
+            .collect();
+        for noise in [0.0, 0.002] {
+            let mut take = vec![0.0; 19_200];
+            take.extend_from_slice(&speech);
+            take.resize(take.len() + 9600, noise);
+            assert_eq!(speech_span(&take, sr), speech);
+            for (reference, recording) in [(&speech, &take), (&take, &speech)] {
+                let report = analyze_fluency(reference, recording, sr);
+                assert!(report.passed, "{report:?}");
+                assert!((report.pace_ratio - 1.0).abs() < 0.01);
+                assert!(report.rhythm_dtw < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn fluency_handles_a_quiet_microphone_over_room_tone() {
+        let sr = 16_000;
+        let original: Vec<f32> = (0..sr).map(|i| (i as f32 * 0.08).sin() * 0.25).collect();
+        let room: Vec<f32> = (0..9600).map(|i| (i as f32 * 0.05).sin() * 0.004).collect();
+        let mut take = room.clone();
+        take.extend(original.iter().map(|s| s * 0.1));
+        take.extend(room);
+        let report = analyze_fluency(&original, &take, sr);
+        assert!((report.pace_ratio - 1.0).abs() < 0.01);
+        assert!(report.passed, "{report:?}");
+    }
+
+    #[test]
+    fn fluency_still_flags_changed_delivery_after_trimming() {
+        let sr = 16_000;
+        let original: Vec<f32> = (0..sr).map(|i| (i as f32 * 0.08).sin() * 0.25).collect();
+        for (length, ratio) in [(9600, 0.6), (25_600, 1.6)] {
+            let mut take = vec![0.0; 3200];
+            take.extend(original.iter().copied().cycle().take(length));
+            take.resize(take.len() + 3200, 0.0);
+            let report = analyze_fluency(&original, &take, sr);
+            assert!(!report.passed);
+            assert!((report.pace_ratio - ratio).abs() < 0.01);
+            assert!(report
+                .structured_flags
+                .iter()
+                .any(|f| f.code == "pace_deviation"));
+        }
     }
 
     #[test]

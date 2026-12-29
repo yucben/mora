@@ -416,6 +416,10 @@ kbd {
   padding-block: 1rem 2.5rem;
 }
 
+.stage-viewport:has(.diff-issue-chip) {
+  scroll-padding-block-end: .75rem;
+}
+
 .stage-container {
   display: flex;
   flex-direction: column;
@@ -1181,6 +1185,21 @@ button.pill.is-accent { box-shadow: inset 0 0 0 1px var(--accent); }
   gap: 1rem;
 }
 
+.draft-conflict:not([hidden]) {
+  display: grid;
+  gap: .75rem;
+  padding: 1rem;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-card);
+}
+
+.draft-other {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 8em;
+  overflow: auto;
+}
+
 #dictation-input {
   width: 100%;
   field-sizing: content;
@@ -1319,8 +1338,14 @@ button.pill.is-accent { box-shadow: inset 0 0 0 1px var(--accent); }
   border-top: 1px solid var(--line);
 }
 
+.diff-issues-list:has(+ .diff-tokens) {
+  padding-top: 0;
+  border-top: 0;
+}
+
 .diff-issue-chip {
   display: inline-flex;
+  scroll-margin-block: 2px;
   align-items: center;
   max-width: 100%;
   gap: 6px;
@@ -1928,13 +1953,18 @@ button.pill.is-accent { box-shadow: inset 0 0 0 1px var(--accent); }
   font-size: var(--reading);
 }
 
-.palette-item:hover,
 .palette-item.is-active {
   background: var(--accent-soft);
   color: var(--ink);
 }
 
 .palette-item.is-active { box-shadow: inset 3px 0 0 var(--accent); }
+
+.palette-item[aria-disabled="true"],
+.waveform-canvas-wrap[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: .55;
+}
 
 .palette-item-left {
   display: flex;
@@ -2026,6 +2056,7 @@ button.pill.is-accent { box-shadow: inset 0 0 0 1px var(--accent); }
 .note-translation { color: var(--secondary); }
 .note-item .field-select { width: auto; max-width: 100%; }
 .note-item textarea { padding: .5rem; resize: vertical; }
+.note-conflict { display: flex; flex-direction: column; gap: .5rem; }
 .note-item .section-head-actions { margin-left: auto; }
 
 /* Adapt the controls before narrowing the reading area. */

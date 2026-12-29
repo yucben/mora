@@ -6,7 +6,7 @@ import { showStorage } from './storage.js';
 import { lessonSelection, selectionWindow, neighborSource, inSentence } from './context.js';
 import { questionPanel } from './questions.js';
 import { attachDictionary } from './word-card.js';
-import { showStudyNotes } from './notes.js';
+import { saveNoteOnce, showStudyNotes } from './notes.js';
 import {
   getLocale,
   setLocale,
@@ -39,6 +39,7 @@ const MAX_REC_SECONDS = 240;
 const AUDIO_CACHE_LIMIT = 20;
 const YT_CLIP_KINDS = ['podcast', 'interview', 'speech', 'lecture', 'news', 'dialogue'];
 const YT_POLL_INTERVAL_MS = 750;
+const YT_POLL_RETRY_LIMIT = 5;
 const MIC_STORAGE_KEY = 'mora.micInput';
 
 // ============================================================================
@@ -85,7 +86,9 @@ const state = {
     title: '',
     kind: 'podcast',
     submitting: false,
+    submitSeq: 0,
     autoSelect: false,
+    opening: null,
     error: null, // { key, code? } | null
     job: null, // { job_id, clip_id, status, stage, progress_pct, clip, error }
     pollTimer: null,
@@ -100,8 +103,7 @@ const state = {
   clozeHint: null, // { key, text }
   session: studySession(null),
   libraryKey: null,
-  lastGrade: null, // { key, hypothesis, report }
-  passedSegments: new Set(),
+  lastGrade: null, // Only the current attempt, never persisted.
   hintCache: new Map(), // `${clipId}:${segId}:${level}` -> { level, hint_text, word_count }
 
   // Stage 3: Deep Understanding & Blind Spots
@@ -143,7 +145,6 @@ const state = {
   palette: {
     open: false,
     query: '',
-    activeIndex: 0,
     previousFocus: null,
   },
 
@@ -157,6 +158,7 @@ const state = {
 // DOM References (Static Shell)
 // ============================================================================
 const dom = {
+  app: document.getElementById('app'),
   clipBadge: document.querySelector('[data-testid="active-clip-badge"]'),
   themeControls: document.getElementById('theme-controls'),
   theme: document.getElementById('theme'),
@@ -341,6 +343,7 @@ async function apiJson(url, options = {}) {
     if (url.startsWith('/api/import/')) {
       // Read the code before truncation. Never put worker output into a UI error.
       const err = new Error(`HTTP ${resp.status}: import`);
+      err.status = resp.status;
       err.importFailure = await resp.json().catch(() => null);
       throw err;
     }
@@ -351,7 +354,9 @@ async function apiJson(url, options = {}) {
     } catch {
       detail = resp.statusText;
     }
-    throw new Error(`HTTP ${resp.status}: ${detail || resp.statusText}`);
+    const err = new Error(`HTTP ${resp.status}: ${detail || resp.statusText}`);
+    err.status = resp.status;
+    throw err;
   }
   return resp.json();
 }
@@ -637,7 +642,9 @@ class AudioEngine {
 
   async playFrom(offsetSec = 0) {
     const seg = currentSegment();
-    if (!state.activeClipId || !seg) return;
+    if (!state.activeClipId || !seg || isCapturingAudio() || pendingClipOpen()) return;
+    // Manual play, seek and rewind all supersede a pending speaking gap.
+    if (state.chorusing.enabled) cancelChorusingTimer('playing');
     this.stopSelf();
     this.stopNative(false);
     this.pausedOffsetSec = offsetSec;
@@ -662,7 +669,7 @@ class AudioEngine {
         syncTransportUi();
       }
     }
-    if (seq !== this.playSeq || !buffer || dom.notesDialog.open || dom.settings.open) return;
+    if (seq !== this.playSeq || !buffer || pendingClipOpen() || dom.notesDialog.open || dom.settings.open) return;
 
     const clamped = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.02), offsetSec));
     const src = ctx.createBufferSource();
@@ -700,12 +707,8 @@ class AudioEngine {
   }
 
   async replay(passage = null) {
-    cancelChorusingTimer();
+    if (pendingClipOpen()) return;
     this.passage = passage;
-    if (state.stage === 4 && state.chorusing.enabled) {
-      state.chorusing.phase = 'playing';
-      updateChorusingUi();
-    }
     await this.playFrom(0);
   }
 
@@ -721,7 +724,7 @@ class AudioEngine {
   }
 
   async playSelf(buffer) {
-    if (!buffer) return;
+    if (!buffer || pendingClipOpen()) return;
     cancelChorusingTimer();
     this.stopNative(false);
     this.stopSelf();
@@ -953,6 +956,11 @@ function isPcmSilent(samples) {
 
 let micRefresh;
 
+function isCapturingAudio() {
+  const { status } = state.recording;
+  return status === 'starting' || status === 'recording';
+}
+
 function micInputState() {
   const { mic } = state.recording;
   return { ...state.micInput, activeLabel: mic?.track?.label || '', level: mic?.level || 0 };
@@ -961,7 +969,7 @@ function micInputState() {
 function selectMicInput(id) {
   const input = state.micInput;
   if (input.selected === id) return;
-  if (['starting', 'recording'].includes(state.recording.status)) cancelRecording();
+  if (isCapturingAudio()) cancelRecording();
   input.selected = id;
   input.missing = false;
   input.issue = '';
@@ -1313,6 +1321,7 @@ async function init() {
       state.clipLoadState = 'empty';
       renderAll();
     }
+    restoreYoutubeImport();
   } catch (err) {
     state.clipLoadState = 'offline';
     setStatus(t('status.backendFailed', { error: err.message }), 'error', 0);
@@ -1373,6 +1382,7 @@ function onTranscriptUpdated() {
 }
 
 function practiceRange(range, jumpMs = null) {
+  if (state.selection?.loading) return;
   pendingJump = null;
   state.ytImport.autoSelect = false;
   const clip = state.clip;
@@ -1397,6 +1407,7 @@ function practiceRange(range, jumpMs = null) {
 }
 
 function seekPreview(targetMs) {
+  if (pendingClipOpen()) return;
   pendingJump = null;
   state.ytImport.autoSelect = false;
   const clip = state.clip;
@@ -1448,7 +1459,7 @@ function rangeForm(clip) {
   function edit(index) {
     pendingJump = null;
     renderTranscription();
-    state.ytImport.autoSelect = false;
+    keepEditingClip();
     preset.value = String(index);
     state.rangeEdit = { start: start.value, end: end.value, index };
   }
@@ -1498,10 +1509,27 @@ function rememberPosition() {
   }
 }
 
+// An auto-selected import is already opening while its library index refreshes.
+// During download, or after opting out of auto-selection, keep the old clip usable.
+function pendingClipOpen() {
+  if (state.selection?.loading) return state.selection;
+  return state.ytImport.autoSelect ? state.ytImport.opening : null;
+}
+
+// Editing an existing slice takes priority over an automatic import handoff.
+// It must not cancel a clip the learner explicitly chose.
+function keepEditingClip() {
+  if (!state.ytImport.autoSelect) return;
+  const opening = pendingClipOpen();
+  state.ytImport.autoSelect = false;
+  if (opening?.fromImport) state.selection = null;
+  if (opening) renderProgress();
+}
+
 async function selectClip(clipId, opts = {}) {
   if (opts.fromImport && !state.ytImport.autoSelect) return;
   pendingJump = null;
-  const selection = { clipId, loading: true };
+  const selection = { clipId, loading: true, fromImport: opts.fromImport, requested: opts.requested };
   state.selection = selection;
   renderProgress();
   if (!opts.fromImport) state.ytImport.autoSelect = false;
@@ -1522,7 +1550,7 @@ async function selectClip(clipId, opts = {}) {
     // An imported clip can open even when both library list requests failed.
     useStudyLibrary(data.library_key);
     if (opts.fromImport) state.stage1RevealText = false;
-    // Playback of the previous clip can start while its replacement loads.
+    // Clear any previous buffer before switching the active clip.
     audio.stopAll(true);
     state.activeClipId = clipId;
     state.clip = data.clip;
@@ -1544,7 +1572,7 @@ async function selectClip(clipId, opts = {}) {
     state.rangeEdit = null;
     state.segmentIdx = saved?.index ?? 0;
     state.segmentWaveform = null;
-    state.lastGrade = null;
+    resetGrade();
     state.clozeHint = null;
     state.spoiler = { mode: 'hidden' };
     state.coach = { key: null, data: null, loading: false, error: null };
@@ -1556,7 +1584,10 @@ async function selectClip(clipId, opts = {}) {
     state.sliceEndId = segs[Math.min(segs.length - 1, 5)]?.id ?? segs[segs.length - 1]?.id ?? null;
     state.sliceTitle = '';
 
-    if ((opts.resume || opts.practice) && saved) {
+    if (selection.requested) {
+      state.stage = selection.requested.stage;
+      if (state.stage === 4) state.cueLevel = 3;
+    } else if ((opts.resume || opts.practice) && saved) {
       state.stage = saved.stage;
       // A restored recitation starts concealed and never opens the microphone.
       if (state.stage === 4) state.cueLevel = 3;
@@ -1567,9 +1598,10 @@ async function selectClip(clipId, opts = {}) {
 
     renderAll();
     if (state.stage === 4) void refreshMicInputs();
-    await onActiveSegmentChanged({ autoPlay: Boolean(opts.autoPlay) });
-    if (state.stage === 2) focusDictationInput();
+    await onActiveSegmentChanged({ autoPlay: selection.requested?.autoPlay ?? opts.autoPlay });
+    if (selection === state.selection && state.stage === 2) focusDictationInput();
   } catch (err) {
+    if (selection !== state.selection) return;
     // A missing recording in the last clip must not block the rest of the library.
     if (!state.clip) {
       state.stage = 1;
@@ -1614,6 +1646,7 @@ function resetRecordingForSegment() {
 async function setStage(nextStage) {
   const s = Number(nextStage);
   if (![1, 2, 3, 4].includes(s)) return;
+  if (queueStageForSelection(s)) return;
   if (state.stage === s) {
     if (s === 2) focusDictationInput();
     return;
@@ -1631,6 +1664,7 @@ async function setStage(nextStage) {
 
   // Always enforce clean Spoiler Guard reset on stage transition
   releasePeek(true);
+  if (state.stage === 2) resetGrade({ collapse: true });
   if (s === 2) {
     state.spoiler = { mode: 'hidden' };
   }
@@ -1650,6 +1684,7 @@ async function setStage(nextStage) {
 }
 
 async function goToSegment(nextIdx, opts = {}) {
+  if (pendingClipOpen()) return;
   const segs = state.clip?.segments || [];
   if (segs.length === 0) return;
   pendingJump = null;
@@ -1673,7 +1708,7 @@ async function goToSegment(nextIdx, opts = {}) {
   // Enforce zero-leakage Spoiler Guard reset BEFORE updating segment!
   releasePeek(true);
   state.spoiler = { mode: 'hidden' };
-  state.lastGrade = null;
+  resetGrade();
   state.clozeHint = null;
   cancelChorusingTimer();
   audio.stopAll(true);
@@ -1718,7 +1753,7 @@ async function onActiveSegmentChanged(opts = {}) {
 
   await loadStageResources();
 
-  if (opts.autoPlay && seg === currentSegment()) {
+  if (opts.autoPlay && seg === currentSegment() && !pendingClipOpen()) {
     await audio.replay();
   }
 }
@@ -1892,6 +1927,8 @@ async function toggleUnlockCurrentSegment() {
 
   if (state.spoiler.mode === 'unlocked') {
     state.spoiler = { mode: 'hidden' };
+    resetGrade({ collapse: true });
+    renderStage2Diff();
     updateStage2SpoilerDom();
     return;
   }
@@ -1948,11 +1985,22 @@ function toggleDictationMode() {
 
 let gradeRequest = 0;
 
+function resetGrade({ collapse = false } = {}) {
+  ++gradeRequest; // A pending response must not reveal a hidden or edited answer.
+  const grade = state.lastGrade;
+  if (!grade) return;
+  if (dom.statusMessage.textContent === grade.message) setStatus('');
+  if (collapse) grade.collapsed = true;
+  else state.lastGrade = null;
+}
+
 async function submitDictationGrade() {
   const seg = currentSegment();
-  if (!state.activeClipId || !seg) return;
+  if (!state.activeClipId || !seg || state.selection?.loading) return;
   const input = document.getElementById('dictation-input');
-  const hypothesis = input ? input.value.trim() : '';
+  if (!input?.draft || input.draft.other !== null) return;
+  const answer = input.value;
+  const hypothesis = answer.trim();
   const key = segKey();
   const range = state.practiceRange;
 
@@ -1961,7 +2009,7 @@ async function submitDictationGrade() {
     state.lastGrade &&
     state.lastGrade.key === key &&
     state.lastGrade.report?.passed &&
-    state.lastGrade.hypothesis === hypothesis
+    state.lastGrade.answer === answer
   ) {
     await advanceToNextSegmentAndPlay();
     return;
@@ -1973,19 +2021,21 @@ async function submitDictationGrade() {
   }
 
   const request = ++gradeRequest;
-  const isCurrent = () => request === gradeRequest && input.isConnected &&
+  const isCurrent = () => request === gradeRequest && input.isConnected && input.value === answer &&
     segKey() === key && sameRange(range, state.practiceRange);
   try {
+    await input.draft.ready;
+    if (!isCurrent() || input.draft.other !== null) return;
     const data = await api.gradeSegment(state.activeClipId, seg.id, hypothesis);
     if (!isCurrent()) return;
     const report = data.report || {};
-    state.lastGrade = { key, hypothesis, report };
+    if (report.passed) await input.draft.clearPassed(isCurrent);
+    if (!isCurrent()) return;
+    if (input.draft.refresh() || input.draft.other !== null) {
+      updateDraftEditor(input);
+      return;
+    }
     if (report.passed) {
-      state.passedSegments.add(key);
-      // A late response must not erase edits made after submission.
-      if (state.session.draft(state.clip, seg, range).trim() === hypothesis) {
-        state.session.saveDraft(state.clip, seg, '', range);
-      }
       setStatus(t('status.gradePass'), 'ok', 2800);
     } else {
       setStatus(
@@ -1994,11 +2044,16 @@ async function submitDictationGrade() {
         2800
       );
     }
+    state.lastGrade = { key, answer, hypothesis, report, message: dom.statusMessage.textContent };
+    updateStage2SpoilerDom();
     if (Array.isArray(data.blindspots)) {
       state.blindspots = data.blindspots;
       updateClipBlindspotCount(state.activeClipId, data.blindspots.length);
     }
     renderStage2Diff();
+    if (document.activeElement === input && input.value.trim() === hypothesis) {
+      dom.stageViewport.querySelector('.diff-issue-chip')?.scrollIntoView({ block: 'nearest' });
+    }
   } catch (err) {
     if (!isCurrent()) return;
     setStatus(t('status.gradeFailed', { error: err.message }), 'error');
@@ -2018,10 +2073,12 @@ function formatAcceptedNote(raw) {
   return translateAcceptedNote(raw);
 }
 
-function cleanWordForMatch(word) {
-  return String(word || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
+function diffWords(words = []) {
+  return words.map((word) =>
+    word === 'is/has' || word === 'had/would'
+      ? word.replace('/', getLocale() === 'zh' ? ' 或 ' : ' or ')
+      : word
+  ).join(' ');
 }
 
 function buildInlineDiffTokens(report, hypothesis) {
@@ -2034,50 +2091,52 @@ function buildInlineDiffTokens(report, hypothesis) {
     return words.map((w) => ({ color: 'green', text: w }));
   }
 
-  if (refWords.length === 0) {
+  if (!refWords.length || issues.some((iss) => !Number.isInteger(iss.ref_index))) {
     return issues.map((iss) => {
       const meta = classifyDiffTier(iss.tier);
-      const refStr = (iss.ref_tokens || []).join(' ');
-      const hypStr = (iss.hyp_tokens || []).join(' ');
+      const refStr = diffWords(iss.ref_tokens);
+      const hypStr = diffWords(iss.hyp_tokens);
       return { color: meta.color, text: refStr || hypStr, strike: refStr && hypStr ? hypStr : '' };
     });
   }
 
-  const tokens = [];
-  const refIssues = issues.filter((i) => Array.isArray(i.ref_tokens) && i.ref_tokens.length > 0);
-  const extraIssues = issues.filter((i) => !i.ref_tokens || i.ref_tokens.length === 0);
-
-  let issueCursor = 0;
-  let i = 0;
-  while (i < refWords.length) {
-    const curIssue = refIssues[issueCursor];
-    if (curIssue) {
-      const firstRef = cleanWordForMatch(curIssue.ref_tokens[0]);
-      const curWordNorm = cleanWordForMatch(refWords[i]);
-      if (firstRef && curWordNorm === firstRef) {
-        const spanLen = Math.min(curIssue.ref_tokens.length, refWords.length - i);
-        const surface = refWords.slice(i, i + spanLen).join(' ');
-        const meta = classifyDiffTier(curIssue.tier);
-        const hypStr = (curIssue.hyp_tokens || []).join(' ');
-        if (hypStr) {
-          tokens.push({ color: meta.color, strike: hypStr, text: surface });
-        } else {
-          tokens.push({ color: meta.color, text: `+${surface}` });
-        }
-        issueCursor++;
-        i += spanLen;
-        continue;
-      }
-    }
-    tokens.push({ color: 'green', text: refWords[i] });
-    i++;
+  // The grader aligns normalized speech, so several edits may point to a
+  // single printed word. Keep that word intact and show each detail below.
+  const byWord = new Map();
+  for (const issue of issues) {
+    if (!byWord.has(issue.ref_index)) byWord.set(issue.ref_index, []);
+    byWord.get(issue.ref_index).push(issue);
   }
-
-  for (const extra of extraIssues) {
-    const hypStr = (extra.hyp_tokens || []).join(' ');
-    if (hypStr) {
-      tokens.push({ color: 'red', strike: hypStr, text: '' });
+  const tokens = [];
+  const entered = String(hypothesis || '').trim().split(/\s+/);
+  for (let i = 0; i <= refWords.length; i++) {
+    const edits = [];
+    for (const issue of byWord.get(i) || []) {
+      if (issue.ref_tokens.length || issue.in_word_extra) edits.push(issue);
+      else tokens.push({ color: 'red', strike: diffWords(issue.hyp_tokens) });
     }
+    if (i === refWords.length) break;
+    if (!edits.length) {
+      tokens.push({ color: 'green', text: refWords[i] });
+      continue;
+    }
+    // An insertion between "it" and "is" belongs inside "it's". Show the
+    // learner's actual phrasing alongside the original contraction.
+    const inner = edits.map((issue) => issue.in_word_extra).filter(Array.isArray);
+    if (inner.length) {
+      const start = inner[0][0];
+      const extras = new Set(inner.map(([, index]) => index));
+      const context = entered.slice(start, inner.at(-1)[2] + 1).map((word, j) => ({
+        word, extra: extras.has(start + j),
+      }));
+      tokens.push({ color: 'red', context, text: refWords[i] });
+      continue;
+    }
+    const colors = edits.map((issue) => classifyDiffTier(issue.tier).color);
+    const color = colors.includes('red') ? 'red' : colors.includes('orange') ? 'orange' : colors[0];
+    const strike = diffWords(edits.flatMap((issue) => issue.hyp_tokens));
+    const omitted = !strike && edits.length === edits[0].ref_word_parts;
+    tokens.push({ color, strike, text: omitted ? `+${refWords[i]}` : refWords[i] });
   }
   return tokens;
 }
@@ -2085,13 +2144,13 @@ function buildInlineDiffTokens(report, hypothesis) {
 // ============================================================================
 // Stage 4: Chorusing Loop & Mic Recording / Fluency
 // ============================================================================
-function cancelChorusingTimer() {
-  if (state.chorusing.timerId) {
+function cancelChorusingTimer(nextPhase = 'idle') {
+  if (state.chorusing.timerId !== null) {
     clearTimeout(state.chorusing.timerId);
     state.chorusing.timerId = null;
   }
-  if (state.chorusing.phase === 'gap') {
-    state.chorusing.phase = 'idle';
+  if (state.chorusing.phase !== nextPhase) {
+    state.chorusing.phase = nextPhase;
     updateChorusingUi();
   }
 }
@@ -2104,7 +2163,7 @@ function stopChorusing() {
 }
 
 function onChorusingAudioEnd() {
-  if (!state.chorusing.enabled || state.stage !== 4 || state.recording.status === 'recording') {
+  if (!state.chorusing.enabled || state.stage !== 4 || isCapturingAudio()) {
     return;
   }
   const segMs = Math.max(800, Math.round(audio.getDuration() * 1000));
@@ -2116,25 +2175,22 @@ function onChorusingAudioEnd() {
 
   state.chorusing.timerId = setTimeout(() => {
     state.chorusing.timerId = null;
-    if (!state.chorusing.enabled || state.stage !== 4 || state.recording.status === 'recording') {
+    if (!state.chorusing.enabled || state.stage !== 4 || isCapturingAudio()) {
       return;
     }
-    state.chorusing.phase = 'playing';
-    updateChorusingUi();
     audio.playFrom(0);
   }, gapMs);
 }
 
 async function toggleChorusing() {
-  if (state.stage !== 4) return;
+  if (state.stage !== 4 || !currentSegment() || isCapturingAudio()) return;
   if (state.chorusing.enabled) {
     stopChorusing();
     audio.stopNative();
     return;
   }
+  if (pendingClipOpen()) return;
   state.chorusing.enabled = true;
-  state.chorusing.phase = 'playing';
-  updateChorusingUi();
   await audio.playFrom(0);
 }
 
@@ -2202,10 +2258,13 @@ async function toggleRecording() {
   }
 
   // Start recording
-  if (rec.status !== 'idle' || document.hidden) return;
+  if (rec.status !== 'idle' || document.hidden || pendingClipOpen()) return;
+  // Invalidate in-flight playback before the first device or permission wait.
+  stopChorusing();
+  audio.stopAll(false);
+  rec.status = 'starting';
   const input = state.micInput;
   if (input.missing) {
-    rec.status = 'starting';
     updateStage4RecControls();
     await refreshMicInputs();
     if (state.recording !== rec) return;
@@ -2215,9 +2274,6 @@ async function toggleRecording() {
     }
   }
   input.issue = '';
-  stopChorusing();
-  audio.stopAll(false);
-  rec.status = 'starting';
   rec.mic = new MicRecorder(() => {
     if (state.recording === rec && rec.status === 'recording') toggleRecording();
   }, () => {
@@ -2252,7 +2308,7 @@ async function toggleRecording() {
 }
 
 async function playSelfRecording() {
-  if (state.stage !== 4) return;
+  if (state.stage !== 4 || isCapturingAudio() || pendingClipOpen()) return;
   if (!state.recording.buffer) {
     setStatus(t('status.noRecording'), 'info', 2400);
     return;
@@ -2355,9 +2411,9 @@ function applyStaticI18n() {
   dom.nextSegBtn.title = t('waveform.nextSegTitle');
   dom.nextSegBtn.setAttribute('aria-label', t('waveform.nextSegAria'));
 
-  if (dom.paletteDialog) {
-    dom.paletteDialog.setAttribute('aria-label', t('palette.aria'));
-  }
+  dom.paletteDialog.setAttribute('aria-label', t('palette.aria'));
+  dom.paletteInput.setAttribute('aria-label', t('palette.aria'));
+  dom.paletteList.setAttribute('aria-label', t('palette.aria'));
   dom.paletteInput.placeholder = t('palette.placeholder');
 
   syncTransportUi();
@@ -2427,8 +2483,24 @@ function handleLocaleToggle() {
 }
 
 function syncTransportUi() {
+  const waiting = Boolean(pendingClipOpen());
+  const capturing = isCapturingAudio();
+  dom.playToggleBtn.disabled = capturing || (waiting && !audio.wantsPlayback);
   dom.playToggleBtn.setAttribute('aria-label', audio.wantsPlayback ? t('waveform.pause') : t('waveform.play'));
   dom.playToggleBtn.classList.toggle('is-playing', audio.wantsPlayback);
+  dom.prevSegBtn.disabled = dom.nextSegBtn.disabled = waiting;
+  dom.waveformWrap.setAttribute('aria-disabled', String(waiting));
+  for (const button of document.querySelectorAll('[data-testid="play-sentence"], #play-selection, #play-native-btn')) {
+    button.disabled = waiting || capturing;
+  }
+  const record = document.getElementById('record-btn');
+  if (record) {
+    const rec = state.recording;
+    record.disabled = rec.status === 'starting' || rec.status === 'analyzing' || (waiting && rec.status !== 'recording');
+    document.getElementById('playback-self-btn').disabled = waiting || capturing || !rec.buffer;
+    document.getElementById('chorusing-toggle').disabled = capturing || (waiting && !state.chorusing.enabled);
+  }
+  if (state.palette.open) syncPaletteTransport();
 }
 
 // Transcription follows the active source independently of the import panel.
@@ -2551,21 +2623,41 @@ async function refreshTranscript(watch) {
   if (clip.transcript_complete) setStatus(t('transcription.finished'), 'ok');
 }
 
+// While the next clip opens, the old transcript and the slice form still
+// belong to the previous clip. Keep the library and Start button reachable.
+function syncClipEditors() {
+  const panel = dom.stageViewport.querySelector('[data-clip-editor]');
+  if (panel) panel.inert = Boolean(state.selection?.loading && !state.selection.fromImport);
+  const submit = panel?.querySelector('[data-testid="slice-submit-btn"]');
+  if (submit) submit.disabled = Boolean(pendingClipOpen()) || submit.hasAttribute('data-transcribing');
+}
+
 function renderProgress() {
   renderTranscription();
+  syncClipEditors();
+  syncTransportUi();
+  const opening = pendingClipOpen();
+  const editor = document.getElementById('dictation-input');
+  if (editor) editor.readOnly = Boolean(opening);
+  const start = document.querySelector('[data-testid="start-blind-btn"]');
+  if (start) {
+    const busy = opening?.requested?.autoPlay;
+    start.setAttribute('aria-busy', String(Boolean(busy)));
+    start.textContent = t(busy ? 'topbar.loadingClips' : 'stage1.startBlindBtn');
+  }
   const { progress, stage, segmentIdx } = state;
   dom.progress.hidden = !stageNames[stage] || !currentSegment();
   if (dom.progress.hidden) return;
   const key = progress?.keys[segmentIdx];
   dom.completionLabel.textContent = t('progress.complete');
-  dom.completion.disabled = !key || Boolean(state.progressWrite || state.selection?.loading);
+  dom.completion.disabled = !key || Boolean(state.progressWrite || opening);
   dom.completion.checked = Boolean(progress?.marks[key]?.includes(stageNames[stage]));
   dom.stageCount.textContent = key ? formatProgress(progress, stage) : t('progress.unavailable');
 }
 
 async function changeProgress() {
   const { clip, progress, segmentIdx, stage } = state;
-  if (state.progressWrite || state.selection?.loading || !clip || !progress) return renderProgress();
+  if (state.progressWrite || pendingClipOpen() || !clip || !progress) return renderProgress();
   const change = {
     library_key: progress.library_key,
     key: progress.keys[segmentIdx],
@@ -2639,7 +2731,6 @@ function updateShellHeaderAndTelemetry() {
   });
 
   dom.speedPill.textContent = `${state.speed.toFixed(1)}x`;
-  syncTransportUi();
 
   // Position and speed are already visible in the player.
   const modeTag =
@@ -2776,6 +2867,7 @@ function renderStageContent() {
   else if (state.stage === 2) renderStage2();
   else if (state.stage === 3) renderStage3();
   else if (state.stage === 4) renderStage4();
+  syncClipEditors();
   if (state.stage === 2 || state.stage === 4) mountTranslation();
 
   if (prevChaptersScroll !== null) {
@@ -2849,7 +2941,7 @@ async function removeFromLibrary(ids) {
     state.blindspots = [];
     state.blindspotsMarkdown = '';
     state.showRawMarkdown = false;
-    state.lastGrade = null;
+    resetGrade();
     state.clozeHint = null;
     state.coach = { key: null, data: null, loading: false, error: null };
     state.cues = { key: null, data: null, loading: false, error: null };
@@ -2928,6 +3020,7 @@ async function emptyTrash(snapshot) {
   try {
     const items = snapshot.map(({ id, token }) => ({ id, token }));
     const expected = new Set(items.map(item => item.id));
+    session.flushDrafts();
     const before = session.snapshotClips(expected);
     const { ok, deleted } = await api.emptyTrash(items);
     if (!Array.isArray(deleted) || !deleted.every(id => expected.has(id))) {
@@ -2940,7 +3033,7 @@ async function emptyTrash(snapshot) {
     session.forgetClips(ids, before);
     if (session !== state.session) return;
     // Re-importing the same clip ID must not reuse old segment data.
-    for (const cache of [state.passedSegments, state.hintCache, audio.cache]) {
+    for (const cache of [state.hintCache, audio.cache]) {
       for (const key of cache.keys()) {
         if (ids.has(key.split(':', 1)[0])) cache.delete(key);
       }
@@ -3236,7 +3329,9 @@ function renderStage1() {
   // Active Clip Detail: Segment timeline preview + Sub-Clip Slicer
   if (state.clip) {
     const segs = state.clip.segments || [];
-    const detail = el('div', { className: 'stage1-detail', hidden: !matchesLibrary(state.clip) });
+    const detail = el('div', {
+      className: 'stage1-detail', hidden: !matchesLibrary(state.clip), dataset: { clipEditor: '' },
+    });
 
     // Segment list panel (defaults to blind timestamps so Stage 1 never leaks Stage 2!)
     const segPanel = el('div', { className: 'panel' });
@@ -3300,17 +3395,24 @@ function renderStage1() {
     slicePanel.appendChild(rangeForm(state.clip));
     slicePanel.appendChild(el('h3', { className: 'section-title', text: t('stage1.sliceHeading') }));
 
+    function updateSlicePreview() {
+      keepEditingClip();
+      state.previewSlice = true;
+      // Both selects are rebuilt. Keep the next arrow key in the same field.
+      const focus = captureEditableFocus();
+      renderStageContent();
+      restoreEditableFocus(focus);
+    }
+
     const startSelect = el(
       'select',
       {
         className: 'field-select mono',
         dataset: { testid: 'slice-start-select' },
         onChange: (e) => {
-          state.ytImport.autoSelect = false;
-          state.previewSlice = true;
           state.sliceStartId = Number(e.target.value);
           if (sliceEnd < e.target.selectedIndex) state.sliceEndId = state.sliceStartId;
-          renderStageContent();
+          updateSlicePreview();
         },
       },
       segs.map((s, idx) =>
@@ -3328,11 +3430,9 @@ function renderStage1() {
         className: 'field-select mono',
         dataset: { testid: 'slice-end-select' },
         onChange: (e) => {
-          state.ytImport.autoSelect = false;
-          state.previewSlice = true;
           state.sliceEndId = Number(e.target.value);
           if (sliceStart > e.target.selectedIndex) state.sliceStartId = state.sliceEndId;
-          renderStageContent();
+          updateSlicePreview();
         },
       },
       segs.map((s, idx) =>
@@ -3351,7 +3451,7 @@ function renderStage1() {
       placeholder: t('stage1.sliceTitlePlaceholder', { title: state.session.title(state.clip) }),
       value: state.sliceTitle,
       onInput: (e) => {
-        state.ytImport.autoSelect = false;
+        keepEditingClip();
         state.sliceTitle = e.target.value;
       },
     });
@@ -3378,7 +3478,7 @@ function renderStage1() {
         el('button', {
           type: 'submit',
           className: 'btn',
-          dataset: { testid: 'slice-submit-btn' },
+          dataset: { testid: 'slice-submit-btn', transcribing: pending ? '' : null },
           disabled: pending,
           text: t(pending ? 'stage1.slicePending' : 'stage1.sliceSubmit'),
         }),
@@ -3393,7 +3493,18 @@ function renderStage1() {
   dom.stageViewport.appendChild(root);
 }
 
+// Opening an uncached waveform can take longer than the next click. Keep the
+// intent on this request so a failure or a new selection cannot inherit it.
+function queueStageForSelection(stage, autoPlay = false) {
+  const opening = pendingClipOpen();
+  if (!opening) return false;
+  if (opening.requested?.stage !== stage || autoPlay) opening.requested = { stage, autoPlay };
+  renderProgress();
+  return true;
+}
+
 async function startBlindOnActiveClip() {
+  if (queueStageForSelection(2, true)) return;
   const seg = currentSegment();
   if (!seg) return;
   await setStage(2);
@@ -3401,7 +3512,7 @@ async function startBlindOnActiveClip() {
 }
 
 async function handleCreateSlice() {
-  if (!state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
+  if (pendingClipOpen() || !state.clip || state.sliceStartId === null || state.sliceEndId === null) return;
   const { sliceStartId: startId, sliceEndId: endId } = state;
   const number = id => state.clip.segments.findIndex(s => s.id === id) + 1;
   const title = state.sliceTitle.trim() || `${state.session.title(state.clip)} (#${number(startId)}-#${number(endId)})`;
@@ -3475,7 +3586,7 @@ function buildYoutubeImportPanel() {
     value: yt.url,
     onInput: (e) => {
       syncYoutubeUrl(e.target.value);
-      if (yt.error && (yt.error.key === 'stage1.ytErrEmptyUrl' || yt.error.key === 'stage1.ytErrInvalidUrl')) {
+      if (yt.error && !yt.probe) {
         yt.error = null;
         const errBox = panel.querySelector('[data-testid="yt-import-error"]');
         if (errBox) errBox.remove();
@@ -3667,6 +3778,7 @@ function buildYoutubeImportPanel() {
 
   // Row 3: Live Import Progress
   if (yt.job && yt.job.status === 'running') {
+    const disconnected = yt.pollErrorCount >= YT_POLL_RETRY_LIMIT;
     const pct = Math.max(0, Math.min(100, Math.round(Number(yt.job.progress_pct) || 0)));
     const progressFill = el('div', {
       className: 'import-progress-fill',
@@ -3685,7 +3797,8 @@ function buildYoutubeImportPanel() {
           el('div', { className: 'import-progress-head' }, [
             el('span', {
               id: 'yt-import-stage-label',
-              text: translateImportStage(yt.job.stage),
+              role: 'status',
+              text: disconnected ? t('stage1.ytProgressUnknown') : youtubeProgressLabel(yt),
             }),
             el('span', {
               id: 'yt-import-pct-label',
@@ -3693,6 +3806,15 @@ function buildYoutubeImportPanel() {
             }),
           ]),
           el('div', { className: 'import-progress-track' }, [progressFill]),
+          disconnected && el('button', {
+            type: 'button', className: 'btn', text: t('stage1.ytReconnect'),
+            dataset: { testid: 'yt-reconnect' },
+            onClick: () => {
+              yt.pollErrorCount = 0;
+              renderStageContent();
+              void pollYoutubeImportJob(yt.job.job_id);
+            },
+          }),
         ]
       )
     );
@@ -3814,7 +3936,11 @@ async function handleYoutubeProbe() {
     yt.keepVideo = false;
     yt.title = youtubeTitle(data.title);
     if (state.stage === 1) {
+      const focus = captureEditableFocus();
+      const inPanel = document.activeElement === document.body || document.activeElement.closest('.import-panel');
       renderStageContent();
+      if (inPanel) dom.stageViewport.querySelector('[data-testid="yt-import-submit-btn"]')?.focus();
+      else restoreEditableFocus(focus);
     }
   } catch (err) {
     if (seq !== yt.probeSeq) return;
@@ -3822,7 +3948,9 @@ async function handleYoutubeProbe() {
     yt.probe = null;
     yt.error = youtubeFailure('stage1.ytErrProbeFailed', err.importFailure);
     if (state.stage === 1) {
+      const saved = captureEditableFocus();
       renderStageContent();
+      restoreEditableFocus(saved);
     }
   }
 }
@@ -3832,6 +3960,10 @@ function stopYoutubeImportPoll() {
     clearTimeout(state.ytImport.pollTimer);
     state.ytImport.pollTimer = null;
   }
+}
+
+function youtubeProgressLabel(yt) {
+  return yt.pollErrorCount >= 3 || !yt.job.stage ? t('stage1.ytChecking') : translateImportStage(yt.job.stage);
 }
 
 function syncYtProgressDom() {
@@ -3847,25 +3979,106 @@ function syncYtProgressDom() {
     return;
   }
   const pct = Math.max(0, Math.min(100, Math.round(Number(yt.job.progress_pct) || 0)));
-  stageEl.textContent = translateImportStage(yt.job.stage);
+  stageEl.textContent = youtubeProgressLabel(yt);
   pctEl.textContent = `${pct}%`;
   fillEl.style.width = `${pct}%`;
 }
 
-async function finalizeYoutubeImportDone(job) {
+// The host has one worker per library. Share only its identity and retry
+// fields with other tabs in this profile, never the pasted URL or its tokens.
+function importStorageKey() {
+  return 'mora.pendingImport.v1.' + state.libraryKey;
+}
+
+function pendingYoutubeImport() {
+  if (!state.libraryKey) return null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(importStorageKey()));
+    if (typeof saved?.job_id === 'string' && /^[a-z0-9-]{1,64}$/.test(saved.job_id) &&
+        typeof saved.clip_id === 'string' && /^yt-full-[0-9a-f]{6,88}$/.test(saved.clip_id) &&
+        typeof saved.video_id === 'string' && /^[a-zA-Z0-9_-]{3,44}$/.test(saved.video_id) &&
+        typeof saved.title === 'string' && YT_CLIP_KINDS.includes(saved.kind) &&
+        typeof saved.keepVideo === 'boolean') return saved;
+  } catch { /* Polling in this tab still works without storage. */ }
+  return null;
+}
+
+function newYoutubeImport(title) {
+  const { probe, kind, keepVideo } = state.ytImport;
+  if (!state.libraryKey || probe.saved) return null;
+  const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  // A reload may interrupt the POST before its 202 reaches this page.
+  // Choose the job ID up front, but leave the final clip identity to the host.
+  return {
+    job_id: 'web-' + hex(crypto.getRandomValues(new Uint8Array(16))),
+    clip_id: 'yt-full-' + hex(new TextEncoder().encode(probe.video_id)),
+    video_id: probe.video_id, title, kind, keepVideo, unconfirmed: true,
+  };
+}
+
+function rememberYoutubeImport(saved) {
+  try {
+    const key = importStorageKey();
+    // Another tab can finish this job and start the next before our 202 arrives.
+    if (!saved.unconfirmed) {
+      const current = localStorage.getItem(key);
+      if (current !== null && JSON.parse(current)?.job_id !== saved.job_id) return;
+    }
+    localStorage.setItem(key, JSON.stringify(saved));
+  } catch { /* Private profiles can disable storage. */ }
+}
+
+function forgetYoutubeImport(job) {
+  // A slower tab may finish polling after the next import has started.
+  if (!job?.job_id || pendingYoutubeImport()?.job_id !== job.job_id) return;
+  try { localStorage.removeItem(importStorageKey()); } catch {}
+}
+
+function savedYoutubeClipMatches(clip, saved) {
+  return clip.id === saved.clip_id && clip.youtube?.video_id === saved.video_id &&
+    clip.title === saved.title && clip.kind === saved.kind && clip.youtube.has_video === saved.keepVideo;
+}
+
+function restoreYoutubeImport() {
+  const yt = state.ytImport;
+  const saved = pendingYoutubeImport();
+  if (!saved || yt.open || yt.job || yt.submitting || yt.probing) return;
+  if (state.clips.some(c => savedYoutubeClipMatches(c, saved))) {
+    forgetYoutubeImport(saved);
+    return;
+  }
+  watchYoutubeImport(saved, !state.clip && state.stage === 1);
+}
+
+function watchYoutubeImport(saved, autoSelect, preserveForm = false) {
+  state.ytImport.submitSeq++;
+  const { job_id, clip_id, video_id, title, kind, keepVideo, unconfirmed } = saved;
+  const url = 'https://youtu.be/' + video_id;
+  if (!preserveForm) Object.assign(state.ytImport, {
+    url, probedUrl: url, probe: { video_id, title }, title, kind, keepVideo,
+  });
+  Object.assign(state.ytImport, {
+    job: { job_id, clip_id, status: 'running', unconfirmed }, open: true, autoSelect,
+    submitting: false, pollErrorCount: 0, error: null,
+  });
+  if (state.stage === 1) renderStageContent();
+  void pollYoutubeImportJob(job_id);
+}
+
+async function finalizeYoutubeImportDone(job, refreshedList = null) {
   stopYoutubeImportPoll();
   const yt = state.ytImport;
-  yt.submitting = false;
-  yt.error = null;
-  yt.job = null;
-  yt.open = false;
-
-  yt.probe = null;
+  // The old selection is still visible while the library index is loading.
+  // Keep the panel in charge of Enter until we can hand off to the new row.
+  yt.submitting = true;
+  const opening = {};
+  yt.opening = opening;
+  renderProgress();
   const targetClipId = job?.clip?.id || job?.clip_id;
   const targetTitle = job?.clip?.title || yt.title || targetClipId;
   let refreshFailed = false;
   try {
-    const listData = await api.listClips();
+    const listData = refreshedList ?? await api.listClips();
     if (!Array.isArray(listData.clips) || !listData.clips.some(c => c.id === targetClipId)) {
       refreshFailed = true;
     } else {
@@ -3882,11 +4095,16 @@ async function finalizeYoutubeImportDone(job) {
   }
   state.clipLoadState = state.clips.length > 0 ? 'ready' : 'empty';
 
+  forgetYoutubeImport(yt.job);
+  Object.assign(yt, { submitting: false, error: null, job: null, open: false, probe: null });
   let openFailed = false;
+  if (yt.opening === opening) yt.opening = null;
   if (state.stage === 1 && targetClipId && yt.autoSelect) {
-    const opened = await selectClip(targetClipId, { fromImport: true, transcriptionJob: job.published_batches ? job : null });
+    const opened = await selectClip(targetClipId, {
+      fromImport: true, requested: opening.requested, transcriptionJob: job.published_batches ? job : null,
+    });
     openFailed = opened === false && yt.autoSelect;
-  }
+  } else renderProgress();
   // Editing a slice can cancel auto-selection while details are loading.
   if (state.stage === 1 && (openFailed || !targetClipId || !yt.autoSelect)) {
     const saved = captureEditableFocus();
@@ -3903,6 +4121,7 @@ async function finalizeYoutubeImportDone(job) {
 function finalizeYoutubeImportError(job, fallbackErr = null) {
   stopYoutubeImportPoll();
   const yt = state.ytImport;
+  forgetYoutubeImport(yt.job);
   yt.submitting = false;
   yt.job = job || null;
   yt.open = true;
@@ -3934,38 +4153,70 @@ function scheduleYoutubeImportPoll(jobId) {
   }, YT_POLL_INTERVAL_MS);
 }
 
+function youtubeImportTitle(yt) {
+  return youtubeTitle(yt.title) || youtubeTitle(yt.probe.title) || yt.probe.video_id;
+}
+
+function matchesYoutubeJob(expected, job) {
+  if (!expected.clip_id) return true;
+  const yt = state.ytImport;
+  const reuseSaved = job.status === 'done' && job.stage === 'saved' &&
+    job.clip?.id === job.clip_id && job.clip?.youtube?.video_id === yt.probe.video_id;
+  if (job.job_id !== expected.job_id ||
+      (!reuseSaved && (job.clip_id !== expected.clip_id || (job.clip && job.clip.id !== expected.clip_id))) ||
+      (job.clip?.youtube && job.clip.youtube.video_id !== yt.probe.video_id)) return false;
+  if (!expected.job_id.startsWith('web-')) return true;
+  const options = job.options;
+  return options?.library_key === state.libraryKey && options.video_id === yt.probe.video_id &&
+    options.title === youtubeImportTitle(yt) &&
+    options.kind === yt.kind && options.keep_video === yt.keepVideo;
+}
+
 async function pollYoutubeImportJob(jobId) {
   const yt = state.ytImport;
-  if (!yt.job || yt.job.job_id !== jobId) return;
-
+  const watched = yt.job;
+  if (watched?.job_id !== jobId) return;
+  let nextJob;
+  let missing = false;
   try {
-    const nextJob = await api.getYoutubeImportJob(jobId);
-    if (!yt.job || yt.job.job_id !== jobId) return;
-
-    yt.pollErrorCount = 0;
-    yt.job = nextJob;
-
-    if (nextJob.status === 'done' || nextJob.published_batches) {
-      await finalizeYoutubeImportDone(nextJob);
-      return;
-    }
-    if (nextJob.status === 'error') {
-      finalizeYoutubeImportError(nextJob);
-      return;
-    }
-
-    syncYtProgressDom();
-    scheduleYoutubeImportPoll(jobId);
+    nextJob = await api.getYoutubeImportJob(jobId);
+    missing = !matchesYoutubeJob(watched, nextJob);
   } catch (err) {
-    if (!yt.job || yt.job.job_id !== jobId) return;
-    const isHttpError = /^HTTP\s+\d+:/i.test(String(err?.message || ''));
-    yt.pollErrorCount++;
-    if (!isHttpError && yt.pollErrorCount <= 2) {
-      scheduleYoutubeImportPoll(jobId);
+    // A GET following an interrupted POST can arrive before the POST itself.
+    missing = err.status === 404 && (!watched.unconfirmed || yt.pollErrorCount >= 2);
+  }
+  if (yt.job !== watched) return;
+
+  if (!nextJob || missing) {
+    // Losing a progress response tells us nothing about the worker's result.
+    // A host restart can also discard the job after it committed the clip.
+    if (missing || ++yt.pollErrorCount >= YT_POLL_RETRY_LIMIT) {
+      const list = await api.listClips().catch(() => null);
+      if (yt.job !== watched) return;
+      if (list?.library_key && list.library_key === state.libraryKey && Array.isArray(list.clips)) {
+        const clip = list.clips.find(c => savedYoutubeClipMatches(c, {
+          clip_id: watched.clip_id, video_id: yt.probe.video_id,
+          title: youtubeImportTitle(yt), kind: yt.kind, keepVideo: yt.keepVideo,
+        }));
+        if (clip) return finalizeYoutubeImportDone({ status: 'done', clip }, list);
+        if (missing) return finalizeYoutubeImportError(null, { error_code: 'interrupted' });
+      }
+      yt.pollErrorCount = YT_POLL_RETRY_LIMIT;
+      if (state.stage === 1) {
+        const saved = captureEditableFocus();
+        renderStageContent();
+        restoreEditableFocus(saved);
+      } else setStatus(t('stage1.ytProgressUnknown'), 'info', 6000);
       return;
     }
-    finalizeYoutubeImportError(null, err.importFailure);
+  } else {
+    yt.pollErrorCount = 0;
+    if (nextJob.status === 'done' || nextJob.published_batches) return finalizeYoutubeImportDone(nextJob);
+    if (nextJob.status === 'error') return finalizeYoutubeImportError(nextJob);
+    yt.job = nextJob;
   }
+  syncYtProgressDom();
+  scheduleYoutubeImportPoll(jobId);
 }
 
 async function handleYoutubeImportSubmit(url) {
@@ -3974,8 +4225,20 @@ async function handleYoutubeImportSubmit(url) {
   const check = syncYoutubeUrl(url);
   if (!check.ok || check.url !== yt.probedUrl) return;
 
-  const clipTitle = youtubeTitle(yt.title) || youtubeTitle(yt.probe.title) || yt.probe.video_id;
+  const clipTitle = youtubeImportTitle(yt);
 
+  // A second tab may have probed the same video before the first submitted it.
+  // Reuse its job only if the form settings match.
+  const pending = pendingYoutubeImport();
+  if (!yt.probe.saved && pending && pending.video_id === yt.probe.video_id && pending.title === clipTitle &&
+      pending.kind === yt.kind && pending.keepVideo === yt.keepVideo) {
+    watchYoutubeImport(pending, true);
+    return;
+  }
+
+  const seq = ++yt.submitSeq;
+  const operation = newYoutubeImport(clipTitle);
+  if (operation && !pending) rememberYoutubeImport(operation);
   stopYoutubeImportPoll();
   yt.submitting = true;
   yt.autoSelect = true;
@@ -3989,6 +4252,8 @@ async function handleYoutubeImportSubmit(url) {
 
   try {
     const job = await api.startYoutubeImport({
+      library_key: state.libraryKey,
+      operation_id: operation?.job_id,
       url: check.url,
       video_id: yt.probe.video_id,
       keep_video: yt.keepVideo,
@@ -3997,6 +4262,12 @@ async function handleYoutubeImportSubmit(url) {
       kind: yt.kind || 'podcast',
     });
 
+    if (seq !== yt.submitSeq) return;
+    if (operation && job.job_id && job.clip_id && !matchesYoutubeJob(operation, job)) {
+      watchYoutubeImport(operation, yt.autoSelect, true);
+      return;
+    }
+    if (operation && (!job.job_id || !job.clip_id)) forgetYoutubeImport(operation);
     yt.submitting = false;
     yt.job = job;
     yt.open = true;
@@ -4015,9 +4286,18 @@ async function handleYoutubeImportSubmit(url) {
       dom.stageViewport.querySelector('.import-progress')?.scrollIntoView({ block: 'nearest' });
     }
     if (job.job_id) {
+      if (operation && job.clip_id) rememberYoutubeImport({
+        ...operation, job_id: job.job_id, clip_id: job.clip_id, unconfirmed: false,
+      });
       scheduleYoutubeImportPoll(job.job_id);
     }
   } catch (err) {
+    if (seq !== yt.submitSeq) return;
+    if (operation && !err.status) {
+      watchYoutubeImport(operation, yt.autoSelect, true);
+      return;
+    }
+    if (operation) forgetYoutubeImport(operation);
     finalizeYoutubeImportError(null, err.importFailure);
   }
 }
@@ -4027,9 +4307,77 @@ function buildStage2BarHints() {
   return [
     el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Tab' }), t('stage2.barReplay')]),
     el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Alt' }), t('stage2.barPeek')]),
-    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Enter' }), t('stage2.barGrade')]),
+    el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Enter' }),
+      t(state.lastGrade?.report.passed ? 'stage2.barNext' : 'stage2.barGrade')]),
     el('span', { className: 'hint-pair' }, [el('kbd', { text: 'Ctrl+Enter' }), t('stage2.barNext')]),
   ];
+}
+
+function showDraftConflict(input) {
+  const box = document.getElementById('draft-conflict');
+  const draft = input.draft;
+  const show = draft?.other != null;
+  if (!show && box.hidden) return;
+  document.getElementById('grade-submit-btn').disabled = show;
+  if (!show) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const choose = async (keep) => {
+    await draft.resolve(keep);
+    if (!input.isConnected || input.draft !== draft) return;
+    updateDraftEditor(input);
+    input.focus();
+  };
+  box.hidden = false;
+  box.replaceChildren(
+    el('strong', { text: t('stage2.draftConflict') }),
+    el('div', { className: 'draft-other', dataset: { testid: 'draft-other' },
+      text: draft.other || t('stage2.draftCleared') }),
+    el('div', { className: 'section-head-actions' }, [
+      el('button', { type: 'button', className: 'btn', text: t('stage2.keepDraft'),
+        dataset: { testid: 'draft-keep' }, onClick: () => choose(true) }),
+      el('button', { type: 'button', className: 'btn', text: t('stage2.useDraft'),
+        dataset: { testid: 'draft-use' }, onClick: () => choose(false) }),
+    ]),
+  );
+}
+
+function updateDraftEditor(input) {
+  const graded = state.lastGrade;
+  resetGrade();
+  if (graded) {
+    renderStage2Diff();
+    updateStage2SpoilerDom();
+  }
+  if (input.value !== input.draft.text) input.value = input.draft.text;
+  autoResizeTextarea(input);
+  showDraftConflict(input);
+}
+
+// A pending write can outlive the textarea that started it.
+function watchDraftWrite(input) {
+  const draft = input.draft;
+  draft?.ready?.then(() => {
+    if (input.isConnected && input.draft === draft) showDraftConflict(input);
+  });
+}
+
+function editDictation(input) {
+  if (!input.draft || !input.isConnected || input.composing) return;
+  input.draft.edit(input.value);
+  updateDraftEditor(input);
+  watchDraftWrite(input);
+}
+
+function refreshDictation(event) {
+  const input = document.getElementById('dictation-input');
+  const draft = input?.draft;
+  if (!draft || input.composing) return;
+  if (event.type === 'storage' && event.key !== draft.key) return;
+  if (input.value !== (state.lastGrade?.answer ?? draft.text)) editDictation(input);
+  else if (draft.refresh()) updateDraftEditor(input);
 }
 
 function renderStage2() {
@@ -4111,6 +4459,11 @@ function renderStage2() {
   });
 
   // Preserve the draft and caret while controls change.
+  const draft = state.session.openDraft(state.clip, currentSegment(), state.practiceRange);
+  const grade = state.lastGrade;
+  // Passing removes the local draft. Carry the learner's own answer through
+  // stage changes, unless a newer draft was saved while the editor was away.
+  if (grade && (draft?.other != null || draft?.text !== (grade.report.passed ? '' : grade.answer))) resetGrade();
   const textarea = el('textarea', {
     id: 'dictation-input',
     rows: 2,
@@ -4121,10 +4474,12 @@ function renderStage2() {
     autocomplete: 'off',
     autocorrect: 'off',
     autocapitalize: 'off',
-    value: state.session.draft(state.clip, currentSegment(), state.practiceRange),
-    onInput: (e) => {
-      state.session.saveDraft(state.clip, currentSegment(), e.target.value, state.practiceRange);
-      autoResizeTextarea(e.target);
+    value: draft?.text || state.lastGrade?.answer || '',
+    onInput: (e) => editDictation(e.target),
+    onCompositionstart: e => { e.target.composing = true; },
+    onCompositionend: e => {
+      e.target.composing = false;
+      editDictation(e.target);
     },
     onKeydown: (e) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -4140,6 +4495,11 @@ function renderStage2() {
     },
   });
 
+  textarea.draft = draft;
+  const conflict = el('div', {
+    className: 'draft-conflict', id: 'draft-conflict', hidden: true, role: 'status',
+    dataset: { testid: 'draft-conflict' },
+  });
   const editorBar = el('div', { className: 'dictation-bar mono' }, [
     el('div', { className: 'dictation-bar-hints', id: 'dictation-bar-hints' }, buildStage2BarHints()),
     el('div', { className: 'dictation-bar-actions' }, [
@@ -4157,7 +4517,7 @@ function renderStage2() {
     ]),
   ]);
 
-  const editorWrap = el('div', { className: 'dictation-editor-wrap' }, [clozeBox, textarea, editorBar]);
+  const editorWrap = el('div', { className: 'dictation-editor-wrap' }, [clozeBox, textarea, conflict, editorBar]);
 
   // 4-Tier Diff Output (empty until graded!)
   const diffOutput = el('div', {
@@ -4170,6 +4530,8 @@ function renderStage2() {
   dom.stageViewport.appendChild(root);
 
   autoResizeTextarea(textarea);
+  showDraftConflict(textarea);
+  watchDraftWrite(textarea);
   updateStage2SpoilerDom();
   updateStage2ClozeDom();
   renderStage2Diff();
@@ -4194,14 +4556,7 @@ function refreshStage2I18nInPlace() {
   if (ta) {
     ta.placeholder = t('stage2.inputPlaceholder');
     ta.setAttribute('aria-label', ta.placeholder);
-  }
-  const barHints = document.getElementById('dictation-bar-hints');
-  if (barHints) {
-    barHints.replaceChildren(...buildStage2BarHints());
-  }
-  const gradeBtn = document.getElementById('grade-submit-btn');
-  if (gradeBtn) {
-    gradeBtn.textContent = t('stage2.gradeBtn');
+    showDraftConflict(ta);
   }
   updateStage2SpoilerDom();
   renderStage2Diff();
@@ -4227,7 +4582,10 @@ function syncStage2OnSegmentChange() {
   hideTranslation();
   const ta = document.getElementById('dictation-input');
   if (ta) {
-    ta.value = state.session.draft(state.clip, currentSegment(), state.practiceRange);
+    ta.draft = state.session.openDraft(state.clip, currentSegment(), state.practiceRange);
+    ta.value = ta.draft?.text ?? '';
+    showDraftConflict(ta);
+    watchDraftWrite(ta);
     autoResizeTextarea(ta);
     ta.focus();
   }
@@ -4286,7 +4644,7 @@ function updateStage2SpoilerDom() {
     emptyMarker.hidden = false;
     emptyMarker.textContent = !seg
       ? t('stage2.noSegment')
-      : state.passedSegments.has(segKey()) ? t('stage2.emptyPassed') : t('stage2.emptyGuarded');
+      : state.lastGrade?.report.passed ? t('stage2.emptyPassed') : t('stage2.emptyGuarded');
     if (unlockBtn) unlockBtn.textContent = t('stage2.unlockBtn');
   }
 
@@ -4309,6 +4667,9 @@ function renderStage2Diff() {
   box.replaceChildren();
 
   const grade = state.lastGrade;
+  document.getElementById('dictation-bar-hints').replaceChildren(...buildStage2BarHints());
+  document.getElementById('grade-submit-btn').textContent =
+    t(grade?.report.passed ? 'stage2.diffNextBtn' : 'stage2.gradeBtn');
   if (!grade || grade.key !== segKey() || !grade.report) return;
 
   const rep = grade.report;
@@ -4334,16 +4695,19 @@ function renderStage2Diff() {
         }),
   });
 
-  const nextHint = rep.passed
-    ? el('button', {
-        type: 'button',
-        className: 'btn btn-primary',
-        onClick: () => advanceToNextSegmentAndPlay(),
-        text: t('stage2.diffNextBtn'),
-      })
-    : el('span', { className: 'mono muted-note', text: t('stage2.diffFailHint') });
-
-  const head = el('div', { className: 'diff-head' }, [verdictPill, nextHint]);
+  const toggle = el('button', {
+    type: 'button', className: 'pill', dataset: { testid: 'toggle-feedback' },
+    text: t(grade.collapsed ? 'stage2.showFeedback' : 'stage2.hideFeedback'),
+    'aria-expanded': String(!grade.collapsed),
+    onClick: () => {
+      grade.collapsed = !grade.collapsed;
+      renderStage2Diff();
+      focusDictationInput();
+    },
+  });
+  const hint = rep.passed ? null : el('span', { className: 'mono muted-note', text: t('stage2.diffFailHint') });
+  box.append(el('div', { className: 'diff-head' }, [verdictPill, hint, toggle]));
+  if (grade.collapsed) return;
 
   // Inline color-coded token stream
   const inlineToks = buildInlineDiffTokens(rep, grade.hypothesis);
@@ -4358,6 +4722,12 @@ function renderStage2Diff() {
           dataset: { tier: t.color },
         },
         [
+          t.context ? el('span', {}, [
+            ...t.context.map(({ word, extra }) =>
+              el('span', { className: extra ? 'diff-strike' : '', text: word + ' ' })
+            ),
+            '→ ',
+          ]) : null,
           t.strike ? el('span', { className: 'diff-strike', text: t.strike }) : null,
           t.text ? el('span', { text: t.text }) : null,
         ]
@@ -4365,7 +4735,7 @@ function renderStage2Diff() {
     )
   );
 
-  box.append(head, tokWrap);
+  box.append(tokWrap);
 
   // Explicit structured issue chips
   if (issues.length > 0) {
@@ -4374,8 +4744,8 @@ function renderStage2Diff() {
       { className: 'diff-issues-list' },
       issues.map((iss) => {
         const meta = classifyDiffTier(iss.tier);
-        const r = (iss.ref_tokens || []).join(' ');
-        const h = (iss.hyp_tokens || []).join(' ');
+        const r = diffWords(iss.ref_tokens);
+        const h = diffWords(iss.hyp_tokens);
         const detail = r && h ? `${h} -> ${r}` : r ? `+ ${r}` : `- ${h}`;
         return el(
           'span',
@@ -4388,6 +4758,14 @@ function renderStage2Diff() {
       })
     );
     box.appendChild(issueRow);
+    // For a long sentence the word-by-word comparison can push the editor
+    // off screen. Put the first correction next to the score in that case.
+    const editor = document.getElementById('dictation-input');
+    const first = issueRow.firstElementChild;
+    if (editor && first && first.getBoundingClientRect().bottom - editor.getBoundingClientRect().top >
+        dom.stageViewport.clientHeight) {
+      tokWrap.before(issueRow);
+    }
   }
 
   // Subtle accepted notes (contraction ok, proper noun ok, stutter cleaned)
@@ -4405,7 +4783,12 @@ function renderStage2Diff() {
 function renderStage3() {
   const root = el('section', {
     className: 'stage-container',
-    dataset: { testid: 'stage-view-3' },
+    dataset: { testid: 'stage-view-3', clipEditor: '' },
+    onPointerdown: event => {
+      if (!event.target.closest('#note-options, button, input, label, textarea, select, a')) {
+        clearNoteSelection();
+      }
+    },
   });
 
   // Context card (Prev / Active with highlighted weak forms / Next)
@@ -4433,7 +4816,7 @@ function renderStage3() {
     pin: span => {
       const options = document.getElementById('note-options');
       if (!options) return;
-      options.savedRange = span;
+      options.savedRange = span || '';
       window.getSelection().removeAllRanges();
       updateSaveNoteButton();
     },
@@ -4543,14 +4926,22 @@ function onTranscriptContextChanged() {
   void loadStageResources();
 }
 
-// A textarea takes over the browser selection. Keep the selected occurrence
-// visible in the options until the learner clears it or selects another span.
+// Keep lessonSelection's three states when focus moves into the note form.
+// An ambiguous range (null) must never become a whole-sentence draft ('').
 function noteSelection() {
   const options = document.getElementById('note-options');
   const selection = lessonSelection();
   if (!options) return selection;
-  if (selection !== '') options.savedRange = null;
-  return selection === '' && options.savedRange ? options.savedRange : selection;
+  if (selection === '') return options.savedRange;
+  options.savedRange = '';
+  return selection;
+}
+
+function clearNoteSelection() {
+  const options = document.getElementById('note-options');
+  if (!options || options.savedRange === '') return;
+  options.savedRange = '';
+  updateSaveNoteButton();
 }
 
 function updateSaveNoteButton() {
@@ -4575,6 +4966,7 @@ function updateSaveNoteButton() {
 }
 
 async function saveStudyNote() {
+  if (state.selection?.loading) return;
   const button = document.getElementById('save-note');
   const seg = currentSegment();
   if (!button || !seg || button.hasAttribute('aria-busy')) return;
@@ -4611,10 +5003,14 @@ async function saveStudyNote() {
       draft.sentence = inSentence(selection, lesson.context, clip.segments).sentence;
       draft.translation = lesson.translation || null;
     }
-    await api.saveNote(clip.id, source?.id ?? seg.id, draft);
+    const confirmed = await saveNoteOnce(api, state.libraryKey, clip.id, source?.id ?? seg.id, draft);
+    if (!confirmed) {
+      setStatus(t('notes.unconfirmed'), 'error');
+      return;
+    }
     const saved = card.querySelector('#note-options') ?? card.draft ?? options;
     saved.querySelector('textarea').value = '';
-    saved.savedRange = null;
+    saved.savedRange = '';
     saved.open = false;
     for (const input of saved.querySelectorAll('input')) input.checked = input.defaultChecked;
     setStatus(t('notes.saved'), 'ok');
@@ -4630,17 +5026,23 @@ async function saveStudyNote() {
 }
 
 function renderNoteOptions(translation) {
+  function keepSelection() {
+    const selection = lessonSelection();
+    if (selection === '') return;
+    options.savedRange = selection;
+    window.getSelection().removeAllRanges();
+  }
+
   const options = el('details', {
     id: 'note-options', className: 'note-options',
-    onPointerdown: () => {
-      const selection = lessonSelection();
-      if (selection) options.savedRange = selection;
-    },
+    onPointerdown: keepSelection,
+    onFocusin: keepSelection,
+    onToggle: () => { if (!options.open && options.isConnected) clearNoteSelection(); },
   }, [
     el('summary', { dataset: { testid: 'note-options' }, text: t('notes.options') }),
     el('button', {
       type: 'button', className: 'btn pinned-selection', hidden: true,
-      onClick: () => { options.savedRange = null; updateSaveNoteButton(); },
+      onClick: clearNoteSelection,
     }),
     translation ? includeOption('translation', translation, t('notes.translation'), true) : null,
     el('div', { className: 'note-extras' }),
@@ -4649,6 +5051,7 @@ function renderNoteOptions(translation) {
       placeholder: t('notes.comment'), 'aria-label': t('notes.comment'),
     }),
   ]);
+  options.savedRange = '';
   return options;
 }
 
@@ -4660,14 +5063,19 @@ function includeOption(name, value, text, checked = false) {
 
 function openStudyNotes() {
   hideTranslation();
-  if (['starting', 'recording'].includes(state.recording.status)) {
+  if (isCapturingAudio()) {
     setStatus(t('notes.finishRecording'), 'info');
     return;
   }
   releasePeek();
   stopChorusing();
   audio.stopAll();
-  showStudyNotes(dom.notesDialog, { api, el, formatMs });
+  showStudyNotes(dom.notesDialog, {
+    api, el, formatMs,
+    onDeletedNote(_id, clearedPending) {
+      if (clearedPending && dom.statusMessage.textContent === t('notes.unconfirmed')) setStatus('');
+    },
+  });
 }
 
 function renderStage3Context() {
@@ -4677,7 +5085,7 @@ function renderStage3Context() {
   // Keep the draft on this card only. Navigation mounts a fresh card.
   const previous = card.querySelector('#note-options');
   if (previous) {
-    previous.savedRange = noteSelection() || null;
+    previous.savedRange = noteSelection();
     card.draft = previous;
   }
   card.replaceChildren();
@@ -4777,6 +5185,7 @@ function renderStage3Context() {
     options.inert = true;
     card.querySelector('#save-note').setAttribute('aria-busy', 'true');
   }
+  syncTransportUi();
   updateSaveNoteButton();
 }
 
@@ -4841,9 +5250,11 @@ function renderStage3Coach() {
       const key = phrase.toLowerCase();
       const detail = translateCoachNote(c, phrase);
       const prev = renderedMap.get(key);
-      renderedMap.set(key, {
+      const ipa = t('stage3.contractionTag');
+      const reading = detail && prev?.ipa === ipa && prev.detail !== detail ? `${key}\0${detail}` : key;
+      renderedMap.set(reading, {
         phrase,
-        ipa: t('stage3.contractionTag'),
+        ipa,
         detail: detail || prev?.detail || '',
       });
     }
@@ -5156,6 +5567,7 @@ function renderStage3Blindspots() {
 }
 
 async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
+  if (state.selection?.loading) return;
   const seg = currentSegment();
   if (!state.activeClipId || !seg) return;
   const phrase = phraseInput.value.trim();
@@ -5166,21 +5578,38 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
     return;
   }
 
+  const clipId = state.activeClipId;
+  const kind = kindSelect.value;
+  const normalized = (text) => text.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const prior = state.blindspots.find((b) => b.segment_id === seg.id &&
+    b.kind.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase() === kind &&
+    normalized(b.phrase) === normalized(phrase));
+  if (prior?.note && !note) {
+    noteInput.value = prior.note;
+    noteInput.focus();
+    setStatus(t('status.blindspotKept', { phrase }));
+    return;
+  }
+  if (prior?.note && prior.note !== note &&
+      !window.confirm(t('stage3.replaceNote', { phrase, previous: prior.note, next: note }))) return;
+
   try {
-    const clipId = state.activeClipId;
     const res = await api.addBlindspot(clipId, {
       segment_id: seg.id,
-      kind: kindSelect.value,
+      kind,
       phrase,
       note,
+      expected_note: prior?.note,
     });
     if (state.activeClipId !== clipId) return;
     if (Array.isArray(res.blindspots)) {
       state.blindspots = res.blindspots;
       updateClipBlindspotCount(state.activeClipId, res.blindspots.length);
     }
-    phraseInput.value = '';
-    noteInput.value = '';
+    if (phraseInput.value.trim() === phrase && noteInput.value.trim() === note && kindSelect.value === kind) {
+      phraseInput.value = '';
+      noteInput.value = '';
+    }
     if (typeof res.markdown === 'string') {
       state.blindspotsMarkdown = res.markdown;
       renderStage3Blindspots();
@@ -5189,12 +5618,18 @@ async function handleAddBlindspot(kindSelect, phraseInput, noteInput) {
     }
     setStatus(t('status.blindspotSaved', { phrase }), 'ok', 2200);
   } catch (err) {
+    if (state.activeClipId !== clipId) return;
+    if (err.status === 409) {
+      await refreshBlindspots();
+      if (state.activeClipId === clipId) setStatus(t('status.blindspotChanged'), 'error');
+      return;
+    }
     setStatus(t('status.saveFailed', { error: err.message }), 'error');
   }
 }
 
 async function handleDeleteBlindspot(bsId) {
-  if (!state.activeClipId || !bsId) return;
+  if (state.selection?.loading || !state.activeClipId || !bsId) return;
   try {
     const clipId = state.activeClipId;
     const res = await api.deleteBlindspot(clipId, bsId);
@@ -5529,7 +5964,6 @@ function updateStage4RecControls() {
   const rec = state.recording;
   if (recBtn) {
     recBtn.className = 'btn';
-    recBtn.disabled = rec.status === 'starting' || rec.status === 'analyzing';
     if (rec.status === 'recording') {
       recBtn.classList.add('btn-danger-active');
       recBtn.textContent = t('stage4.recStop');
@@ -5541,7 +5975,6 @@ function updateStage4RecControls() {
     }
   }
   if (playSelfBtn) {
-    playSelfBtn.disabled = !rec.buffer || rec.status === 'recording';
     playSelfBtn.classList.toggle('btn-primary', rec.playingSelf);
     playSelfBtn.textContent = rec.playingSelf ? t('stage4.playingSelf') : t('stage4.playSelf');
   }
@@ -5860,9 +6293,10 @@ function openPalette() {
   releasePeek(true);
   state.palette.open = true;
   state.palette.query = '';
-  state.palette.activeIndex = 0;
   state.palette.previousFocus = document.activeElement;
+  dom.app.inert = true;
   dom.paletteBackdrop.hidden = false;
+  dom.paletteInput.setAttribute('aria-expanded', 'true');
   dom.paletteInput.value = '';
   renderPaletteList();
   dom.paletteInput.focus();
@@ -5871,7 +6305,10 @@ function openPalette() {
 function closePalette() {
   if (!state.palette.open) return;
   state.palette.open = false;
+  dom.paletteInput.setAttribute('aria-expanded', 'false');
+  dom.paletteInput.removeAttribute('aria-activedescendant');
   dom.paletteBackdrop.hidden = true;
+  dom.app.inert = false;
   if (state.stage === 2) {
     focusDictationInput();
   } else if (state.palette.previousFocus && typeof state.palette.previousFocus.focus === 'function') {
@@ -5879,9 +6316,34 @@ function closePalette() {
   }
 }
 
+function highlightCommand(item, scroll = true) {
+  const previous = dom.paletteList.querySelector('.is-active');
+  if (previous !== item) {
+    previous?.classList.remove('is-active');
+    previous?.setAttribute('aria-selected', 'false');
+    item.classList.add('is-active');
+    item.setAttribute('aria-selected', 'true');
+    dom.paletteInput.setAttribute('aria-activedescendant', item.id);
+  }
+  if (scroll) item.scrollIntoView({ block: 'nearest' });
+}
+
+function syncPaletteTransport() {
+  const waiting = Boolean(pendingClipOpen());
+  const canStop = {
+    replay: false, rewind: false, 'play-self': false, 'next-seg': false, 'prev-seg': false,
+    'play-pause': audio.wantsPlayback, record: state.recording.status === 'recording',
+    chorusing: state.chorusing.enabled,
+  };
+  for (const [id, stopping] of Object.entries(canStop)) {
+    const item = dom.paletteList.querySelector(`[data-command-id="${id}"]`);
+    item?.setAttribute('aria-disabled', String(waiting && !stopping));
+  }
+}
+
 function renderPaletteList() {
   const list = getFilteredCommands();
-  state.palette.activeIndex = Math.max(0, Math.min(state.palette.activeIndex, Math.max(0, list.length - 1)));
+  dom.paletteInput.removeAttribute('aria-activedescendant');
   dom.paletteList.replaceChildren();
 
   if (list.length === 0) {
@@ -5890,23 +6352,20 @@ function renderPaletteList() {
   }
 
   list.forEach((cmd, idx) => {
-    const active = idx === state.palette.activeIndex;
     dom.paletteList.appendChild(
       el(
         'button',
         {
           type: 'button',
-          role: 'option',
-          'aria-selected': String(active),
-          className: `palette-item${active ? ' is-active' : ''}`,
+          role: 'option', id: 'cmd-option-' + idx, tabindex: '-1',
+          'aria-selected': 'false',
+          className: 'palette-item',
           dataset: { commandId: cmd.id },
-          onMouseenter: () => {
-            state.palette.activeIndex = idx;
-            dom.paletteList.querySelectorAll('.palette-item').forEach((n, i) => {
-              n.classList.toggle('is-active', i === idx);
-            });
+          onMousedown: event => event.preventDefault(),
+          onMousemove: event => highlightCommand(event.currentTarget, false),
+          onClick: event => {
+            if (event.currentTarget.getAttribute('aria-disabled') !== 'true') executePaletteCommand(cmd);
           },
-          onClick: () => executePaletteCommand(cmd),
         },
         [
           el('span', { className: 'palette-item-left' }, [
@@ -5918,6 +6377,8 @@ function renderPaletteList() {
       )
     );
   });
+  syncPaletteTransport();
+  highlightCommand(dom.paletteList.firstElementChild);
 }
 
 function executePaletteCommand(cmd) {
@@ -5931,6 +6392,9 @@ function executePaletteCommand(cmd) {
 // Shell Controls & Global Conflict-Free Keyboard Map
 // ============================================================================
 function bindShellEvents() {
+  window.addEventListener('storage', refreshDictation);
+  window.addEventListener('focus', refreshDictation);
+  window.addEventListener('pagehide', () => state.session.flushDrafts());
   document.getElementById('transcription').addEventListener('click', resumeTranscript);
   if (!supportsFieldSizing) {
     window.addEventListener('resize', () => autoResizeTextarea(document.getElementById('dictation-input')));
@@ -6041,33 +6505,18 @@ function bindShellEvents() {
   });
   dom.paletteInput.addEventListener('input', (ev) => {
     state.palette.query = ev.target.value;
-    state.palette.activeIndex = 0;
     renderPaletteList();
   });
   dom.paletteInput.addEventListener('keydown', (ev) => {
     if (ev.isComposing || ev.keyCode === 229) return;
-    const list = getFilteredCommands();
-    if (ev.key === 'ArrowDown') {
-      ev.preventDefault();
-      if (list.length > 0) {
-        state.palette.activeIndex = (state.palette.activeIndex + 1) % list.length;
-        renderPaletteList();
-      }
-    } else if (ev.key === 'ArrowUp') {
-      ev.preventDefault();
-      if (list.length > 0) {
-        state.palette.activeIndex = (state.palette.activeIndex - 1 + list.length) % list.length;
-        renderPaletteList();
-      }
-    } else if (ev.key === 'Enter') {
-      ev.preventDefault();
-      if (list[state.palette.activeIndex]) {
-        executePaletteCommand(list[state.palette.activeIndex]);
-      }
-    } else if (ev.key === 'Escape') {
-      ev.preventDefault();
-      closePalette();
-    }
+    if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(ev.key)) return;
+    ev.preventDefault();
+    const active = dom.paletteList.querySelector('.is-active');
+    if (!active) return;
+    if (ev.key === 'Enter') return active.click();
+    highlightCommand(ev.key === 'ArrowDown'
+      ? active.nextElementSibling || dom.paletteList.firstElementChild
+      : active.previousElementSibling || dom.paletteList.lastElementChild);
   });
 
   // Zero-leakage safety: always clear peek on window blur or tab hidden
@@ -6081,36 +6530,53 @@ function bindShellEvents() {
     }
     releasePeek();
     hideTranslation();
-    const { status } = state.recording;
-    if (status === 'starting' || status === 'recording') cancelRecording();
+    if (isCapturingAudio()) cancelRecording();
   });
 }
 
 function bindGlobalKeyboard() {
+  // A command can close the palette and put focus back on a destructive
+  // button. Block repeats of that same Enter before the restored target runs.
+  let paletteEnter = false;
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+    if (!e.repeat) paletteEnter = state.palette.open || e.target === dom.cmdTrigger;
+    else if (paletteEnter || state.palette.open) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
   window.addEventListener('keydown', (e) => {
     // Chinese/Japanese IME safety: never intercept while composing!
     if (e.isComposing || e.keyCode === 229 || dom.notesDialog.open || dom.settings.open) return;
     if (e.target === dom.openNotes && ['Enter', 'Tab'].includes(e.key)) return;
+    // The conflict actions must be reachable from the editor before replay takes Tab.
+    if (e.key === 'Tab' && (e.target.draft?.other != null || e.target.closest?.('#draft-conflict, #diff-output'))) return;
 
     const ctrlOrMeta = e.ctrlKey || e.metaKey;
 
     // Ctrl+K: Command Palette toggle
     if (ctrlOrMeta && !e.altKey && e.code === 'KeyK') {
       e.preventDefault();
+      if (e.repeat) return;
       if (state.palette.open) closePalette();
       else openPalette();
       return;
     }
 
     if (state.palette.open) {
-      if (e.key === 'Escape') {
+      // The combobox owns focus. Tab in either direction must never reach a background action.
+      if (e.key === 'Tab' && !ctrlOrMeta && !e.altKey) {
+        e.preventDefault();
+        dom.paletteInput.focus();
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         closePalette();
       }
       return;
     }
 
-    if (e.key === 'Tab' && (e.target === dom.completion || e.target.id === 'mic-input' || e.target.closest?.('.topbar'))) return;
     if (e.target.tagName === 'SELECT' && e.altKey && ['Alt', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
 
     // Escape: cancel peek, close raw markdown drawer, or close idle import panel
@@ -6135,8 +6601,12 @@ function bindGlobalKeyboard() {
     }
 
     if (state.stage === 3 && ctrlOrMeta && !e.altKey && !e.shiftKey && e.code === 'KeyS') {
-      if (e.target.closest('input, textarea, select, [contenteditable]')) return;
-      if (!window.getSelection().isCollapsed && noteSelection() === '') return;
+      // Editing this note (including highlighting its comment) keeps the
+      // pinned lesson selection. Other editors own their own shortcuts.
+      if (!e.target.closest('#note-options')) {
+        if (e.target.closest('input, textarea, select, [contenteditable]')) return;
+        if (!window.getSelection().isCollapsed && noteSelection() === '') return;
+      }
       e.preventDefault();
       if (!e.repeat) saveStudyNote();
       return;
@@ -6168,16 +6638,16 @@ function bindGlobalKeyboard() {
       return;
     }
 
-    // Tab: Replay current Segment (works inside #dictation-input without losing focus!)
+    // Keep Tab navigation on controls. After replay from the page, Tab can advance again.
     if (e.key === 'Tab' && !ctrlOrMeta && !e.altKey && !e.shiftKey) {
-      const target = e.target;
-      const inDictation = target && target.id === 'dictation-input';
-      const inAuxiliaryForm =
-        target && !inDictation && Boolean(target.closest('.deep-context-card, .lesson-questions, .word-card, .blindspot-form, .slice-form, .import-panel'));
-      if (inDictation || (state.stage >= 2 && !inAuxiliaryForm)) {
+      const idlePage = state.stage >= 2 && e.target === document.body;
+      // Dragging across a sentence leaves focus on the body. Tab should
+      // continue from that selection into the note controls without replay.
+      if (idlePage && state.stage === 3 && lessonSelection() !== '') return;
+      if (e.target.id === 'dictation-input' || idlePage) {
         e.preventDefault();
         audio.replay();
-        if (inDictation) target.focus();
+        if (idlePage) dom.playToggleBtn.focus();
         return;
       }
     }
@@ -6274,6 +6744,12 @@ function bindGlobalKeyboard() {
 
     // Stage 1 keyboard navigation (Enter starts blind, Up/Down selects clip)
     if (state.stage === 1 && !ctrlOrMeta && !e.altKey) {
+      // A re-render during lookup removes the focused button. Don't let
+      // another Enter, including key repeat, start the previously selected clip.
+      if (e.key === 'Enter' && (state.ytImport.open || dom.stageViewport.querySelector('.import-panel'))) {
+        if (e.repeat && e.target?.closest?.('.import-panel')) e.preventDefault();
+        if (e.target === document.body) return;
+      }
       const tag = e.target?.tagName;
       if (
         tag === 'INPUT' ||
@@ -6305,6 +6781,7 @@ function bindGlobalKeyboard() {
 
   // Immediate zero-leakage teardown when Alt is released!
   window.addEventListener('keyup', (e) => {
+    if (e.key === 'Enter') paletteEnter = false;
     if (dom.notesDialog.open || dom.settings.open) return;
     if (e.key === 'Alt') {
       if (state.stage === 2) e.preventDefault();

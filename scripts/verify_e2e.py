@@ -578,7 +578,11 @@ def verify_model_download(page, tmp_dir: Path) -> None:
 
     with page.expect_request("**/api/import/clip") as retry:
         submit.click()
-    assert retry.value.post_data_json == first.value.post_data_json
+    initial = first.value.post_data_json
+    repeated = retry.value.post_data_json
+    # A confirmed failure can be retried with the same settings as a new operation.
+    assert repeated.pop("operation_id") != initial.pop("operation_id")
+    assert repeated == initial
     expect(error).to_have_count(0)
 
 
@@ -961,7 +965,9 @@ def verify_slice_during_import(page, base_url: str) -> None:
             with page.expect_request(detail_url):
                 pending[0].fulfill(json={"status": "running", "job_id": "slice", "progress_pct": 80})
                 expect(page.get_by_test_id("yt-import-progress")).to_be_visible()
+            expect(page.get_by_test_id("slice-submit-btn")).to_be_disabled()
             title.fill("My practice draft")
+            expect(page.get_by_test_id("slice-submit-btn")).to_be_enabled()
             title.evaluate("input => input.setSelectionRange(3, 11)")
             detail[0].continue_()
         else:
@@ -1282,9 +1288,38 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
         page.keyboard.press("Alt+m")
         page.wait_for_selector("#playback-self-btn.btn-primary")
 
+        # Keep the last take available while a second capture awaits permission.
+        # Neither the command palette nor shortcuts may bypass a disabled button.
+        page.evaluate("""() => {
+            const mic = window.__mic;
+            mic.starts = 0;
+            const start = AudioBufferSourceNode.prototype.start;
+            AudioBufferSourceNode.prototype.start = function(...args) {
+                mic.starts++;
+                return start.apply(this, args);
+            };
+            const request = navigator.mediaDevices.getUserMedia;
+            navigator.mediaDevices.getUserMedia = async (options) => {
+                navigator.mediaDevices.getUserMedia = request;
+                await new Promise(resolve => { mic.grant = resolve; });
+                return request(options);
+            };
+        }""")
         sel.select_option("cable")
         page.keyboard.press("Alt+r")
-        page.wait_for_selector("#record-btn.btn-danger-active")
+        expect(btn).to_be_disabled()
+        for phase in ("starting", "recording"):
+            if phase == "recording":
+                page.evaluate("window.__mic.grant()")
+                page.wait_for_selector("#record-btn.btn-danger-active")
+            for selector in ("#playback-self-btn", "#play-native-btn", "#play-toggle-btn", "#chorusing-toggle"):
+                expect(page.locator(selector)).to_be_disabled()
+            for shortcut in ("Alt+m", "Alt+c", "Control+Space", "Tab"):
+                page.keyboard.press(shortcut)
+            page.keyboard.press("Control+k")
+            page.get_by_test_id("cmd-palette-input").fill("play self")
+            page.keyboard.press("Enter")
+            assert page.evaluate("window.__mic.starts") == 0, phase
         page.wait_for_timeout(900)
         page.keyboard.press("Alt+r")
         expect(btn).to_be_enabled()
@@ -1399,6 +1434,7 @@ def verify_microphone_input(browser, base_url: str, console_errors: list[str], p
 def verify_playback_speed(browser, base_url):
     page = browser.new_page()
     try:
+        page.clock.install()
         page.goto(base_url, wait_until="networkidle")
         page.keyboard.press("Control+4")
         page.evaluate("""() => {
@@ -1442,8 +1478,29 @@ def verify_playback_speed(browser, base_url):
         assert resumed["offset"] >= 0.49, resumed  # 0.4s at 0.9x, resumed at 0.7x
         page.keyboard.press("Control+=")
         page.wait_for_function("starts.length >= 3")
-        expect(page.locator("#chorusing-label")).to_contain_text("跟读空隙")
+        gap = page.locator("#chorusing-label")
+        expect(gap).to_contain_text("跟读空隙", timeout=12_000)
         assert len(page.evaluate("starts")) == 3
+
+        # JS timers and Web Audio have separate clocks. Advance past the old
+        # gap while the manual replay is still sounding, then past the next gap.
+        page.keyboard.press("Control+Space")
+        page.wait_for_function("starts.length >= 4")
+        page.clock.fast_forward(10_000)
+        assert page.evaluate("starts.length") == 4, "Old speaking gap restarted manual playback"
+        expect(gap).to_contain_text("跟读空隙", timeout=12_000)
+        page.clock.fast_forward(10_000)
+        page.wait_for_function("starts.length >= 5")
+        page.keyboard.press("Control+Space")
+        page.clock.fast_forward(10_000)
+        assert page.evaluate("starts.length") == 5, "Paused loop restarted"
+        page.keyboard.press("Control+Space")
+        page.wait_for_function("starts.length >= 6")
+        expect(gap).to_contain_text("跟读空隙", timeout=12_000)
+        page.keyboard.press("Alt+ArrowRight")
+        expect(page.get_by_test_id("segment-counter")).to_have_text("02/04")
+        page.clock.fast_forward(10_000)
+        assert page.evaluate("starts.length") == 6, "Old speaking gap followed the next segment"
     finally:
         page.close()
 

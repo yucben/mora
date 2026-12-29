@@ -19,6 +19,9 @@ pub enum ErrorCode {
     Service,
     Forbidden,
     Unavailable,
+    TooShort,
+    Live,
+    SingleVideo,
     RateLimit,
     Model,
     NoSpeech,
@@ -93,7 +96,13 @@ impl Failure {
             _ => Stage::Unknown,
         };
         let http_status = http_error(&message);
-        let reason = if has(&["timed out", "timeout"]) || matches!(http_status, Some(408 | 504)) {
+        let reason = if message == "error_code:too_short" {
+            ErrorCode::TooShort
+        } else if message == "error_code:live" {
+            ErrorCode::Live
+        } else if message == "error_code:single_video" {
+            ErrorCode::SingleVideo
+        } else if has(&["timed out", "timeout"]) || matches!(http_status, Some(408 | 504)) {
             ErrorCode::Timeout
         } else if matches!(http_status, Some(500..=599)) {
             ErrorCode::Service
@@ -236,6 +245,16 @@ mod tests {
     fn classify_worker_diagnostics_without_copying_worker_fields() {
         use ErrorCode::*;
         for (stage, detail, logged_stage, expected, status) in [
+            ("probe", "ERROR_CODE:too_short", "probe", TooShort, None),
+            ("probe", "ERROR_CODE:live", "probe", Live, None),
+            (
+                "probe",
+                "ERROR_CODE:single_video",
+                "probe",
+                SingleVideo,
+                None,
+            ),
+            ("probe", "ERROR_CODE:unknown-code", "probe", Unknown, None),
             ("probe", "yt-dlp metadata extraction failed: HTTP 429", "probe", RateLimit, Some(429)),
             ("downloading", "Media download failed: HTTP 403", "downloading", Forbidden, Some(403)),
             ("probe", "HTTP 404", "probe", Unavailable, Some(404)),

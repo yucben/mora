@@ -3,7 +3,7 @@
 
 use crate::audio::{encode_wav_16bit, WavAudio};
 use crate::context::SentenceContext;
-use crate::model::{ClipDetail, ClipId, CoreError, LoopWindow, Segment};
+use crate::model::{fnv1a64, ClipDetail, ClipId, CoreError, LoopWindow, Segment};
 use crate::store::ClipStore;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -20,13 +20,30 @@ pub enum ReviewStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerSelection {
+    pub text: String,
+    pub segment_id: u32,
+    pub example: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteAnswer {
     pub question: String,
     pub answer: String,
+    // Older notes and questions about the whole sentence have no selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<AnswerSelection>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NoteSaveId {
+    time_ms: u64,
+    nonce: [u32; 4],
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct NoteDraft {
+    pub save_id: Option<NoteSaveId>,
     pub selected_text: String,
     pub sentence: Option<String>,
     #[serde(default)]
@@ -47,6 +64,8 @@ pub struct NoteDraft {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudyNote {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_fingerprint: Option<String>,
     pub clip_id: ClipId,
     pub segment_id: u32,
     pub title: String,
@@ -142,6 +161,51 @@ fn timestamp() -> u128 {
 
 fn metadata_bytes(note: &StudyNote) -> Result<Vec<u8>, CoreError> {
     serde_json::to_vec_pretty(note).map_err(|e| CoreError::Parse(e.to_string()))
+}
+
+// Keep the timestamp-sortable 20-digit filename used by older versions. The
+// whole nonce and request identify a retry even after later edits to the note.
+fn save_identity(
+    id: &ClipId,
+    segment_id: u32,
+    draft: &NoteDraft,
+) -> Result<Option<(String, String)>, CoreError> {
+    let Some(save) = &draft.save_id else {
+        return Ok(None);
+    };
+    if save.time_ms >= 100_000_000_000_000 {
+        return Err(CoreError::InvalidParameter("invalid note save time".into()));
+    }
+    let note_id = format!("note-{:014}{:06}", save.time_ms, save.nonce[0] % 1_000_000);
+    // The lesson can supply context and translation after the first attempt.
+    // An example has no source sentence, so its text is part of the intent.
+    let mut intent = draft.clone();
+    intent.translation = None;
+    if !intent.example {
+        intent.sentence = None;
+    }
+    let bytes = serde_json::to_vec(&(id, segment_id, intent))
+        .map_err(|e| CoreError::Parse(e.to_string()))?;
+    Ok(Some((note_id, format!("{:016x}", fnv1a64(&bytes)))))
+}
+
+fn committed_save(
+    root: &Path,
+    identity: &Option<(String, String)>,
+) -> Result<Option<StudyNote>, CoreError> {
+    let Some((id, fingerprint)) = identity else {
+        return Ok(None);
+    };
+    if !root.join(id).try_exists()? {
+        return Ok(None);
+    }
+    let note = read_note(root, id)?;
+    if note.save_fingerprint.as_ref() != Some(fingerprint) {
+        return Err(CoreError::Conflict(
+            "study note save id already used".into(),
+        ));
+    }
+    Ok(Some(note))
 }
 
 fn read_note(root: &Path, id: &str) -> Result<StudyNote, CoreError> {
@@ -244,6 +308,11 @@ impl ClipStore {
         segment_id: u32,
         draft: NoteDraft,
     ) -> Result<StudyNote, CoreError> {
+        let identity = save_identity(id, segment_id, &draft)?;
+        // An acknowledged save no longer needs its source or any extraction.
+        if let Some(note) = committed_save(&self.notes_root(), &identity)? {
+            return Ok(note);
+        }
         let clip_dir = self.clip_dir(id);
         require_path(&clip_dir, fs::Metadata::is_dir)?;
         let json = clip_dir.join("segments.json");
@@ -282,16 +351,25 @@ impl ClipStore {
         };
 
         let (root, _lock) = self.lock_notes()?;
-        let mut stamp = timestamp();
-        let note_id = loop {
-            let candidate = format!("note-{stamp:020}");
-            if !root.join(&candidate).try_exists()? {
-                break candidate;
+        // Two copies of the same request may have extracted audio concurrently.
+        if let Some(note) = committed_save(&root, &identity)? {
+            return Ok(note);
+        }
+        let (note_id, save_fingerprint) = if let Some((id, fingerprint)) = identity {
+            (id, Some(fingerprint))
+        } else {
+            let mut stamp = timestamp();
+            loop {
+                let candidate = format!("note-{stamp:020}");
+                if !root.join(&candidate).try_exists()? {
+                    break (candidate, None);
+                }
+                stamp += 1;
             }
-            stamp += 1;
         };
         let note = StudyNote {
             id: note_id,
+            save_fingerprint,
             clip_id: id.clone(),
             segment_id,
             title: clip.title,
@@ -308,7 +386,7 @@ impl ClipStore {
             status: ReviewStatus::Pending,
         };
 
-        let stage = root.join(format!(".{}.tmp", note.id));
+        let stage = root.join(format!(".{}.{}.tmp", note.id, timestamp()));
         fs::create_dir(&stage)?;
         let result = (|| -> Result<(), CoreError> {
             if let Some(bytes) = wav {
@@ -333,6 +411,17 @@ impl ClipStore {
         comment: Option<&str>,
         status: Option<ReviewStatus>,
     ) -> Result<StudyNote, CoreError> {
+        self.update_note_checked(note_id, comment, status, None, None)
+    }
+
+    pub fn update_note_checked(
+        &self,
+        note_id: &str,
+        comment: Option<&str>,
+        status: Option<ReviewStatus>,
+        expected_comment: Option<&str>,
+        expected_status: Option<ReviewStatus>,
+    ) -> Result<StudyNote, CoreError> {
         if comment.is_none() && status.is_none() {
             return Err(CoreError::InvalidParameter(
                 "empty study note update".into(),
@@ -341,9 +430,17 @@ impl ClipStore {
         let (root, _lock) = self.lock_notes()?;
         let mut note = read_note(&root, note_id)?;
         if let Some(comment) = comment {
+            // Check and commit under the same lock. Retrying an acknowledged
+            // write whose response was lost already has the requested value.
+            if comment != note.comment && expected_comment.is_some_and(|old| old != note.comment) {
+                return Err(CoreError::Conflict("study note comment changed".into()));
+            }
             note.comment = comment.to_owned();
         }
         if let Some(status) = status {
+            if status != note.status && expected_status.is_some_and(|old| old != note.status) {
+                return Err(CoreError::Conflict("study note status changed".into()));
+            }
             note.status = status;
         }
         // A previous interrupted edit must not block the next one.
@@ -588,7 +685,15 @@ mod tests {
             selected_text: "running late".into(),
             omit_translation: true,
             explanations: vec!["快迟到了".into()],
-            answers: vec![NoteAnswer { question: "跑步？".into(), answer: "表示迟到。".into() }],
+            answers: vec![NoteAnswer {
+                question: "跑步？".into(),
+                answer: "表示迟到。".into(),
+                selection: Some(AnswerSelection {
+                    text: "running".into(),
+                    segment_id: 2,
+                    example: false,
+                }),
+            }],
             comment: "记住搭配".into(),
             ..NoteDraft::default()
         };
@@ -608,6 +713,101 @@ mod tests {
         assert!(reopened.note_audio(&saved.id).is_ok());
         assert!(reopened.note_audio(&example.id).is_err());
         reopened.delete_note(&example.id).unwrap();
+    }
+
+    #[test]
+    fn retries_ignore_late_context_but_keep_the_example_sentence() {
+        let lib = Library::staged();
+        let mut draft = NoteDraft {
+            selected_text: "running".into(),
+            save_id: Some(NoteSaveId { time_ms: 1729000000000, nonce: [1, 2, 3, 4] }),
+            ..NoteDraft::default()
+        };
+        let save = |draft: &NoteDraft| lib.store.save_note(&lib.id, 2, draft.clone());
+        let first = save(&draft).unwrap();
+        draft.sentence = Some(first.sentence.clone());
+        assert_eq!(save(&draft).unwrap(), first);
+        assert_eq!(lib.store.list_notes().unwrap(), [first]);
+
+        draft.example = true;
+        draft.save_id.as_mut().unwrap().nonce[0] += 1;
+        save(&draft).unwrap();
+        draft.sentence = Some("We are running late.".into());
+        assert!(matches!(save(&draft), Err(CoreError::Conflict(_))));
+    }
+
+    #[test]
+    fn retries_find_one_committed_note_after_concurrent_saves_edits_and_restart() {
+        let lib = Library::staged();
+        let draft = |nonce| {
+            serde_json::from_value::<NoteDraft>(serde_json::json!({
+                "selected_text": "running", "comment": "original",
+                "save_id": { "time_ms": 1729000000000_u64, "nonce": [nonce, 2, 3, 4] }
+            }))
+            .unwrap()
+        };
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let other = ClipStore::new(lib.store.clips_root());
+                    other.save_note(&lib.id, 2, draft(1)).unwrap();
+                });
+            }
+        });
+        let notes = lib.store.list_notes().unwrap();
+        assert_eq!(notes.len(), 1);
+        let first = &notes[0];
+        let mut late = draft(1);
+        late.translation = Some("A late translation".into());
+        assert_eq!(
+            lib.store.save_note(&lib.id, 2, late.clone()).unwrap(),
+            *first
+        );
+        late.omit_translation = true;
+        assert!(matches!(
+            lib.store.save_note(&lib.id, 2, late),
+            Err(CoreError::Conflict(_))
+        ));
+        let audio = lib.store.note_audio(&first.id).unwrap();
+        let second = lib.store.save_note(&lib.id, 2, draft(2)).unwrap();
+        assert_ne!(first.id, second.id);
+        let mut different = draft(1);
+        different.comment = "an unrelated save".into();
+        assert!(matches!(
+            lib.store.save_note(&lib.id, 2, different),
+            Err(CoreError::Conflict(_))
+        ));
+
+        let edited = lib
+            .store
+            .update_note(&first.id, Some("reviewed"), None)
+            .unwrap();
+        fs::remove_dir_all(lib.store.clip_dir(&lib.id)).unwrap();
+        let reopened = ClipStore::new(lib.store.clips_root());
+        assert_eq!(reopened.save_note(&lib.id, 2, draft(1)).unwrap(), edited);
+        assert_eq!(reopened.note_audio(&first.id).unwrap(), audio);
+        assert_eq!(reopened.list_notes().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stale_status_prevents_partial_writes_and_accepts_identical_retries() {
+        use ReviewStatus::{Mastered, Pending, Reviewing};
+        let lib = Library::staged();
+        let note = lib.store.create_note(&lib.id, 2, None, None).unwrap();
+        let edit = |status, comment| {
+            lib.store
+                .update_note_checked(&note.id, comment, Some(status), Some(""), Some(Pending))
+        };
+        let current = edit(Mastered, None).unwrap();
+        assert!(matches!(
+            edit(Reviewing, Some("peer")),
+            Err(CoreError::Conflict(_))
+        ));
+        assert_eq!(
+            lib.store.list_notes().unwrap(),
+            std::slice::from_ref(&current)
+        );
+        assert_eq!(edit(Mastered, None).unwrap(), current);
     }
 
     #[test]

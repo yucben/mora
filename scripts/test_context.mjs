@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { selectionWindow } from '../ui/context.js';
+import { selectionWindow, weakFormSelection } from '../ui/context.js';
 
 const context = { sentence: 'I was running late, very late.', start_ms: 400, end_ms: 2200 };
 const words = [
@@ -13,6 +13,17 @@ const words = [
   { text: 'late.', start_ms: 1850, end_ms: 2200 },
 ];
 const last = { start: 25, end: 29, sentence: context.sentence };
+
+test('weak forms keep the original occurrence and never guess at repeated or partial words', () => {
+  const sentence = 'Forget it. For me, it’s fine.';
+  assert.deepEqual(weakFormSelection(sentence, 'for', 0, 3),
+    { text: 'For', sentence, start: 11, end: 14, example: false });
+  assert.deepEqual(weakFormSelection(sentence, "it's", 2, 4),
+    { text: '’s', sentence, start: 21, end: 23, example: false });
+  assert.equal(weakFormSelection(sentence, 'it', 0, 2).start, 7);
+  assert.equal(weakFormSelection('For him and for her.', 'for', 0, 3), null);
+  assert.equal(weakFormSelection("Don't forget.", 'for', 0, 3), null);
+});
 
 test('selection uses offsets across highlights and repeated words, ignoring punctuation', () => {
   assert.deepEqual(selectionWindow(context, words, last), { start_ms: 1850, end_ms: 2200 });
